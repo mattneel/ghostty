@@ -75,7 +75,7 @@ unimplemented group.
 
 ---
 
-## WTAB-2: Tab override ownership and unified title consumers
+## WTAB-2: Tab override ownership and unified title consumers ✅
 
 **Specs**: `core-flows.md` Flows 1–2/7, `tech-plan.md` existing-file changes
 and effective-title API contract
@@ -104,12 +104,12 @@ routing, tab/window/palette/clipboard titles, active split and lifecycle refresh
 
 **Acceptance criteria**:
 
-- [ ] Tab override survives active split changes and remains exact to one Tab.
-- [ ] Surface override is exact to one Surface and raw title remains reportable.
-- [ ] Every presentation consumer follows the same precedence.
-- [ ] App/stale targets return false and never fall back to selected Surface.
-- [ ] Replacement/unwind/deinit leak no title allocation.
-- [ ] Existing native tab, window title, and command-palette tests stay green.
+- [x] Tab override survives active split changes and remains exact to one Tab.
+- [x] Surface override is exact to one Surface and raw title remains reportable.
+- [x] Every presentation consumer follows the same precedence.
+- [x] App/stale targets return false and never fall back to selected Surface.
+- [x] Replacement/unwind/deinit leak no title allocation.
+- [x] Existing native tab, window title, and command-palette tests stay green.
 
 **Verification**:
 
@@ -118,6 +118,20 @@ routing, tab/window/palette/clipboard titles, active split and lifecycle refresh
 - `zig build test -Dtest-filter="Win32 command palette"`
 - `zig build test -Dtest-filter="Win32 split"`
 - `zig fmt --check` on changed Zig files and `git diff --check`
+
+All gates passed on 2026-07-12. Surface now owns `TitleState`, retains raw title
+reporting, and exposes a distinct effective title. Tab owns its override with
+transactional replacement and exact empty-reset/whitespace semantics. Native
+tab items, the selected window caption, command-palette jump rows, and exact
+Surface clipboard copy consume the locked effective-title helpers. Set-title,
+set-tab-title, and copy-title app targets are rejected instead of resolving a
+focused/default Surface; foreign and closing targets are rejected by the same
+tested policy.
+
+The broad hidden `Win32` test sweep, focused Tab ownership/title and command-
+palette filters, exact-target policy test, production `zig build`, formatting,
+and diff checks passed. TestingAllocator and forced replacement failure cover
+owned raw/surface/tab state and final split-tree teardown.
 
 **Rollback**: restore prior raw title storage/consumers and unsupported
 `set_tab_title` case while retaining the standalone model/OSC tests.

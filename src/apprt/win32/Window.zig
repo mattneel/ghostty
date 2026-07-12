@@ -452,6 +452,22 @@ pub fn surfaceTitleChanged(self: *Window, surface: *Surface) void {
     if (self.tabs.active() == tab) self.updateWindowTitle();
 }
 
+pub fn tabTitleChanged(self: *Window, tab: *Tab) void {
+    const index = self.tabs.indexOf(tab) orelse return;
+    self.updateControlItem(index, tab);
+    if (self.tabs.active() == tab) self.updateWindowTitle();
+}
+
+pub fn setTabTitle(
+    self: *Window,
+    surface: *Surface,
+    title: []const u8,
+) !bool {
+    const tab = self.findTab(surface) orelse return false;
+    try tab.setTitleOverride(title);
+    return true;
+}
+
 pub fn refreshConfiguration(self: *Window) void {
     self.command_palette.ownerHidden();
     self.refreshTabBarVisibility();
@@ -507,8 +523,9 @@ fn populateCommandPalette(
             var iterator = tab.tree.iterator();
             while (iterator.next()) |entry| {
                 const surface = entry.view;
-                const title = if (surface.getTitle()) |title_|
-                    (if (title_.len > 0) title_ else "Untitled")
+                const effective_title = tab.effectiveTitleForSurface(surface);
+                const title = if (effective_title.len > 0)
+                    effective_title
                 else
                     "Untitled";
                 const jump_title = try std.fmt.allocPrint(
@@ -827,7 +844,7 @@ fn updateControlItem(self: *Window, index: usize, tab: *Tab) void {
 }
 
 fn allocTabTitleUtf16(alloc: std.mem.Allocator, tab: *const Tab) ![:0]u16 {
-    const title = tab.activeSurface().getTitle() orelse "Ghostty";
+    const title = tab.effectiveTitle();
     if (!tab.isZoomed()) return std.unicode.utf8ToUtf16LeAllocZ(alloc, title);
     const zoomed = try std.fmt.allocPrint(alloc, "🔍 {s}", .{title});
     defer alloc.free(zoomed);
@@ -852,8 +869,7 @@ fn rebuildControlItems(self: *Window) void {
 }
 
 fn updateWindowTitle(self: *Window) void {
-    const surface = self.activeSurface();
-    const title = if (surface) |value| value.getTitle() orelse "Ghostty" else "Ghostty";
+    const title = if (self.tabs.active()) |tab| tab.effectiveTitle() else "Ghostty";
     const utf16 = std.unicode.utf8ToUtf16LeAllocZ(
         self.app.core_app.alloc,
         title,

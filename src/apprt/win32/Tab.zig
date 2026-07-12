@@ -24,6 +24,8 @@ const SplitDrag = struct {
 };
 
 window: *Window,
+title_alloc: std.mem.Allocator,
+title_override: ?[:0]u8 = null,
 hwnd: c.HWND = null,
 tree: Tree = .empty,
 active_surface: *Surface = undefined,
@@ -39,7 +41,8 @@ pub fn init(
     parent: ?*CoreSurface,
     context: apprt.surface.NewSurfaceContext,
 ) !void {
-    self.* = .{ .window = window };
+    const alloc = window.app.core_app.alloc;
+    self.* = .{ .window = window, .title_alloc = alloc };
 
     const hwnd = c.CreateWindowExW(
         0,
@@ -62,7 +65,6 @@ pub fn init(
         self.hwnd = null;
     }
 
-    const alloc = window.app.core_app.alloc;
     const surface = try alloc.create(Surface);
     errdefer alloc.destroy(surface);
     try surface.init(window.app, window, hwnd, context);
@@ -91,6 +93,9 @@ pub fn deinit(self: *Tab) void {
     self.parent_visible = false;
     self.cancelSplitDrag(true);
 
+    if (self.title_override) |title| self.title_alloc.free(title);
+    self.title_override = null;
+
     if (self.split_layout) |*layout_| layout_.deinit(self.window.app.core_app.alloc);
     self.split_layout = null;
     self.tree.deinit();
@@ -108,6 +113,40 @@ pub fn activeSurface(self: *const Tab) *Surface {
     std.debug.assert(self.initialized);
     std.debug.assert(self.contains(self.active_surface));
     return self.active_surface;
+}
+
+pub fn titleOverride(self: *const Tab) ?[:0]const u8 {
+    return self.title_override;
+}
+
+pub fn effectiveTitle(self: *const Tab) []const u8 {
+    return self.effectiveTitleForSurface(self.activeSurface());
+}
+
+pub fn effectiveTitleForSurface(
+    self: *const Tab,
+    surface: *const Surface,
+) []const u8 {
+    std.debug.assert(self.contains(surface));
+    return self.title_override orelse surface.effectiveTitle() orelse "Ghostty";
+}
+
+pub fn setTitleOverride(self: *Tab, title: []const u8) !void {
+    try self.replaceTitleOverride(title);
+    self.window.tabTitleChanged(self);
+}
+
+fn replaceTitleOverride(self: *Tab, title: []const u8) !void {
+    if (title.len == 0) {
+        if (self.title_override) |previous| self.title_alloc.free(previous);
+        self.title_override = null;
+        return;
+    }
+
+    const replacement = try self.title_alloc.dupeZ(u8, title);
+    errdefer self.title_alloc.free(replacement);
+    if (self.title_override) |previous| self.title_alloc.free(previous);
+    self.title_override = replacement;
 }
 
 pub fn isZoomed(self: *const Tab) bool {
@@ -665,7 +704,7 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.core_initialized = false;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
-    surface.title_text = null;
+    surface.title_state = .init(alloc);
     surface.pending_clipboard_read = null;
     surface.pending_clipboard_write = null;
     return surface;
@@ -707,6 +746,7 @@ test "Win32 Tab split ownership is transactional and deinitializes every leaf" {
 
     var tab: Tab = .{
         .window = undefined,
+        .title_alloc = alloc,
         .tree = combined,
         .active_surface = first,
         .initialized = true,
@@ -725,6 +765,7 @@ test "Win32 Tab one-pane split actions are unperformable" {
 
     var tab: Tab = .{
         .window = undefined,
+        .title_alloc = alloc,
         .tree = tree,
         .active_surface = surface,
         .initialized = true,
@@ -735,4 +776,45 @@ test "Win32 Tab one-pane split actions are unperformable" {
     try testing.expect(!tab.toggleZoom());
     try testing.expect(!try tab.equalize());
     try testing.expect(!try tab.resize(.left, 10));
+}
+
+test "Win32 Tab title override is transactional and precedes surface title" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const surface = try initReferenceOnlyTestSurface(alloc);
+    try surface.title_state.setRaw("terminal");
+    var tree = try Tree.init(alloc, surface);
+    surface.unref(alloc);
+
+    var tab: Tab = .{
+        .window = undefined,
+        .title_alloc = alloc,
+        .tree = tree,
+        .active_surface = surface,
+        .initialized = true,
+    };
+    tree = .empty;
+    defer tab.deinit();
+
+    try testing.expectEqualStrings("terminal", tab.effectiveTitle());
+    try tab.replaceTitleOverride("   ");
+    try testing.expectEqualStrings("   ", tab.effectiveTitle());
+    try tab.replaceTitleOverride("build");
+    try testing.expectEqualStrings("build", tab.effectiveTitle());
+
+    var failing = testing.FailingAllocator.init(
+        alloc,
+        .{ .fail_index = 0 },
+    );
+    tab.title_alloc = failing.allocator();
+    try testing.expectError(
+        error.OutOfMemory,
+        tab.replaceTitleOverride("replacement"),
+    );
+    try testing.expectEqualStrings("build", tab.effectiveTitle());
+    tab.title_alloc = alloc;
+
+    try tab.replaceTitleOverride("");
+    try testing.expectEqual(@as(?[:0]const u8, null), tab.titleOverride());
+    try testing.expectEqualStrings("terminal", tab.effectiveTitle());
 }

@@ -19,6 +19,7 @@ const NativeSearchOverlay = @import("SearchOverlay.zig");
 const NativeKeyStateOverlay = @import("KeyStateOverlay.zig");
 const NativeReadonlyOverlay = @import("ReadonlyOverlay.zig");
 const NativeChildExitedOverlay = @import("ChildExitedOverlay.zig");
+const TitleState = @import("TitleState.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -46,7 +47,7 @@ core_surface: CoreSurface = undefined,
 core_initialized: bool = false,
 closing: bool = false,
 close_requested: bool = false,
-title_text: ?[:0]u8 = null,
+title_state: TitleState,
 cursor: c.HCURSOR,
 cursor_visible: bool = true,
 min_client_size: ?apprt.SurfaceSize = null,
@@ -92,9 +93,11 @@ pub fn init(
         .key_state_overlay = .{},
         .readonly_overlay = .{},
         .child_exited_overlay = .{},
+        .title_state = .init(app.core_app.alloc),
         .cursor = cursor,
         .ui_thread_id = c.GetCurrentThreadId(),
     };
+    errdefer self.title_state.deinit();
 
     const host_hwnd = c.CreateWindowExW(
         0,
@@ -256,10 +259,7 @@ pub fn deinit(self: *Surface) void {
         self.core_initialized = false;
     }
 
-    if (self.title_text) |title| {
-        self.app.core_app.alloc.free(title);
-        self.title_text = null;
-    }
+    self.title_state.deinit();
 
     if (self.overlay_hwnd != null and c.IsWindow(self.overlay_hwnd) != 0) {
         _ = c.SetWindowLongPtrW(self.overlay_hwnd, c.GWLP_USERDATA, 0);
@@ -339,7 +339,13 @@ pub fn close(self: *Surface, process_active: bool) void {
 }
 
 pub fn getTitle(self: *Surface) ?[:0]const u8 {
-    return self.title_text;
+    return self.title_state.raw();
+}
+
+/// The title used by native presentation. This remains distinct from
+/// getTitle so frontend-only overrides never affect terminal title reports.
+pub fn effectiveTitle(self: *const Surface) ?[:0]const u8 {
+    return self.title_state.effective();
 }
 
 pub fn getContentScale(self: *const Surface) !apprt.ContentScale {
@@ -440,13 +446,17 @@ pub fn defaultTermioEnv(self: *Surface) !std.process.EnvMap {
 }
 
 pub fn setTitle(self: *Surface, title: [:0]const u8) !void {
-    const alloc = self.app.core_app.alloc;
-    const replacement = try alloc.dupeZ(u8, title);
-    errdefer alloc.free(replacement);
-
-    if (self.title_text) |previous| alloc.free(previous);
-    self.title_text = replacement;
+    try self.title_state.setRaw(title);
     self.window.surfaceTitleChanged(self);
+}
+
+pub fn setTitleOverride(self: *Surface, title: ?[]const u8) !void {
+    try self.title_state.setOverride(title);
+    self.window.surfaceTitleChanged(self);
+}
+
+pub fn titleOverride(self: *const Surface) ?[:0]const u8 {
+    return self.title_state.override();
 }
 
 pub fn setInitialWindowSize(self: *Surface, width: u32, height: u32) !void {
@@ -1541,7 +1551,7 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.core_initialized = false;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
-    surface.title_text = null;
+    surface.title_state = .init(alloc);
     surface.pending_clipboard_read = null;
     surface.pending_clipboard_write = null;
     return surface;

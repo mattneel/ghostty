@@ -318,9 +318,19 @@ pub fn performAction(
             const surface = self.targetSurface(target) orelse return false;
             try surface.setInitialWindowSize(value.width, value.height);
         },
-        .set_title => {
-            const surface = self.targetSurface(target) orelse return false;
-            try surface.setTitle(value.title);
+        .set_title => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                try surface.setTitle(value.title);
+            },
+        },
+        .set_tab_title => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                return try surface.window.setTabTitle(surface, value.title);
+            },
         },
         .mouse_shape => {
             const surface = self.targetSurface(target) orelse return false;
@@ -451,13 +461,16 @@ pub fn performAction(
         .quit_timer => if (value == .start and self.windows.items.len == 0) {
             self.quit(false);
         },
-        .copy_title_to_clipboard => {
-            const surface = self.targetSurface(target) orelse return false;
-            const title = surface.getTitle() orelse return false;
-            try surface.setClipboard(.standard, &.{.{
-                .mime = "text/plain",
-                .data = title,
-            }}, false);
+        .copy_title_to_clipboard => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                const title = surface.effectiveTitle() orelse return false;
+                try surface.setClipboard(.standard, &.{.{
+                    .mime = "text/plain",
+                    .data = title,
+                }}, false);
+            },
         },
 
         // Notifications that require no additional Win32 state.
@@ -481,7 +494,6 @@ pub fn performAction(
         .show_gtk_inspector,
         .render_inspector,
         .desktop_notification,
-        .set_tab_title,
         .prompt_title,
         .mouse_over_link,
         .secure_input,
@@ -572,6 +584,20 @@ fn targetSurface(self: *App, target: apprt.Target) ?*Surface {
     };
 }
 
+/// Resolve actions whose semantics require the caller's exact live Surface.
+/// Unlike targetSurface, this never turns an app target into focused/default
+/// state and never accepts an object owned by another App.
+fn exactTargetSurface(self: *App, target: apprt.Target) ?*Surface {
+    return switch (target) {
+        .app => null,
+        .surface => |core| exact: {
+            const surface = core.rt_surface;
+            if (surface.app != self or surface.closing) break :exact null;
+            break :exact surface;
+        },
+    };
+}
+
 pub fn surfaceByAddress(self: *const App, address: usize) ?*Surface {
     for (self.windows.items) |window| {
         if (window.surfaceByAddress(address)) |surface| return surface;
@@ -597,7 +623,6 @@ pub fn commandPaletteActionSupported(action: input.Binding.Action) bool {
         .show_gtk_inspector,
         .prompt_surface_title,
         .prompt_tab_title,
-        .set_tab_title,
         .toggle_secure_input,
         .show_on_screen_keyboard,
         .check_for_updates,
@@ -952,9 +977,35 @@ test "Win32 command palette omits unsupported runtime actions" {
     try testing.expect(commandPaletteActionSupported(.{ .new_split = .right }));
     try testing.expect(commandPaletteActionSupported(.open_config));
     try testing.expect(commandPaletteActionSupported(.toggle_readonly));
+    try testing.expect(commandPaletteActionSupported(.{ .set_tab_title = "build" }));
     try testing.expect(!commandPaletteActionSupported(.toggle_command_palette));
     try testing.expect(!commandPaletteActionSupported(.{ .goto_window = .next }));
     try testing.expect(!commandPaletteActionSupported(.{ .inspector = .toggle }));
     try testing.expect(!commandPaletteActionSupported(.prompt_surface_title));
     try testing.expect(!commandPaletteActionSupported(.undo));
+}
+
+test "Win32 exact title target policy rejects app stale and foreign targets" {
+    const testing = std.testing;
+    var app: App = undefined;
+    var foreign: App = undefined;
+    var surface: Surface = undefined;
+    var core: CoreSurface = undefined;
+    core.rt_surface = &surface;
+
+    try testing.expect(app.exactTargetSurface(.app) == null);
+
+    surface.app = &app;
+    surface.closing = false;
+    try testing.expectEqual(
+        &surface,
+        app.exactTargetSurface(.{ .surface = &core }).?,
+    );
+
+    surface.closing = true;
+    try testing.expect(app.exactTargetSurface(.{ .surface = &core }) == null);
+
+    surface.closing = false;
+    surface.app = &foreign;
+    try testing.expect(app.exactTargetSurface(.{ .surface = &core }) == null);
 }
