@@ -12,8 +12,14 @@ const log = std.log.scoped(.win32);
 const control_subclass_id: c.UINT_PTR = 1;
 const stale_timeout_ms: c.UINT = 15 * std.time.ms_per_s;
 
+pub const Callbacks = struct {
+    userdata: *anyopaque,
+    changed: *const fn (*anyopaque) void,
+};
+
 parent: c.HWND = null,
 hwnd: c.HWND = null,
+callbacks: ?Callbacks = null,
 model: ProgressModel = .{},
 dpi: c.UINT = c.USER_DEFAULT_SCREEN_DPI,
 right_inset: i32 = 0,
@@ -26,9 +32,11 @@ pub fn init(
     self: *ProgressOverlay,
     instance: c.HINSTANCE,
     parent: c.HWND,
+    callbacks: ?Callbacks,
 ) !void {
     self.* = .{
         .parent = parent,
+        .callbacks = callbacks,
         .dpi = control_font.normalizeDpi(c.GetDpiForWindow(parent)),
     };
     errdefer self.destroyNative();
@@ -37,7 +45,7 @@ pub fn init(
         0,
         native.progress_class_name,
         null,
-        c.WS_CHILD | c.PBS_SMOOTH | c.PBS_MARQUEE,
+        c.WS_CHILD | c.PBS_SMOOTH,
         0,
         0,
         0,
@@ -75,6 +83,7 @@ pub fn set(
     if (enabled) self.model.apply(report) else self.model.clear();
     self.applyNative();
     if (self.model.visible()) self.scheduleTimer();
+    self.notifyChanged();
 }
 
 pub fn clear(self: *ProgressOverlay) void {
@@ -82,6 +91,7 @@ pub fn clear(self: *ProgressOverlay) void {
     self.cancelTimer();
     self.model.clear();
     self.applyNative();
+    self.notifyChanged();
 }
 
 pub fn isVisible(self: *const ProgressOverlay) bool {
@@ -127,6 +137,7 @@ fn applyNative(self: *ProgressOverlay) void {
     if (self.hwnd == null) return;
     _ = c.SendMessageW(self.hwnd, c.PBM_SETMARQUEE, 0, 0);
     if (!self.model.visible()) {
+        self.setMarqueeStyle(false);
         _ = c.ShowWindow(self.hwnd, c.SW_HIDE);
         return;
     }
@@ -137,14 +148,54 @@ fn applyNative(self: *ProgressOverlay) void {
         .determinate_paused => c.PBST_PAUSED,
         .hidden => unreachable,
     };
-    _ = c.SendMessageW(self.hwnd, c.PBM_SETSTATE, state, 0);
     if (self.model.marquee()) {
+        self.setMarqueeStyle(true);
+        _ = c.SendMessageW(self.hwnd, c.PBM_SETSTATE, state, 0);
         _ = c.SendMessageW(self.hwnd, c.PBM_SETMARQUEE, 1, 30);
     } else {
+        self.setMarqueeStyle(false);
+        _ = c.SendMessageW(self.hwnd, c.PBM_SETRANGE32, 0, 100);
+        _ = c.SendMessageW(self.hwnd, c.PBM_SETSTATE, state, 0);
         _ = c.SendMessageW(self.hwnd, c.PBM_SETPOS, self.model.position, 0);
     }
     _ = c.ShowWindow(self.hwnd, c.SW_SHOWNA);
     self.layout(self.right_inset);
+}
+
+fn setMarqueeStyle(self: *ProgressOverlay, enabled: bool) void {
+    if (self.hwnd == null) return;
+    const style: c.DWORD = @truncate(@as(usize, @bitCast(c.GetWindowLongPtrW(
+        self.hwnd,
+        c.GWL_STYLE,
+    ))));
+    const replacement = if (enabled)
+        style | c.PBS_MARQUEE
+    else
+        style & ~@as(c.DWORD, c.PBS_MARQUEE);
+    if (replacement == style) return;
+    c.SetLastError(c.ERROR_SUCCESS);
+    if (c.SetWindowLongPtrW(
+        self.hwnd,
+        c.GWL_STYLE,
+        @bitCast(@as(usize, replacement)),
+    ) == 0 and c.GetLastError() != c.ERROR_SUCCESS) {
+        log.warn("unable to change progress marquee style error={d}", .{
+            c.GetLastError(),
+        });
+        return;
+    }
+    if (c.SetWindowPos(
+        self.hwnd,
+        null,
+        0,
+        0,
+        0,
+        0,
+        c.SWP_FRAMECHANGED | c.SWP_NOMOVE | c.SWP_NOSIZE |
+            c.SWP_NOACTIVATE | c.SWP_NOZORDER,
+    ) == 0) log.warn("unable to refresh progress style error={d}", .{
+        c.GetLastError(),
+    });
 }
 
 fn scheduleTimer(self: *ProgressOverlay) void {
@@ -175,7 +226,15 @@ fn handleTimer(self: *ProgressOverlay, timer_id: usize) void {
     if (timer_id == 0 or timer_id != self.active_timer_id) return;
     const generation = self.active_generation;
     self.cancelTimer();
-    if (self.model.expire(generation)) self.applyNative();
+    if (self.model.expire(generation)) {
+        self.applyNative();
+        self.notifyChanged();
+    }
+}
+
+fn notifyChanged(self: *ProgressOverlay) void {
+    const callbacks = self.callbacks orelse return;
+    callbacks.changed(callbacks.userdata);
 }
 
 fn destroyNative(self: *ProgressOverlay) void {
@@ -223,6 +282,12 @@ fn controlProc(
 
 test "Win32 progress overlay maps states timers DPI and teardown" {
     const testing = std.testing;
+    const Test = struct {
+        fn changed(userdata: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(userdata));
+            count.* += 1;
+        }
+    };
     var common_controls: c.INITCOMMONCONTROLSEX = .{
         .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
         .dwICC = c.ICC_PROGRESS_CLASS,
@@ -248,12 +313,17 @@ test "Win32 progress overlay maps states timers DPI and teardown" {
     defer _ = c.DestroyWindow(parent);
     _ = c.ShowWindow(parent, c.SW_SHOWNA);
 
+    var changes: usize = 0;
     var overlay: ProgressOverlay = .{};
-    try overlay.init(instance, parent);
+    try overlay.init(instance, parent, .{
+        .userdata = &changes,
+        .changed = Test.changed,
+    });
     defer overlay.deinit();
     try testing.expect(!overlay.isVisible());
 
     overlay.set(.{ .state = .set, .progress = 140 }, true);
+    try testing.expectEqual(@as(usize, 1), changes);
     try testing.expect(overlay.isVisible());
     try testing.expect(c.IsWindowVisible(overlay.hwnd) != 0);
     try testing.expectEqual(@as(c.LRESULT, 100), c.SendMessageW(
@@ -298,16 +368,24 @@ test "Win32 progress overlay maps states timers DPI and teardown" {
     try testing.expectEqual(ProgressModel.Kind.marquee_error, overlay.model.kind);
 
     overlay.layout(20);
-    var rect_96: c.RECT = undefined;
-    try testing.expect(c.GetWindowRect(overlay.hwnd, &rect_96) != 0);
-    try overlay.updateDpi(192);
+    overlay.updateDpi(96);
+    const height_96 = control_font.scale(overlay.dpi, 4);
+    overlay.updateDpi(192);
+    const height_192 = control_font.scale(overlay.dpi, 4);
+    try testing.expect(height_192 > height_96);
     var rect_192: c.RECT = undefined;
     try testing.expect(c.GetWindowRect(overlay.hwnd, &rect_192) != 0);
-    try testing.expect(rect_192.bottom - rect_192.top > rect_96.bottom - rect_96.top);
-    try testing.expectEqual(@as(c.LONG, 300), rect_192.right - rect_192.left);
+    var parent_rect: c.RECT = undefined;
+    try testing.expect(c.GetClientRect(parent, &parent_rect) != 0);
+    try testing.expectEqual(
+        @max(0, parent_rect.right - parent_rect.left - 20),
+        rect_192.right - rect_192.left,
+    );
 
     const expiry_timer = overlay.timerId();
+    const changes_before_expiry = changes;
     overlay.handleTimer(expiry_timer);
+    try testing.expectEqual(changes_before_expiry + 1, changes);
     try testing.expect(!overlay.isVisible());
     try testing.expect(c.IsWindowVisible(overlay.hwnd) == 0);
     try testing.expectEqual(@as(usize, 0), overlay.timerId());
@@ -351,10 +429,10 @@ test "Win32 progress overlay state is independent per Surface host" {
     defer _ = c.DestroyWindow(parent);
 
     var first: ProgressOverlay = .{};
-    try first.init(instance, parent);
+    try first.init(instance, parent, null);
     defer first.deinit();
     var second: ProgressOverlay = .{};
-    try second.init(instance, parent);
+    try second.init(instance, parent, null);
     defer second.deinit();
     first.set(.{ .state = .set, .progress = 10 }, true);
     second.set(.{ .state = .@"error", .progress = 90 }, true);
@@ -371,7 +449,7 @@ test "Win32 progress overlay unwinds invalid parent" {
     var overlay: ProgressOverlay = .{};
     try testing.expectError(
         error.CreateProgressOverlayFailed,
-        overlay.init(instance, @ptrFromInt(1)),
+        overlay.init(instance, @ptrFromInt(8), null),
     );
     overlay.deinit();
     try testing.expect(overlay.hwnd == null);

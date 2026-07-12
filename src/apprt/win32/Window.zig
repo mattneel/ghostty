@@ -13,6 +13,8 @@ const control_font = @import("ControlFont.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const TitleEditor = @import("TitleEditor.zig");
+const TabOverview = @import("TabOverview.zig");
+const TabOverviewModel = @import("TabOverviewModel.zig");
 const KeyLabel = @import("KeyLabel.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
@@ -31,6 +33,7 @@ tab_control: c.HWND = null,
 tab_font: control_font.Message = .{},
 command_palette: CommandPalette = .{},
 title_editor: TitleEditor = .{},
+tab_overview: TabOverview = .{},
 tabs: Tabs = .{},
 closing: bool = false,
 tab_bar_visible: bool = false,
@@ -129,6 +132,19 @@ pub fn init(self: *Window, app: *App) !void {
             .commit = commitTitleEdit,
         },
     );
+    self.tab_overview.init(
+        app.core_app.alloc,
+        app.instance,
+        hwnd,
+        native.tab_overview_class_name,
+        .{
+            .userdata = self,
+            .populate = populateTabOverview,
+            .activate = activateTabOverview,
+            .new_tab = newTabFromOverview,
+            .close_tab = closeTabFromOverview,
+        },
+    );
 }
 
 pub fn deinit(self: *Window) void {
@@ -136,6 +152,7 @@ pub fn deinit(self: *Window) void {
     self.closing = true;
 
     self.drag_tab = null;
+    self.tab_overview.deinit();
     self.title_editor.deinit();
     self.command_palette.deinit();
     if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
@@ -275,6 +292,7 @@ pub fn moveSurface(self: *Window, surface: *Surface, amount: isize) bool {
     const tab = self.findTab(surface) orelse return false;
     if (!self.tabs.move(tab, amount)) return false;
     self.rebuildControlItems();
+    self.refreshTabOverview();
     self.focusActive();
     return true;
 }
@@ -343,6 +361,7 @@ fn moveTabToIndex(self: *Window, tab: *Tab, destination: usize) bool {
         @as(isize, @intCast(source));
     if (!self.tabs.move(tab, amount)) return false;
     self.rebuildControlItems();
+    self.refreshTabOverview();
     return true;
 }
 
@@ -474,12 +493,24 @@ pub fn surfaceTitleChanged(self: *Window, surface: *Surface) void {
     const index = self.tabs.indexOf(tab).?;
     self.updateControlItem(index, tab);
     if (self.tabs.active() == tab) self.updateWindowTitle();
+    self.refreshTabOverview();
 }
 
 pub fn tabTitleChanged(self: *Window, tab: *Tab) void {
     const index = self.tabs.indexOf(tab) orelse return;
     self.updateControlItem(index, tab);
     if (self.tabs.active() == tab) self.updateWindowTitle();
+    self.refreshTabOverview();
+}
+
+pub fn surfaceProgressChanged(self: *Window, surface: *Surface) void {
+    const tab = self.findTab(surface) orelse return;
+    if (tab.activeSurface() == surface) self.refreshTabOverview();
+}
+
+pub fn surfacePwdChanged(self: *Window, surface: *Surface) void {
+    const tab = self.findTab(surface) orelse return;
+    if (tab.activeSurface() == surface) self.refreshTabOverview();
 }
 
 pub fn setTabTitle(
@@ -493,6 +524,7 @@ pub fn setTabTitle(
 }
 
 pub fn refreshConfiguration(self: *Window) void {
+    self.tab_overview.ownerHidden();
     self.title_editor.ownerHidden();
     self.command_palette.ownerHidden();
     self.refreshTabBarVisibility();
@@ -516,6 +548,7 @@ pub fn present(self: *Window) void {
 
 pub fn toggleCommandPalette(self: *Window, source: *Surface) !void {
     if (self.findTab(source) == null) return error.SurfaceNotInWindow;
+    self.tab_overview.ownerHidden();
     self.title_editor.ownerHidden();
     _ = self.selectSurface(source);
     var anchor: c.RECT = undefined;
@@ -541,9 +574,91 @@ pub fn promptTitle(
     var anchor: c.RECT = undefined;
     if (c.GetWindowRect(source.host_hwnd, &anchor) == 0)
         return error.GetTitleEditorAnchorFailed;
+    self.tab_overview.ownerHidden();
     self.command_palette.ownerHidden();
     try self.title_editor.show(target, initial, anchor);
     return true;
+}
+
+pub fn toggleTabOverview(self: *Window, source: *Surface) !bool {
+    if (self.findTab(source) == null) return false;
+    if (self.tab_overview.isVisible()) {
+        self.tab_overview.hide(true);
+        return true;
+    }
+    self.title_editor.ownerHidden();
+    self.command_palette.ownerHidden();
+    _ = self.selectSurface(source);
+    var anchor: c.RECT = undefined;
+    if (c.GetWindowRect(source.host_hwnd, &anchor) == 0)
+        return error.GetTabOverviewAnchorFailed;
+    try self.tab_overview.show(@intFromPtr(source), anchor);
+    return true;
+}
+
+fn populateTabOverview(
+    userdata: *anyopaque,
+    model: *TabOverviewModel,
+) anyerror!void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    for (self.tabs.slice()) |tab| {
+        const surface = tab.activeSurface();
+        const pwd = if (surface.core_initialized)
+            try surface.core().pwd(self.app.core_app.alloc)
+        else
+            null;
+        defer if (pwd) |value| self.app.core_app.alloc.free(value);
+        var summary_buffer: [64]u8 = undefined;
+        const detail = surface.progress_overlay.model.summary(&summary_buffer);
+        const effective_title = tab.effectiveTitle();
+        try model.add(.{
+            .address = @intFromPtr(tab),
+            .title = if (effective_title.len > 0) effective_title else "Untitled",
+            .location = pwd orelse "",
+            .detail = detail,
+            .active = self.tabs.active() == tab,
+        });
+    }
+}
+
+fn activateTabOverview(userdata: *anyopaque, address: usize) void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    const tab = self.tabByAddress(address) orelse {
+        self.refreshTabOverview();
+        return;
+    };
+    const index = self.tabs.indexOf(tab).?;
+    const previous = self.tabs.active();
+    if (self.tabs.selectIndex(index)) {
+        self.activateChange(previous, tab, true);
+    } else self.focusActive();
+}
+
+fn newTabFromOverview(userdata: *anyopaque, invoking_surface: usize) void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    const surface = self.surfaceByAddress(invoking_surface) orelse return;
+    if (surface.closing or !surface.core_initialized) return;
+    _ = self.newTab(surface.core(), .tab) catch |err| {
+        log.warn("unable to create tab from overview error={}", .{err});
+    };
+}
+
+fn closeTabFromOverview(userdata: *anyopaque, address: usize) void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    const tab = self.tabByAddress(address) orelse {
+        self.refreshTabOverview();
+        return;
+    };
+    // Queue exact destruction outside the ListView/BUTTON notification stack.
+    // This is deliberately the final operation.
+    self.app.requestCloseTab(tab, tab.needsConfirmQuit());
+}
+
+fn refreshTabOverview(self: *Window) void {
+    if (!self.tab_overview.isVisible()) return;
+    self.tab_overview.refresh() catch |err| {
+        log.warn("unable to refresh tab overview error={}", .{err});
+    };
 }
 
 fn commitTitleEdit(
@@ -790,6 +905,7 @@ fn activateChange(
         c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0,
     );
     self.updateWindowTitle();
+    self.refreshTabOverview();
     if (focus) self.focusActive();
 }
 
@@ -798,6 +914,7 @@ fn activePaneChanged(self: *Window, tab: *Tab, focus: bool) void {
     self.updateControlItem(index, tab);
     tab.layout();
     self.updateWindowTitle();
+    self.refreshTabOverview();
     if (focus) self.focusActive();
 }
 
@@ -1128,6 +1245,7 @@ pub fn windowProc(
         },
         c.WM_SIZE => {
             if (wparam == c.SIZE_MINIMIZED) {
+                window.tab_overview.ownerHidden();
                 window.title_editor.ownerHidden();
                 window.command_palette.ownerHidden();
                 for (window.tabs.slice()) |tab| {
@@ -1141,6 +1259,7 @@ pub fn windowProc(
         },
         c.WM_SHOWWINDOW => {
             if (wparam == 0) {
+                window.tab_overview.ownerHidden();
                 window.title_editor.ownerHidden();
                 window.command_palette.ownerHidden();
             }
@@ -1199,6 +1318,7 @@ pub fn windowProc(
                 log.warn("unable to refresh tab font for settings change error={}", .{err});
             };
             for (window.tabs.slice()) |tab| tab.refreshSystemSettings();
+            window.tab_overview.refreshSystemSettings();
             window.title_editor.refreshSystemSettings();
             window.command_palette.refreshSystemSettings();
             window.layout();
@@ -1334,10 +1454,12 @@ test "Win32 title editor commit re-resolves exact live surface and tab" {
     surface.hwnd = null;
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
+    surface.progress_overlay = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
     surface.readonly_overlay = .{};
     surface.child_exited_overlay = .{};
+    surface.progress_enabled = true;
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
@@ -1363,6 +1485,23 @@ test "Win32 title editor commit re-resolves exact live surface and tab" {
         window.tabs.deinit(alloc);
         tab.deinit();
     }
+
+    try surface.title_state.setRaw("terminal");
+    surface.progress_overlay.model.apply(.{
+        .state = .@"error",
+        .progress = 42,
+    });
+    var overview_model: TabOverviewModel = .{};
+    overview_model.init(alloc);
+    defer overview_model.deinit();
+    try populateTabOverview(&window, &overview_model);
+    try overview_model.finish("", null);
+    const overview_entry = overview_model.selectedEntry().?;
+    try testing.expectEqual(@intFromPtr(&tab), overview_entry.address);
+    try testing.expectEqualStrings("terminal", overview_entry.title);
+    try testing.expectEqualStrings("", overview_entry.location);
+    try testing.expectEqualStrings("Progress failed: 42%", overview_entry.detail);
+    try testing.expect(overview_entry.active);
 
     commitTitleEdit(
         &window,

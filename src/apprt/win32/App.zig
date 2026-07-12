@@ -359,6 +359,13 @@ pub fn performAction(
                 return try surface.window.promptTitle(surface, value);
             },
         },
+        .toggle_tab_overview => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                return try surface.window.toggleTabOverview(surface);
+            },
+        },
         .mouse_shape => {
             const surface = self.targetSurface(target) orelse return false;
             surface.setMouseShape(value);
@@ -485,6 +492,20 @@ pub fn performAction(
             .app => return false,
             .surface => |surface| return try surface.rt_surface.showChildExited(value),
         },
+        .progress_report => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                return surface.setProgressReport(value);
+            },
+        },
+        .pwd => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                surface.window.surfacePwdChanged(surface);
+            },
+        },
         .quit_timer => if (value == .start and self.windows.items.len == 0) {
             self.quit(false);
         },
@@ -503,15 +524,12 @@ pub fn performAction(
         // Notifications that require no additional Win32 state.
         .cell_size,
         .selection_changed,
-        .pwd,
         .color_change,
         .command_finished,
-        .progress_report,
         => {},
 
         // UI features that the native Windows runtime does not implement.
         // Returning false lets core bindings report that no action occurred.
-        .toggle_tab_overview,
         .toggle_window_decorations,
         .toggle_quick_terminal,
         .toggle_background_opacity,
@@ -639,7 +657,6 @@ pub fn commandPaletteActionSupported(action: input.Binding.Action) bool {
         .ignore,
         .unbind,
         .toggle_command_palette,
-        .toggle_tab_overview,
         .toggle_window_decorations,
         .toggle_quick_terminal,
         .toggle_background_opacity,
@@ -1039,6 +1056,50 @@ test "Win32 surface close requests queue one exact address" {
     try testing.expectEqual(@as(c.LPARAM, 1), message.lParam);
 }
 
+test "Win32 tab close requests queue one exact address" {
+    const testing = std.testing;
+    var message: c.MSG = undefined;
+    while (c.PeekMessageW(
+        &message,
+        null,
+        close_tab_message,
+        close_tab_message,
+        c.PM_REMOVE,
+    ) != 0) {}
+    defer while (c.PeekMessageW(
+        &message,
+        null,
+        close_tab_message,
+        close_tab_message,
+        c.PM_REMOVE,
+    ) != 0) {};
+
+    var app: App = undefined;
+    app.thread_id = c.GetCurrentThreadId();
+    var tab: Tab = undefined;
+    tab.initialized = true;
+    tab.close_requested = false;
+    app.requestCloseTab(&tab, true);
+    app.requestCloseTab(&tab, false);
+    try testing.expect(tab.close_requested);
+    try testing.expect(c.PeekMessageW(
+        &message,
+        null,
+        close_tab_message,
+        close_tab_message,
+        c.PM_REMOVE,
+    ) != 0);
+    try testing.expectEqual(@intFromPtr(&tab), message.wParam);
+    try testing.expectEqual(@as(c.LPARAM, 1), message.lParam);
+    try testing.expect(c.PeekMessageW(
+        &message,
+        null,
+        close_tab_message,
+        close_tab_message,
+        c.PM_REMOVE,
+    ) == 0);
+}
+
 test "Win32 command palette omits unsupported runtime actions" {
     const testing = std.testing;
     try testing.expect(commandPaletteActionSupported(.new_tab));
@@ -1048,6 +1109,7 @@ test "Win32 command palette omits unsupported runtime actions" {
     try testing.expect(commandPaletteActionSupported(.{ .set_tab_title = "build" }));
     try testing.expect(commandPaletteActionSupported(.prompt_surface_title));
     try testing.expect(commandPaletteActionSupported(.prompt_tab_title));
+    try testing.expect(commandPaletteActionSupported(.toggle_tab_overview));
     try testing.expect(!commandPaletteActionSupported(.toggle_command_palette));
     try testing.expect(!commandPaletteActionSupported(.{ .goto_window = .next }));
     try testing.expect(!commandPaletteActionSupported(.{ .inspector = .toggle }));

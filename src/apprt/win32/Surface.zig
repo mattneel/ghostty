@@ -19,6 +19,7 @@ const NativeSearchOverlay = @import("SearchOverlay.zig");
 const NativeKeyStateOverlay = @import("KeyStateOverlay.zig");
 const NativeReadonlyOverlay = @import("ReadonlyOverlay.zig");
 const NativeChildExitedOverlay = @import("ChildExitedOverlay.zig");
+const NativeProgressOverlay = @import("ProgressOverlay.zig");
 const TitleState = @import("TitleState.zig");
 const win32_input = @import("input.zig");
 
@@ -37,10 +38,12 @@ host_hwnd: c.HWND,
 hwnd: c.HWND,
 overlay_hwnd: c.HWND = null,
 scrollbar: NativeScrollbar = .{},
+progress_overlay: NativeProgressOverlay = .{},
 search_overlay: NativeSearchOverlay = .{},
 key_state_overlay: NativeKeyStateOverlay = .{},
 readonly_overlay: NativeReadonlyOverlay = .{},
 child_exited_overlay: NativeChildExitedOverlay = .{},
+progress_enabled: bool = true,
 ref_count: usize = 1,
 ui_thread_id: c.DWORD,
 core_surface: CoreSurface = undefined,
@@ -89,6 +92,7 @@ pub fn init(
         .hwnd = null,
         .overlay_hwnd = null,
         .scrollbar = .{},
+        .progress_overlay = .{},
         .search_overlay = .{},
         .key_state_overlay = .{},
         .readonly_overlay = .{},
@@ -166,6 +170,7 @@ pub fn init(
 
     var config = try apprt.surface.newConfig(app.core_app, &app.config, context);
     defer config.deinit();
+    self.progress_enabled = config.@"progress-style";
 
     try self.core_surface.init(
         app.core_app.alloc,
@@ -191,6 +196,16 @@ pub fn init(
         },
     );
     errdefer self.scrollbar.deinit();
+
+    try self.progress_overlay.init(
+        app.instance,
+        host_hwnd,
+        .{
+            .userdata = self,
+            .changed = progressChanged,
+        },
+    );
+    errdefer self.progress_overlay.deinit();
 
     try self.search_overlay.init(
         app.core_app.alloc,
@@ -251,6 +266,7 @@ pub fn deinit(self: *Surface) void {
     self.readonly_overlay.deinit();
     self.key_state_overlay.deinit();
     self.search_overlay.deinit();
+    self.progress_overlay.deinit();
     self.scrollbar.deinit();
 
     if (self.core_initialized) {
@@ -539,6 +555,7 @@ fn layoutHost(self: *Surface) void {
     const dpi = c.GetDpiForWindow(self.host_hwnd);
     self.scrollbar.layout(width, height, dpi);
     const right_inset = self.scrollbar.gutterWidth(dpi);
+    self.progress_overlay.layout(right_inset);
     self.child_exited_overlay.layout(width, height, dpi, right_inset);
     const bottom_inset = self.child_exited_overlay.reservedBottomHeight(dpi);
     self.search_overlay.layout(
@@ -609,7 +626,21 @@ pub fn updateScrollbar(self: *Surface, value: terminal.Scrollbar) void {
 
 pub fn refreshConfiguration(self: *Surface, config: *const configpkg.Config) void {
     self.scrollbar.setEnabled(config.scrollbar == .system);
+    self.progress_enabled = config.@"progress-style";
+    if (!self.progress_enabled) self.progress_overlay.clear();
     self.layoutHost();
+}
+
+pub fn setProgressReport(
+    self: *Surface,
+    value: terminal.osc.Command.ProgressReport,
+) bool {
+    if (self.closing or self.host_hwnd == null or
+        c.IsWindow(self.host_hwnd) == 0 or
+        !self.progress_overlay.initialized) return false;
+    self.progress_overlay.set(value, self.progress_enabled);
+    self.layoutHost();
+    return true;
 }
 
 pub fn startSearch(self: *Surface, needle: []const u8) !void {
@@ -725,6 +756,12 @@ fn chromeFocusChanged(
 fn chromeLayoutChanged(userdata: *anyopaque) void {
     const self: *Surface = @ptrCast(@alignCast(userdata));
     self.layoutHost();
+}
+
+fn progressChanged(userdata: *anyopaque) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    if (self.closing) return;
+    self.window.surfaceProgressChanged(self);
 }
 
 fn readonlyDisable(userdata: *anyopaque) void {
@@ -1128,6 +1165,7 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
     self.child_exited_overlay.updateDpi(dpi_y) catch |err| {
         log.warn("unable to update child-exit font for DPI error={}", .{err});
     };
+    self.progress_overlay.updateDpi(dpi_y);
     self.layoutHost();
     const default_dpi: f32 = @floatFromInt(c.USER_DEFAULT_SCREEN_DPI);
     self.core_surface.contentScaleCallback(.{
@@ -1150,6 +1188,7 @@ pub fn refreshSystemSettings(self: *Surface) void {
     self.child_exited_overlay.updateDpi(dpi) catch |err| {
         log.warn("unable to refresh child-exit font error={}", .{err});
     };
+    self.progress_overlay.refreshSystemSettings();
     self.layoutHost();
 }
 
@@ -1542,10 +1581,12 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.hwnd = null;
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
+    surface.progress_overlay = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
     surface.readonly_overlay = .{};
     surface.child_exited_overlay = .{};
+    surface.progress_enabled = true;
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
@@ -1632,10 +1673,12 @@ test "Win32 surface host preserves renderer identity and child layout" {
     surface.hwnd = null;
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
+    surface.progress_overlay = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
     surface.readonly_overlay = .{};
     surface.child_exited_overlay = .{};
+    surface.progress_enabled = true;
     surface.core_initialized = false;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
@@ -1765,7 +1808,7 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
 
     var common_controls: c.INITCOMMONCONTROLSEX = .{
         .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
-        .dwICC = c.ICC_STANDARD_CLASSES,
+        .dwICC = c.ICC_STANDARD_CLASSES | c.ICC_PROGRESS_CLASS,
     };
     try testing.expect(c.InitCommonControlsEx(&common_controls) != 0);
     const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
@@ -1849,10 +1892,12 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     surface.hwnd = null;
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
+    surface.progress_overlay = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
     surface.readonly_overlay = .{};
     surface.child_exited_overlay = .{};
+    surface.progress_enabled = true;
     surface.core_initialized = false;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
@@ -1889,6 +1934,8 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     surface.hwnd = renderer;
 
     var state: Test = .{};
+    try surface.progress_overlay.init(instance, host, null);
+    defer surface.progress_overlay.deinit();
     try surface.search_overlay.init(
         testing.allocator,
         instance,
@@ -1923,6 +1970,31 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     var target_core: CoreSurface = undefined;
     target_core.rt_surface = &surface;
     var app: App = undefined;
+    surface.app = &app;
+    try testing.expect(!try app.performAction(.app, .progress_report, .{
+        .state = .set,
+        .progress = 1,
+    }));
+    try testing.expect(try app.performAction(
+        .{ .surface = &target_core },
+        .progress_report,
+        .{ .state = .set, .progress = 37 },
+    ));
+    try testing.expect(surface.progress_overlay.isVisible());
+    try testing.expectEqual(@as(u8, 37), surface.progress_overlay.model.position);
+    surface.progress_enabled = false;
+    try testing.expect(try app.performAction(
+        .{ .surface = &target_core },
+        .progress_report,
+        .{ .state = .set, .progress = 99 },
+    ));
+    try testing.expect(!surface.progress_overlay.isVisible());
+    surface.progress_enabled = true;
+    try testing.expect(try app.performAction(
+        .{ .surface = &target_core },
+        .progress_report,
+        .{ .state = .set, .progress = 37 },
+    ));
     try testing.expect(!try app.performAction(.app, .readonly, .on));
     try testing.expect(!surface.readonly_overlay.isEnabled());
     try testing.expect(try app.performAction(
@@ -1961,6 +2033,7 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     var readonly_rect: c.RECT = undefined;
     var child_rect: c.RECT = undefined;
     var key_rect: c.RECT = undefined;
+    var progress_rect: c.RECT = undefined;
     try testing.expect(c.GetWindowRect(surface.search_overlay.hwnd, &search_rect) != 0);
     try testing.expect(c.GetWindowRect(
         surface.readonly_overlay.button,
@@ -1971,6 +2044,8 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
         &child_rect,
     ) != 0);
     try testing.expect(c.GetWindowRect(surface.key_state_overlay.hwnd, &key_rect) != 0);
+    try testing.expect(c.GetWindowRect(surface.progress_overlay.hwnd, &progress_rect) != 0);
+    try testing.expect(progress_rect.bottom <= search_rect.top);
     try testing.expect(readonly_rect.top >= search_rect.bottom);
     try testing.expect(key_rect.bottom <= child_rect.top);
 
@@ -2010,13 +2085,16 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     try testing.expectEqual(@as(usize, 1), state.child_closes);
 
     _ = c.ShowWindow(parent, c.SW_HIDE);
+    try testing.expect(c.IsWindowVisible(surface.progress_overlay.hwnd) == 0);
     try testing.expect(c.IsWindowVisible(surface.readonly_overlay.button) == 0);
     try testing.expect(surface.readonly_overlay.isEnabled());
     try testing.expect(surface.child_exited_overlay.isVisible());
     _ = c.ShowWindow(parent, c.SW_SHOWNA);
+    try testing.expect(c.IsWindowVisible(surface.progress_overlay.hwnd) != 0);
     try testing.expect(c.IsWindowVisible(surface.readonly_overlay.button) != 0);
 
     surface.refreshSystemSettings();
+    try testing.expect(surface.progress_overlay.isVisible());
     try testing.expect(surface.readonly_overlay.isEnabled());
     try testing.expect(surface.child_exited_overlay.isVisible());
 
@@ -2036,6 +2114,12 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
         @as(u32, 7),
         surface.child_exited_overlay.model.info.?.exit_code,
     );
+    try testing.expect(!try app.performAction(
+        .{ .surface = &target_core },
+        .progress_report,
+        .{ .state = .set, .progress = 99 },
+    ));
+    try testing.expectEqual(@as(u8, 37), surface.progress_overlay.model.position);
 }
 
 test "Win32 split Surface tree preserves stable ownership" {

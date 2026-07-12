@@ -341,7 +341,7 @@ prior title/progress work.
 
 ---
 
-## WTAB-6: Exact Window/Surface integration and lifecycle
+## WTAB-6: Exact Window/Surface integration and lifecycle ✅
 
 **Specs**: entire locked chain, especially `core-flows.md` Flows 3–8 and
 `tech-plan.md` existing-file changes
@@ -377,14 +377,14 @@ DPI/settings/owner state, queued close/focus
 
 **Acceptance criteria**:
 
-- [ ] App targets return false; no action guesses active Surface/Tab.
-- [ ] Prompts, progress, and overview target exact live ownership only.
-- [ ] Command palette/editor/overview visibility and focus are mutually safe.
-- [ ] Progress remains per split and never alters renderer input/wakeup/grid paths.
-- [ ] Overview remains correct through insert/remove/move/select/title/pwd/progress.
-- [ ] Exact destructive operations dispatch once with no post-dispatch access.
-- [ ] Owner/DPI/settings/teardown paths leave no stale timer/HWND/font/model state.
-- [ ] Existing Win32 input, renderer, tab, split, and status behavior remains green.
+- [x] App targets return false; no action guesses active Surface/Tab.
+- [x] Prompts, progress, and overview target exact live ownership only.
+- [x] Command palette/editor/overview visibility and focus are mutually safe.
+- [x] Progress remains per split and never alters renderer input/wakeup/grid paths.
+- [x] Overview remains correct through insert/remove/move/select/title/pwd/progress.
+- [x] Exact destructive operations dispatch once with no post-dispatch access.
+- [x] Owner/DPI/settings/teardown paths leave no stale timer/HWND/font/model state.
+- [x] Existing Win32 input, renderer, tab, split, and status behavior remains green.
 
 **Verification**:
 
@@ -395,6 +395,44 @@ DPI/settings/owner state, queued close/focus
 - `zig build test -Dtest-filter="Win32 command palette"`
 - `zig build`
 - `zig fmt --check` on every changed Zig file and `git diff --check`
+
+All integration gates passed on 2026-07-12. Window now owns and coordinates the
+command palette, title editor, and tab overview with mutual exclusion,
+owner-hide/minimize handling, settings refresh, focus restoration, and reverse
+teardown. Exact title/prompt/overview/progress/pwd actions reject app, foreign,
+closing, and stale targets rather than resolving focused/default state.
+
+Each Surface owns its native progress control and timer, initializes/unwinds it
+with existing chrome, gates it from the per-Surface `progress-style` value,
+excludes the scrollbar gutter, retains full renderer bounds, refreshes overview
+detail on reports and expiry, and cancels native state before host/core teardown.
+Window builds overview snapshots from ordered live Tabs, effective titles,
+active-Surface working directories, and textual progress state; insert/remove/
+move/select/split/title/pwd/progress seams refresh only when the popup is live.
+Activation and New Tab re-resolve exact context, while Close queues one exact
+Tab address and performs no post-dispatch access.
+
+Focused progress/overview/title/command/status tests, the complete hidden
+`Win32` sweep, input, split, Tab, production `zig build`, formatting, and diff
+checks passed. Tests remain offscreen and nonactivating.
+
+**Failure journal**:
+
+- Production integration made the standalone progress tests reachable through
+  Surface and exposed two lazy test-only errors: `try` on a void DPI helper and
+  a deliberately invalid but unaligned HWND constant. The fixture now uses the
+  void call directly and an aligned invalid handle that reaches USER32.
+- The real common-controls progress class showed that `PBM_SETMARQUEE(false)`
+  does not make determinate positions effective while `PBS_MARQUEE` remains in
+  the HWND style. Mode transitions now toggle that style bit, frame-refresh the
+  control, and reapply range/state/position with checked native errors.
+- The DPI fixture initially compared synthetic 192-DPI geometry against the
+  machine's actual initial DPI, which can already be 192. It now establishes an
+  explicit 96-DPI baseline before verifying scale and exact right-inset width.
+- Additional exact `performAction` instantiations exceeded Zig's default branch
+  quota in the shared reflected `Action.Value` resolver. A local 2,000-branch
+  quota on that generic helper covers the existing action union without raising
+  quotas across unrelated compilation.
 
 **Rollback**: restore unsupported/discarded App cases and remove complete
 Window/Surface-owned component fields together; do not leave partial init state.

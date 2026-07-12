@@ -695,10 +695,12 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.hwnd = null;
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
+    surface.progress_overlay = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
     surface.readonly_overlay = .{};
     surface.child_exited_overlay = .{};
+    surface.progress_enabled = true;
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;

@@ -417,7 +417,7 @@ fn rebuildRows(self: *TabOverview) !void {
         item.iItem = @intCast(row);
         item.iSubItem = 0;
         item.pszText = title.ptr;
-        item.lParam = @intCast(entry.address);
+        item.lParam = @bitCast(entry.address);
         if (c.SendMessageW(
             self.results,
             c.LVM_INSERTITEMW,
