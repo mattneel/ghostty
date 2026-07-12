@@ -149,10 +149,35 @@ pub inline fn setBkColorAddress(dc: usize, color: c.COLORREF) c.COLORREF {
 }
 
 test "Win32 special insert-after handles do not require pointer alignment" {
-    const testing = @import("std").testing;
+    const std = @import("std");
+    const testing = std.testing;
+    const Test = struct {
+        fn expectTopmost(hwnd: c.HWND, expected: bool) !void {
+            // The topmost band is global desktop state. Interactive window
+            // managers may adjust it concurrently, so repeat the same API
+            // transition for a short bounded interval before failing.
+            for (0..10) |_| {
+                try testing.expect(setWindowPosAfter(
+                    hwnd,
+                    if (expected) -1 else -2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+                ) != 0);
+                const ex_style: c.DWORD = @truncate(@as(usize, @bitCast(
+                    c.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE),
+                )));
+                if ((ex_style & c.WS_EX_TOPMOST != 0) == expected) return;
+                std.Thread.sleep(std.time.ns_per_ms);
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
     const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
         return error.GetModuleHandleFailed);
-    const static_class = @import("std").unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
     const hwnd = c.CreateWindowExW(
         c.WS_EX_TOOLWINDOW,
         static_class,
@@ -169,31 +194,6 @@ test "Win32 special insert-after handles do not require pointer alignment" {
     ) orelse return error.CreateTestWindowFailed;
     defer _ = c.DestroyWindow(hwnd);
 
-    try testing.expect(setWindowPosAfter(
-        hwnd,
-        -1,
-        0,
-        0,
-        0,
-        0,
-        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
-    ) != 0);
-    var ex_style: c.DWORD = @truncate(@as(usize, @bitCast(
-        c.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE),
-    )));
-    try testing.expect(ex_style & c.WS_EX_TOPMOST != 0);
-
-    try testing.expect(setWindowPosAfter(
-        hwnd,
-        -2,
-        0,
-        0,
-        0,
-        0,
-        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
-    ) != 0);
-    ex_style = @truncate(@as(usize, @bitCast(
-        c.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE),
-    )));
-    try testing.expect(ex_style & c.WS_EX_TOPMOST == 0);
+    try Test.expectTopmost(hwnd, true);
+    try Test.expectTopmost(hwnd, false);
 }

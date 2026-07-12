@@ -130,7 +130,7 @@ Each terminal surface can retain its own D3D11 swap chain. That preserves the re
   lifetime safety. Each split independently presents its active key-table stack
   and pending sequence in a DPI-aware, nonactivating native indicator.
 
-- [ ] Child-exited and read-only overlays
+- [x] Child-exited and read-only overlays
 
 - [ ] Tab titles, progress state and tab overview
 

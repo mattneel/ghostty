@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Core Flows: Native Windows Surface Status Overlays
 
 ## Flow 1: Enable read-only mode

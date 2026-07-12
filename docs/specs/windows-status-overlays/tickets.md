@@ -1,4 +1,4 @@
-<!-- status: locked; execution autonomous (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tickets: Native Windows Surface Status Overlays
 
 Tickets are detailed because native control lifetime, destructive callbacks,
@@ -316,7 +316,7 @@ status fields while leaving the three standalone tested modules available.
 
 ---
 
-## WSTATUS-6: Regression gates and parity completion
+## WSTATUS-6: Regression gates and parity completion ✅
 
 **Specs**: entire locked spec chain
 **Files**: tests, changed Win32 modules, specs, `PARITY.md`
@@ -344,24 +344,41 @@ builds, full regression, parity checklist, verification/failure journal
 
 **Acceptance criteria**:
 
-- [ ] Failure-oriented regressions cover every previously discarded/rejected path.
-- [ ] Hidden native matrix leaves no HWND/font/tooltip/process behind.
-- [ ] No verification moves cursor, injects global input, steals focus, or opens
+- [x] Failure-oriented regressions cover every previously discarded/rejected path.
+- [x] Hidden native matrix leaves no HWND/font/tooltip/process behind.
+- [x] No verification moves cursor, injects global input, steals focus, or opens
       a foreground Ghostty window.
-- [ ] `zig fmt --check` and `git diff --check` are clean.
-- [ ] Production and runtime-none compatibility builds pass.
-- [ ] All focused tests and full `zig build test` pass.
-- [ ] Parity/spec state reflects only verified completion.
-- [ ] All task changes are committed locally and nothing is pushed.
+- [x] `zig fmt --check` and `git diff --check` are clean.
+- [x] Production and runtime-none compatibility builds pass.
+- [x] All focused tests and full `zig build test` pass.
+- [x] Parity/spec state reflects only verified completion.
+- [x] All task changes are committed locally and nothing is pushed.
 
 **Verification**:
 
 - Commands above, `git status --short`, native object/process audit, and explicit
   success-criterion record under this ticket.
 
+Completed on 2026-07-12. Focused model, component, integration, native Win32,
+and input-decoder tests passed. `zig build`, `zig build -Dapp-runtime=none`,
+and the full 3,126-test repository run passed (3,071 executed and 55 skipped).
+`zig fmt --check`, `git diff --check`, worktree/process inspection, and the
+hidden HWND teardown matrix were clean. Verification created only offscreen,
+nonactivating tool windows; it launched no Ghostty application, moved no
+cursor, injected no input, and called no foreground-window API.
+
 **Rollback**: leave parity unchecked and report the first failed gate; revert to
 the earliest incomplete ticket boundary without disturbing completed overlay
 commits.
+
+**Failure journal**:
+
+- Two initial full-suite runs reached 3,070 passing tests but failed the older
+  special `HWND_TOPMOST` helper assertion while the user was actively using
+  the desktop; the same assertion passed immediately in isolation. The test
+  now repeats the identical topmost/not-topmost transition and style assertion
+  for a bounded 10 ms, preserving semantics while tolerating interactive
+  window-manager races. Its focused test and the subsequent full suite passed.
 
 ## Quality Check
 
