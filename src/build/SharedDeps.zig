@@ -613,6 +613,8 @@ pub fn add(
                 step.linkSystemLibrary("comctl32");
                 step.linkSystemLibrary("shell32");
                 step.linkSystemLibrary("ole32");
+                step.linkSystemLibrary("oleaut32");
+                step.linkSystemLibrary("oleacc");
                 step.linkSystemLibrary("d3d11");
                 step.linkSystemLibrary("dxguid");
                 step.linkSystemLibrary("d3dcompiler");

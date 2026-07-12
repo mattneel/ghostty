@@ -17,6 +17,7 @@ const SearchOverlay = @import("SearchOverlay.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const TitleEditor = @import("TitleEditor.zig");
 const TabOverview = @import("TabOverview.zig");
+const Accessibility = @import("Accessibility.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -41,6 +42,7 @@ tab_overview_class_registered: bool = false,
 split_overlay_class_registered: bool = false,
 surface_class_registered: bool = false,
 com_initialized: bool = false,
+accessibility: Accessibility = .{},
 quitting: bool = false,
 
 pub const Options = struct {};
@@ -82,6 +84,10 @@ pub fn init(self: *App, core_app: *CoreApp, _: Options) !void {
         .thread_id = c.GetCurrentThreadId(),
         .com_initialized = true,
     };
+    self.accessibility.init() catch |err| {
+        log.warn("unable to initialize Windows accessibility annotations error={}", .{err});
+    };
+    errdefer self.accessibility.deinit();
 
     // Create the thread message queue before any worker can call wakeup().
     var msg: c.MSG = std.mem.zeroes(c.MSG);
@@ -158,6 +164,7 @@ pub fn terminate(self: *App) void {
         }
         self.window_class_registered = false;
     }
+    self.accessibility.deinit();
     self.config.deinit();
     if (self.com_initialized) {
         c.CoUninitialize();

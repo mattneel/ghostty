@@ -1,6 +1,7 @@
 //! Native Windows application runtime.
 
 pub const App = @import("win32/App.zig");
+pub const Accessibility = @import("win32/Accessibility.zig");
 pub const Surface = @import("win32/Surface.zig");
 pub const Tab = @import("win32/Tab.zig");
 pub const Window = @import("win32/Window.zig");
