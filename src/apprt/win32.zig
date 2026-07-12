@@ -13,5 +13,6 @@ pub const SearchModel = @import("win32/SearchModel.zig");
 pub const SearchOverlay = @import("win32/SearchOverlay.zig");
 pub const KeyLabel = @import("win32/KeyLabel.zig");
 pub const KeyStateModel = @import("win32/KeyStateModel.zig");
+pub const KeyStateOverlay = @import("win32/KeyStateOverlay.zig");
 
 pub const resourcesDir = @import("../os/main.zig").resourcesDir;

@@ -55,7 +55,7 @@ All three gates passed on 2026-07-12.
 
 ---
 
-## WOVERLAY-2: Native per-surface key-state indicator
+## WOVERLAY-2: Native per-surface key-state indicator ✅
 
 **Specs**: `core-flows.md` Flows 6–8, `tech-plan.md` `KeyStateOverlay`
 **Files**: `src/apprt/win32/{KeyStateOverlay,Surface,App}.zig`,
@@ -81,12 +81,12 @@ key-sequence/table action routing, focus and drag behavior
 
 **Acceptance criteria**:
 
-- [ ] Indicator shows iff table or sequence state is nonempty.
-- [ ] State remains independent per split and survives inactive tab hiding.
-- [ ] Indicator never takes terminal focus or changes core focus state.
-- [ ] Vertical drag snaps between bottom-center and top-center.
-- [ ] 100%/200% DPI changes both font and geometry.
-- [ ] Partial init and repeated teardown leak no HWND/font/model/userdata.
+- [x] Indicator shows iff table or sequence state is nonempty.
+- [x] State remains independent per split and survives inactive tab hiding.
+- [x] Indicator never takes terminal focus or changes core focus state.
+- [x] Vertical drag snaps between bottom-center and top-center.
+- [x] 100%/200% DPI changes both font and geometry.
+- [x] Partial init and repeated teardown leak no HWND/font/model/userdata.
 
 **Verification**:
 
@@ -94,7 +94,32 @@ key-sequence/table action routing, focus and drag behavior
 - `zig build test -Dtest-filter="Win32 split"`
 - `zig build`
 
+All three gates passed on 2026-07-12 after the failure-journal fixes below.
+
 **Rollback**: remove App routing and Surface-owned overlay; leave pure modules.
+
+**Failure journal**:
+
+- Initial focused compile rejected a single-line `defer if` whose body was an
+  assignment discard. The lifetime logic was correct; Zig requires a block in
+  that form. Wrapped the `SelectObject` restoration in a defer block and kept
+  the same GDI ownership behavior.
+- The integrated build exposed that Ghostty's W3C key enum ends at F25, not
+  F35. Restricted the contiguous function-key formatter to the authoritative
+  enum range; this preserves exhaustive fallback behavior for later keys.
+- The hidden-HWND visibility assertion initially observed the hidden parent,
+  because `IsWindowVisible` includes ancestor visibility. Showed the test owner
+  without activation at its offscreen coordinates so the assertion now tests
+  the indicator's own show/hide state.
+- The DPI comparison assumed the test process started at 96 DPI, but this
+  machine's per-monitor context inherited a scaled system DPI. Set the baseline
+  font explicitly to 96 before comparing it with 192, making the regression
+  deterministic on high-DPI developer and CI hosts.
+- The split ownership regression crashed while destroying reference-only test
+  surfaces because those fixtures intentionally begin as `undefined` and did
+  not initialize the newly owned overlay. Initialized the overlay in both
+  Surface and Tab reference fixtures, preserving full production teardown and
+  final-unref coverage.
 
 ---
 

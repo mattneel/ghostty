@@ -418,6 +418,14 @@ pub fn performAction(
             const surface = self.targetSurface(target) orelse return false;
             surface.setSearchSelected(value.selected);
         },
+        .key_sequence => switch (target) {
+            .app => return false,
+            .surface => |surface| try surface.rt_surface.updateKeySequence(value),
+        },
+        .key_table => switch (target) {
+            .app => return false,
+            .surface => |surface| try surface.rt_surface.updateKeyTable(value),
+        },
         .quit_timer => if (value == .start and self.windows.items.len == 0) {
             self.quit(false);
         },
@@ -437,8 +445,6 @@ pub fn performAction(
         .color_change,
         .command_finished,
         .progress_report,
-        .key_sequence,
-        .key_table,
         .readonly,
         => {},
 

@@ -16,6 +16,7 @@ const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 const NativeScrollbar = @import("Scrollbar.zig");
 const NativeSearchOverlay = @import("SearchOverlay.zig");
+const NativeKeyStateOverlay = @import("KeyStateOverlay.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -34,6 +35,7 @@ hwnd: c.HWND,
 overlay_hwnd: c.HWND = null,
 scrollbar: NativeScrollbar = .{},
 search_overlay: NativeSearchOverlay = .{},
+key_state_overlay: NativeKeyStateOverlay = .{},
 ref_count: usize = 1,
 ui_thread_id: c.DWORD,
 core_surface: CoreSurface = undefined,
@@ -83,6 +85,7 @@ pub fn init(
         .overlay_hwnd = null,
         .scrollbar = .{},
         .search_overlay = .{},
+        .key_state_overlay = .{},
         .cursor = cursor,
         .ui_thread_id = c.GetCurrentThreadId(),
     };
@@ -195,6 +198,13 @@ pub fn init(
     );
     errdefer self.search_overlay.deinit();
 
+    try self.key_state_overlay.init(
+        app.core_app.alloc,
+        app.instance,
+        host_hwnd,
+    );
+    errdefer self.key_state_overlay.deinit();
+
     // CreateWindowEx starts hidden, while the renderer defaults to visible.
     // Synchronize that state before App presents the fully initialized window.
     self.layoutHost();
@@ -206,6 +216,7 @@ pub fn deinit(self: *Surface) void {
     self.closing = true;
 
     self.cancelClipboardOperations();
+    self.key_state_overlay.deinit();
     self.search_overlay.deinit();
     self.scrollbar.deinit();
 
@@ -493,6 +504,7 @@ fn layoutHost(self: *Surface) void {
         dpi,
         self.scrollbar.gutterWidth(dpi),
     );
+    self.key_state_overlay.layout(width, height, dpi);
     self.layoutInactiveOverlay(0, 0, width, height, self.inactive_overlay_visible);
 }
 
@@ -564,6 +576,19 @@ pub fn setSearchTotal(self: *Surface, total: ?usize) void {
 
 pub fn setSearchSelected(self: *Surface, selected: ?usize) void {
     self.search_overlay.setSelected(selected);
+}
+
+pub fn updateKeySequence(
+    self: *Surface,
+    value: apprt.action.KeySequence,
+) !void {
+    try self.key_state_overlay.keySequence(value);
+    self.layoutHost();
+}
+
+pub fn updateKeyTable(self: *Surface, value: apprt.action.KeyTable) !void {
+    try self.key_state_overlay.keyTable(value);
+    self.layoutHost();
 }
 
 fn searchChanged(userdata: *anyopaque, text: []const u8) void {
@@ -694,6 +719,10 @@ pub fn hostWindowProc(
             const control: usize = @bitCast(lparam);
             if (surface.scrollbar.handleScroll(wparam, control)) return 0;
         },
+        c.WM_CTLCOLORSTATIC => if (surface.key_state_overlay.handleColor(
+            wparam,
+            lparam,
+        )) |result| return result,
         c.WM_NCDESTROY => {
             _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             surface.host_hwnd = null;
@@ -974,6 +1003,9 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
     self.search_overlay.updateDpi(dpi_y) catch |err| {
         log.warn("unable to update native search font for DPI error={}", .{err});
     };
+    self.key_state_overlay.updateDpi(dpi_y) catch |err| {
+        log.warn("unable to update key-state font for DPI error={}", .{err});
+    };
     self.layoutHost();
     const default_dpi: f32 = @floatFromInt(c.USER_DEFAULT_SCREEN_DPI);
     self.core_surface.contentScaleCallback(.{
@@ -985,6 +1017,9 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
 pub fn refreshSystemSettings(self: *Surface) void {
     self.search_overlay.updateDpi(c.GetDpiForWindow(self.host_hwnd)) catch |err| {
         log.warn("unable to refresh native search font error={}", .{err});
+    };
+    self.key_state_overlay.updateDpi(c.GetDpiForWindow(self.host_hwnd)) catch |err| {
+        log.warn("unable to refresh key-state font error={}", .{err});
     };
     self.layoutHost();
 }
@@ -1379,6 +1414,7 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
     surface.search_overlay = .{};
+    surface.key_state_overlay = .{};
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
@@ -1466,6 +1502,7 @@ test "Win32 surface host preserves renderer identity and child layout" {
     surface.overlay_hwnd = null;
     surface.scrollbar = .{};
     surface.search_overlay = .{};
+    surface.key_state_overlay = .{};
     surface.core_initialized = false;
     surface.closing = false;
     surface.inactive_overlay_visible = false;

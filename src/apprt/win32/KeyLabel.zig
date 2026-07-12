@@ -65,7 +65,7 @@ fn formatPhysical(
         return true;
     }
     if (key_value >= @intFromEnum(input.Key.f1) and
-        key_value <= @intFromEnum(input.Key.f35))
+        key_value <= @intFromEnum(input.Key.f25))
     {
         try writer.print("F{d}", .{key_value - @intFromEnum(input.Key.f1) + 1});
         return true;
