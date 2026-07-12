@@ -132,7 +132,7 @@ Each terminal surface can retain its own D3D11 swap chain. That preserves the re
 
 - [x] Child-exited and read-only overlays
 
-- [ ] Tab titles, progress state and tab overview
+- [x] Tab titles, progress state and tab overview
 
 - [ ] Correct focus and accessibility hierarchy
 

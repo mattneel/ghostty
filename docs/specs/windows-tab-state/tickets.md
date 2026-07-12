@@ -1,4 +1,4 @@
-<!-- status: locked; execution autonomous (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tickets: Native Windows Tab State and Overview
 
 Tickets are intentionally detailed because borrowed title memory, modeless
@@ -439,7 +439,7 @@ Window/Surface-owned component fields together; do not leave partial init state.
 
 ---
 
-## WTAB-7: Regression gates and parity completion
+## WTAB-7: Regression gates and parity completion ✅
 
 **Specs**: entire locked spec chain
 **Files**: tests, changed modules, specs, `PARITY.md`
@@ -468,21 +468,33 @@ builds, full regression, parity checklist, verification/failure journal
 
 **Acceptance criteria**:
 
-- [ ] Failure-oriented regressions cover borrowed memory, allocation failure,
+- [x] Failure-oriented regressions cover borrowed memory, allocation failure,
       stale identity, timer generation, exact destructive action, and teardown.
-- [ ] Hidden native matrix leaves no HWND/font/timer/process/model state behind.
-- [ ] No verification moves cursor, injects global input, steals focus, calls a
+- [x] Hidden native matrix leaves no HWND/font/timer/process/model state behind.
+- [x] No verification moves cursor, injects global input, steals focus, calls a
       foreground-window API, or opens a visible Ghostty app window.
-- [ ] `zig fmt --check` and `git diff --check` are clean.
-- [ ] Production and runtime-none compatibility builds pass.
-- [ ] All focused tests and full `zig build test` pass.
-- [ ] Parity/spec state reflects only verified completion.
-- [ ] All task changes are committed locally and nothing is pushed.
+- [x] `zig fmt --check` and `git diff --check` are clean.
+- [x] Production and runtime-none compatibility builds pass.
+- [x] All focused tests and full `zig build test` pass.
+- [x] Parity/spec state reflects only verified completion.
+- [x] All task changes are committed locally and nothing is pushed.
 
 **Verification**:
 
 - Commands above plus `git status --short`, process audit, and explicit
   success-criterion record under this ticket.
+
+Completed on 2026-07-12. Pure title/progress/overview models, OSC 9;3 stream,
+standalone native controls, exact Window/Surface integration, command-palette,
+status-chrome, native Win32, input, split, and Tab tests passed. `zig build`,
+`zig build -Dapp-runtime=none`, and the full repository `zig build test` run
+passed; the full suite completed in 221.6 seconds. Formatting, diff, worktree,
+and process audits were clean.
+
+Verification used only pure tests and offscreen `WS_EX_TOOLWINDOW` fixtures
+shown with `SW_SHOWNA` where native visibility/z-order semantics required it.
+It launched no Ghostty application, moved no cursor, injected no input, called
+no foreground-window API from a test, and left no Ghostty process running.
 
 **Rollback**: leave parity unchecked and report the first failed gate; revert to
 the earliest incomplete ticket boundary without disturbing completed tickets.

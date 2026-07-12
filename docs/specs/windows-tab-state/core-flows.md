@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Core Flows: Native Windows Tab State and Overview
 
 ## Flow 1: Terminal/config title update
