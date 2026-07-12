@@ -124,7 +124,11 @@ Each terminal surface can retain its own D3D11 swap chain. That preserves the re
   scrollbar follows terminal history without changing the renderer's grid and
   safely maps histories larger than the Win32 integer range.
 
-- [ ] Command palette and key-sequence overlays
+- [x] Command palette and key-sequence overlays: each Window now owns a native,
+  Unicode-searchable command launcher populated from current config commands,
+  shortcuts, and live surface jumps with exact-target and destructive-action
+  lifetime safety. Each split independently presents its active key-table stack
+  and pending sequence in a DPI-aware, nonactivating native indicator.
 
 - [ ] Child-exited and read-only overlays
 

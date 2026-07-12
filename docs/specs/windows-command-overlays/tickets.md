@@ -1,4 +1,4 @@
-<!-- status: locked; execution autonomous (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tickets: Native Windows Command and Key-State Overlays
 
 Tickets are detailed and sequential. They share lifetime-sensitive App, Window,
@@ -292,7 +292,7 @@ offscreen matrix.
 
 ---
 
-## WOVERLAY-6: Regression gates and parity completion
+## WOVERLAY-6: Regression gates and parity completion ✅
 
 **Specs**: entire locked spec chain
 **Files**: tests, changed Win32 modules, specs, `PARITY.md`
@@ -316,18 +316,48 @@ full regressions, parity checklist, verification journal
 
 **Acceptance criteria**:
 
-- [ ] Failure-oriented tests cover prior unsupported/discarded behavior.
-- [ ] Offscreen smoke leaves no Ghostty process/window behind.
-- [ ] `zig fmt --check` and `git diff --check` are clean.
-- [ ] Production and runtime-none compatibility builds pass.
-- [ ] All focused tests and full `zig build test` pass.
-- [ ] Parity checklist reflects only verified completion.
-- [ ] All task changes are committed and not pushed.
+- [x] Failure-oriented tests cover prior unsupported/discarded behavior.
+- [x] Offscreen smoke leaves no Ghostty process/window behind.
+- [x] `zig fmt --check` and `git diff --check` are clean.
+- [x] Production and runtime-none compatibility builds pass.
+- [x] All focused tests and full `zig build test` pass.
+- [x] Parity checklist reflects only verified completion.
+- [x] All task changes are committed and not pushed.
 
 **Verification**:
 
-- Commands above, `git status --short`, process check, and explicit criterion
-  audit recorded under this ticket.
+- `zig fmt --check` on every changed Zig file and `git diff --check` passed.
+- Focused `KeyLabel`, `KeyStateModel`, `CommandPaletteModel`, Win32 key-state,
+  command-palette, native-control, input, tab, and split tests passed.
+- `zig build` and `zig build -Dapp-runtime=none` passed.
+- Full `zig build test` passed in 249.6 seconds.
+- The shipped executable opened the real native palette through queued renderer
+  input, performed Unicode case-fold filtering (`STRASSETEST` matching
+  `StraßeTest`), activated an exact-surface command, presented and completed a
+  configured key sequence, created a split, and separately executed `New Tab`
+  from one filtered row. Deterministic hidden-HWND tests cover native mouse
+  notification, no-match behavior, owner dismissal, DPI, and destructive
+  callback teardown without taking over the interactive desktop.
+- The final Win32 process check found no Ghostty process or window. All six
+  overlay tickets are committed locally and nothing was pushed.
+
+**Failure journal**:
+
+- The first PowerShell smoke revisions used `$PID` and `$Host` as helper-local
+  names, but both are read-only automatic variables. Renamed them; no product
+  code was involved.
+- A cross-process `SetWindowTextW` probe did not drive `EN_CHANGE`, and raw
+  cross-process mouse messages did not reliably reproduce ListView
+  `NM_CLICK`. Queued `WM_CHAR` exercises the real edit path; mouse activation
+  remains covered by the same-process hidden native-control regression, which
+  sends the authoritative notification without global input injection.
+- Capturing verbose debug stderr without draining it introduced pipe
+  backpressure in one harness revision. Removed that probe design and retained
+  bounded, non-interactive verification.
+- One production install retry encountered `AccessDenied` while the executable
+  image handle from an aborted smoke was still closing. A process audit showed
+  no surviving Ghostty instance, and an unchanged retry passed before the
+  compatibility build and full suite.
 
 **Rollback**: leave parity unchecked and report the first failed gate; revert to
 the earliest incomplete ticket boundary.

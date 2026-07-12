@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tech Plan: Native Windows Command and Key-State Overlays
 
 ## Architecture Overview
