@@ -37,8 +37,9 @@ pub const StreamHandler = struct {
     renderer_mailbox: *renderer.Thread.Mailbox,
 
     /// A handle to wake up the renderer. This hints to the renderer that
-    /// a repaint should happen.
-    renderer_wakeup: xev.Async,
+    /// a repaint should happen. This is shared with Termio and must never be
+    /// replaced by a copied Async because IOCP registration is stored in it.
+    renderer_wakeup: *xev.Async,
 
     /// The default cursor state. This is used with CSI q. This is
     /// set to true when we're currently in the default cursor state.
@@ -1576,3 +1577,94 @@ pub const StreamHandler = struct {
         self.surfaceMessageWriter(.{ .progress_report = report });
     }
 };
+
+test "renderer wakeup reaches the registered IOCP waiter within budget" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const wakeup_budget_ms = 250;
+    const State = struct {
+        woke: bool = false,
+        timed_out: bool = false,
+    };
+    const Producer = struct {
+        handler: *StreamHandler,
+        notify_error: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            // Ensure the renderer loop is blocked in IOCP before notifying it,
+            // matching output arriving on the termio thread.
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+            self.handler.queueRender() catch |err| {
+                self.notify_error = err;
+            };
+        }
+    };
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+
+    var renderer_wakeup = try xev.Async.init();
+    defer renderer_wakeup.deinit();
+    var wakeup_completion: xev.Completion = .{};
+
+    var timeout = try xev.Timer.init();
+    defer timeout.deinit();
+    var timeout_completion: xev.Completion = .{};
+
+    var state: State = .{};
+    renderer_wakeup.wait(
+        &loop,
+        &wakeup_completion,
+        State,
+        &state,
+        (struct {
+            fn callback(
+                state_: ?*State,
+                _: *xev.Loop,
+                _: *xev.Completion,
+                result: xev.Async.WaitError!void,
+            ) xev.CallbackAction {
+                _ = result catch unreachable;
+                state_.?.woke = true;
+                return .disarm;
+            }
+        }).callback,
+    );
+    timeout.run(
+        &loop,
+        &timeout_completion,
+        wakeup_budget_ms,
+        State,
+        &state,
+        (struct {
+            fn callback(
+                state_: ?*State,
+                _: *xev.Loop,
+                _: *xev.Completion,
+                result: xev.Timer.RunError!void,
+            ) xev.CallbackAction {
+                _ = result catch unreachable;
+                state_.?.timed_out = true;
+                return .disarm;
+            }
+        }).callback,
+    );
+
+    // queueRender only touches renderer_wakeup, so the remaining handler
+    // fields intentionally stay undefined in this focused integration test.
+    var handler: StreamHandler = undefined;
+    handler.renderer_wakeup = &renderer_wakeup;
+
+    var producer: Producer = .{ .handler = &handler };
+    const start = try std.time.Instant.now();
+    const producer_thread = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+    errdefer producer_thread.join();
+    try loop.run(.once);
+    producer_thread.join();
+    const elapsed = (try std.time.Instant.now()).since(start);
+
+    if (producer.notify_error) |err| return err;
+    try std.testing.expect(state.woke);
+    try std.testing.expect(!state.timed_out);
+    try std.testing.expect(elapsed < wakeup_budget_ms * std.time.ns_per_ms);
+}

@@ -1392,8 +1392,19 @@ jobs:
   test-windows:
     if: github.repository == 'ghostty-org/ghostty' && needs.skip.outputs.skip != 'true'
     needs: skip
+    name: Test Windows - ${{ matrix.name }}
     runs-on: namespace-profile-ghostty-windows
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Native Win32/D3D11
+            build_options: ""
+            native: true
+          - name: Runtime-none OpenGL
+            build_options: -Dapp-runtime=none
+            native: false
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -1402,7 +1413,63 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
 
       - name: Test
-        run: zig build -Dapp-runtime=none test
+        run: zig build ${{ matrix.build_options }} test
+
+      - name: Build native release
+        if: matrix.native
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Test native console launcher
+        if: matrix.native
+        shell: pwsh
+        run: |
+          $launcher = (Resolve-Path "zig-out/bin/ghostty.exe").Path
+          $gui = (Resolve-Path "zig-out/bin/ghostty-gui.exe").Path
+
+          function Get-PeSubsystem([string] $path) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            return [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          }
+
+          if ((Get-PeSubsystem $launcher) -ne 3) {
+            throw "ghostty.exe is not a console-subsystem executable"
+          }
+          if ((Get-PeSubsystem $gui) -ne 2) {
+            throw "ghostty-gui.exe is not a GUI-subsystem executable"
+          }
+
+          $stdout = Join-Path $env:RUNNER_TEMP "ghostty-version.txt"
+          $stderr = Join-Path $env:RUNNER_TEMP "ghostty-version.err.txt"
+          & $launcher +version 1> $stdout 2> $stderr
+          if ($LASTEXITCODE -ne 0) {
+            throw "PowerShell +version exited with $LASTEXITCODE"
+          }
+          if ((Get-Content -Raw $stdout) -notmatch '^Ghostty ') {
+            throw "PowerShell +version did not redirect stdout"
+          }
+
+          & $launcher --version 1> $stdout 2> $stderr
+          if ($LASTEXITCODE -ne 0) {
+            throw "PowerShell --version exited with $LASTEXITCODE"
+          }
+          if ((Get-Content -Raw $stdout) -notmatch '^Ghostty ') {
+            throw "PowerShell --version did not redirect stdout"
+          }
+
+          & $launcher +definitely-invalid 1> $null 2> $stderr
+          if ($LASTEXITCODE -ne 1) {
+            throw "Invalid action did not propagate exit code 1"
+          }
+
+          $cmdline = "`"$launcher`" +version 1>`"$stdout`" 2>`"$stderr`""
+          & cmd.exe /d /s /c $cmdline
+          if ($LASTEXITCODE -ne 0) {
+            throw "cmd.exe +version exited with $LASTEXITCODE"
+          }
+          if ((Get-Content -Raw $stdout) -notmatch '^Ghostty ') {
+            throw "cmd.exe +version did not redirect stdout"
+          }
 
   test-i18n:
     strategy:

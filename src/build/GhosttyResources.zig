@@ -53,7 +53,9 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
             try steps.append(b.allocator, &source_install.step);
         }
 
-        // Windows doesn't have the binaries below.
+        // Windows doesn't have the POSIX terminfo compiler tools below. The
+        // source remains available for inspection/manual installation, but it
+        // must never be exported as a compiled TERMINFO database at runtime.
         if (os_tag == .windows) break :terminfo;
 
         // Convert to termcap source format if thats helpful to people and

@@ -1,6 +1,9 @@
 const std = @import("std");
 const windows = std.os.windows;
 
+pub const Job = @import("windows/Job.zig");
+pub const command_line = @import("windows/command_line.zig");
+
 // Export any constants or functions we need from the Windows API so
 // we can just import one file.
 pub const kernel32 = windows.kernel32;
@@ -29,6 +32,8 @@ pub const STARTUPINFOW = windows.STARTUPINFOW;
 pub const STARTF_USESTDHANDLES = windows.STARTF_USESTDHANDLES;
 pub const SYNCHRONIZE = windows.SYNCHRONIZE;
 pub const WAIT_FAILED = windows.WAIT_FAILED;
+pub const WAIT_OBJECT_0 = windows.WAIT_OBJECT_0;
+pub const WAIT_TIMEOUT = windows.WAIT_TIMEOUT;
 pub const FALSE = windows.FALSE;
 pub const TRUE = windows.TRUE;
 
@@ -36,6 +41,7 @@ pub const exp = struct {
     pub const HPCON = windows.LPVOID;
 
     pub const CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    pub const CREATE_SUSPENDED = 0x00000004;
     pub const EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     pub const LPPROC_THREAD_ATTRIBUTE_LIST = ?*anyopaque;
     pub const FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000;
@@ -100,6 +106,17 @@ pub const exp = struct {
             lpStartupInfo: *windows.STARTUPINFOW,
             lpProcessInformation: *windows.PROCESS_INFORMATION,
         ) callconv(.winapi) windows.BOOL;
+        pub extern "kernel32" fn DeleteProcThreadAttributeList(
+            lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
+        ) callconv(.winapi) void;
+        pub extern "kernel32" fn ResumeThread(
+            hThread: windows.HANDLE,
+        ) callconv(.winapi) windows.DWORD;
+        pub extern "kernel32" fn OpenProcess(
+            dwDesiredAccess: windows.DWORD,
+            bInheritHandle: windows.BOOL,
+            dwProcessId: windows.DWORD,
+        ) callconv(.winapi) ?windows.HANDLE;
         /// https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getcomputernamea
         pub extern "kernel32" fn GetComputerNameA(
             lpBuffer: windows.LPSTR,

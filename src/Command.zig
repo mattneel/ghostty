@@ -101,6 +101,12 @@ rt_post_fork_info: RtPostForkInfo,
 pseudo_console: if (builtin.os.tag == .windows) ?windows.exp.HPCON else void =
     if (builtin.os.tag == .windows) null else {},
 
+/// Optional non-owning Windows Job Object. When set, the process is created
+/// suspended, assigned to the job, and only then allowed to execute so no
+/// descendant can escape the job during startup.
+job: if (builtin.os.tag == .windows) ?*const windows.Job else void =
+    if (builtin.os.tag == .windows) null else {},
+
 /// User data that is sent to the callback. Set with setData and getData
 /// for a more user-friendly API.
 data: ?*anyopaque = null,
@@ -268,9 +274,9 @@ fn startWindows(self: *Command, arena: Allocator) !void {
     // It also preserves the child's argv[0] as written by the caller
     // rather than replacing it with the resolved absolute path.
     const command_line = if (self.args.len > 0)
-        try windowsCreateCommandLine(arena, self.args)
+        try windows.command_line.serialize(arena, self.args)
     else
-        try windowsCreateCommandLine(arena, &.{self.path});
+        try windows.command_line.serialize(arena, &.{self.path});
     const command_line_w = try std.unicode.utf8ToUtf16LeAllocZ(arena, command_line);
     const env_w = if (self.env) |env_map| try createWindowsEnvBlock(arena, env_map) else null;
 
@@ -305,6 +311,9 @@ fn startWindows(self: *Command, arena: Allocator) !void {
             0,
             &attribute_list_size,
         ) == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
+        errdefer windows.exp.kernel32.DeleteProcThreadAttributeList(
+            attribute_list_buf.ptr,
+        );
 
         if (windows.exp.kernel32.UpdateProcThreadAttribute(
             attribute_list_buf.ptr,
@@ -323,6 +332,8 @@ fn startWindows(self: *Command, arena: Allocator) !void {
         const stderr = if (self.stderr) |f| f.handle else null_fd.?;
         break :b .{ null, stdin, stdout, stderr };
     };
+    defer if (attribute_list != null)
+        windows.exp.kernel32.DeleteProcThreadAttributeList(attribute_list);
 
     var startup_info_ex = windows.exp.STARTUPINFOEX{
         .StartupInfo = .{
@@ -350,6 +361,7 @@ fn startWindows(self: *Command, arena: Allocator) !void {
 
     var flags: windows.DWORD = windows.exp.CREATE_UNICODE_ENVIRONMENT;
     if (attribute_list != null) flags |= windows.exp.EXTENDED_STARTUPINFO_PRESENT;
+    if (self.job != null) flags |= windows.exp.CREATE_SUSPENDED;
 
     var process_information: windows.PROCESS_INFORMATION = undefined;
     if (windows.exp.kernel32.CreateProcessW(
@@ -364,6 +376,24 @@ fn startWindows(self: *Command, arena: Allocator) !void {
         @ptrCast(&startup_info_ex.StartupInfo),
         &process_information,
     ) == 0) return windows.unexpectedError(windows.kernel32.GetLastError());
+    defer windows.CloseHandle(process_information.hThread);
+    errdefer {
+        _ = windows.kernel32.TerminateProcess(process_information.hProcess, 1);
+        _ = windows.kernel32.WaitForSingleObject(
+            process_information.hProcess,
+            windows.INFINITE,
+        );
+        windows.CloseHandle(process_information.hProcess);
+    }
+
+    if (self.job) |job| {
+        try job.assignProcess(process_information.hProcess);
+        if (windows.exp.kernel32.ResumeThread(process_information.hThread) ==
+            std.math.maxInt(windows.DWORD))
+        {
+            return windows.unexpectedError(windows.kernel32.GetLastError());
+        }
+    }
 
     self.pid = process_information.hProcess;
 }
@@ -508,42 +538,6 @@ fn createWindowsEnvBlock(allocator: mem.Allocator, env_map: *const EnvMap) ![]u1
     result[i] = 0;
     i += 1;
     return try allocator.realloc(result, i);
-}
-
-/// Copied from Zig. This function could be made public in child_process.zig instead.
-fn windowsCreateCommandLine(allocator: mem.Allocator, argv: []const []const u8) ![:0]u8 {
-    var buf: std.Io.Writer.Allocating = .init(allocator);
-    defer buf.deinit();
-    const writer = &buf.writer;
-
-    for (argv, 0..) |arg, arg_i| {
-        if (arg_i != 0) try writer.writeByte(' ');
-        if (mem.indexOfAny(u8, arg, " \t\n\"") == null) {
-            try writer.writeAll(arg);
-            continue;
-        }
-        try writer.writeByte('"');
-        var backslash_count: usize = 0;
-        for (arg) |byte| {
-            switch (byte) {
-                '\\' => backslash_count += 1,
-                '"' => {
-                    try writer.splatByteAll('\\', backslash_count * 2 + 1);
-                    try writer.writeByte('"');
-                    backslash_count = 0;
-                },
-                else => {
-                    try writer.splatByteAll('\\', backslash_count);
-                    try writer.writeByte(byte);
-                    backslash_count = 0;
-                },
-            }
-        }
-        try writer.splatByteAll('\\', backslash_count * 2);
-        try writer.writeByte('"');
-    }
-
-    return buf.toOwnedSliceSentinel(0);
 }
 
 test "createNullDelimitedEnvMap" {
@@ -762,6 +756,85 @@ test "Command: redirect stdout to file" {
     try testing.expect(contents.len > 0);
 }
 
+test "Command: Windows child receives exact quoted argv" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    var td = try TempDir.init();
+    defer td.deinit();
+    try td.dir.makePath("Program Files");
+    try td.dir.writeFile(.{
+        .sub_path = "Program Files\\capture-argv.ps1",
+        .data =
+        \\$stdout = [Console]::OpenStandardOutput()
+        \\$utf8 = [Text.UTF8Encoding]::new($false)
+        \\foreach ($arg in $args) {
+        \\    $bytes = $utf8.GetBytes([string]$arg)
+        \\    $stdout.Write($bytes, 0, $bytes.Length)
+        \\    $stdout.WriteByte(0)
+        \\}
+        ,
+    });
+
+    const temp_path = try td.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(temp_path);
+    const script_path = try std.fs.path.join(
+        alloc,
+        &.{ temp_path, "Program Files", "capture-argv.ps1" },
+    );
+    defer alloc.free(script_path);
+    const script_path_z = try alloc.dupeZ(u8, script_path);
+    defer alloc.free(script_path_z);
+
+    var stdout = try createTestStdout(td.dir);
+    defer stdout.close();
+
+    const child_args = [_][:0]const u8{
+        "argument with spaces",
+        "",
+        "C:\\path with spaces\\",
+        "trailing\\\\",
+        "quote\"inside",
+        "雪🗿",
+    };
+    const argv = [_][:0]const u8{
+        "powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        script_path_z,
+    } ++ child_args;
+    var cmd: Command = .{
+        .path = "powershell.exe",
+        .args = &argv,
+        .stdout = stdout,
+        .os_pre_exec = null,
+        .rt_pre_exec = null,
+        .rt_post_fork = null,
+        .rt_pre_exec_info = undefined,
+        .rt_post_fork_info = undefined,
+    };
+
+    try cmd.testingStart();
+    const process = cmd.pid.?;
+    defer windows.CloseHandle(process);
+    const exit = try cmd.wait(true);
+    try testing.expectEqual(@as(u32, 0), exit.Exited);
+
+    try stdout.seekTo(0);
+    const actual = try stdout.readToEndAlloc(alloc, 64 * 1024);
+    defer alloc.free(actual);
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    for (child_args) |arg| {
+        try expected.appendSlice(alloc, arg);
+        try expected.append(alloc, 0);
+    }
+    try testing.expectEqualSlices(u8, expected.items, actual);
+}
+
 test "Command: custom env vars" {
     var td = try TempDir.init();
     defer td.deinit();
@@ -895,6 +968,100 @@ test "Command: posix fork handles execveZ failure" {
     const exit = try cmd.wait(true);
     try testing.expect(exit == .Exited);
     try testing.expect(exit.Exited == 1);
+}
+
+test "Command: Windows job closes the complete process tree" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    var td = try TempDir.init();
+    defer td.deinit();
+
+    const temp_path = try td.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(temp_path);
+    const pid_path = try std.fs.path.join(alloc, &.{ temp_path, "descendant.pid" });
+    defer alloc.free(pid_path);
+    const script = try std.fmt.allocPrintSentinel(
+        alloc,
+        "$child = Start-Process -FilePath ping.exe " ++
+            "-ArgumentList '-n','31','127.0.0.1' -WindowStyle Hidden " ++
+            "-PassThru; [IO.File]::WriteAllText('{s}', " ++
+            "[string]$child.Id); Start-Sleep -Seconds 30",
+        .{pid_path},
+        0,
+    );
+    defer alloc.free(script);
+
+    var job = try windows.Job.init();
+    var job_open = true;
+    defer if (job_open) job.deinit();
+
+    var cmd: Command = .{
+        .path = "powershell.exe",
+        .args = &.{
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        },
+        .job = &job,
+        .os_pre_exec = null,
+        .rt_pre_exec = null,
+        .rt_post_fork = null,
+        .rt_pre_exec_info = undefined,
+        .rt_post_fork_info = undefined,
+    };
+    try cmd.testingStart();
+    const parent = cmd.pid.?;
+    defer windows.CloseHandle(parent);
+
+    var descendant_pid: ?windows.DWORD = null;
+    for (0..500) |_| {
+        descendant_pid = try readTestPid(td.dir, "descendant.pid");
+        if (descendant_pid != null) break;
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    const pid = descendant_pid orelse return error.DescendantStartTimeout;
+    const descendant = windows.exp.kernel32.OpenProcess(
+        windows.SYNCHRONIZE,
+        windows.FALSE,
+        pid,
+    ) orelse return windows.unexpectedError(windows.kernel32.GetLastError());
+    defer windows.CloseHandle(descendant);
+
+    // Closing the final Job handle is the production shutdown operation.
+    job.deinit();
+    job_open = false;
+
+    try testing.expectEqual(
+        windows.WAIT_OBJECT_0,
+        windows.kernel32.WaitForSingleObject(parent, 5000),
+    );
+    try testing.expectEqual(
+        windows.WAIT_OBJECT_0,
+        windows.kernel32.WaitForSingleObject(descendant, 5000),
+    );
+}
+
+fn readTestPid(dir: std.fs.Dir, name: []const u8) !?windows.DWORD {
+    var file = dir.openFile(name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close();
+
+    var buf: [32]u8 = undefined;
+    const len = try file.readAll(&buf);
+    if (len == 0) return null;
+    return try std.fmt.parseInt(
+        windows.DWORD,
+        std.mem.trim(u8, buf[0..len], " \t\r\n"),
+        10,
+    );
 }
 
 // If cmd.start fails with error.ExecFailedInChild it's the _child_ process that is running. If it does not

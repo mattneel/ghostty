@@ -24,7 +24,11 @@ BEGIN
         //VALUE "FileDescription",    "???"
         //VALUE "FileVersion",        VERSION
         //VALUE "LegalCopyright",     "(C) 2024 ???"
+#ifdef GHOSTTY_GUI
+        VALUE "OriginalFilename", "ghostty-gui.exe"
+#else
         VALUE "OriginalFilename", "ghostty.exe"
+#endif
         VALUE "ProductName",        "Ghostty"
         //VALUE "ProductVersion",     VERSION
         END

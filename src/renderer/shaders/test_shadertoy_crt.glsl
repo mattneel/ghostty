@@ -32,14 +32,14 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
     col = clamp(col*0.6+0.4*col*col*1.0,0.0,1.0);
 
     float vig = (0.0 + 1.0*16.0*uv.x*uv.y*(1.0-uv.x)*(1.0-uv.y));
-	col *= vec3(pow(vig,0.3));
+	col *= vec3(pow(max(vig, 0.0), 0.3));
 
     col *= vec3(0.95,1.05,0.95);
 	col *= 2.8;
 
 	float scans = clamp( 0.35+0.35*sin(3.5*iTime+uv.y*iResolution.y*1.5), 0.0, 1.0);
 
-	float s = pow(scans,1.7);
+	float s = pow(max(scans, 0.0), 1.7);
 	col = col*vec3( 0.4+0.7*s) ;
 
     col *= 1.0+0.01*sin(110.0*iTime);

@@ -383,7 +383,7 @@ language: ?[:0]const u8 = null,
 /// Valid values:
 ///
 /// * `native` - Perform alpha blending in the native color space for the OS.
-///   On macOS this corresponds to Display P3, and on Linux it's sRGB.
+///   On macOS this corresponds to Display P3; on Linux and Windows it is sRGB.
 ///
 /// * `linear` - Perform alpha blending in linear space. This will eliminate
 ///   the darkening artifacts around the edges of text that are very visible
@@ -1138,9 +1138,12 @@ palette: Palette = .{},
 ///
 ///   * `passwd` entry (user information)
 ///
-/// This can contain additional arguments to run the command with. If additional
-/// arguments are provided, the command will be executed using `/bin/sh -c`
-/// to offload shell argument expansion.
+/// This can contain additional arguments to run the command with. On POSIX,
+/// commands with arguments are executed using `/bin/sh -c` to offload shell
+/// expansion. On Windows, the value is parsed using the Microsoft C runtime
+/// command-line rules and executed directly. To use shell expansion on Windows,
+/// explicitly run a command processor such as `cmd.exe /C ...` or
+/// `powershell.exe -Command ...`.
 ///
 /// To avoid shell expansion altogether, prefix the command with `direct:`, e.g.
 /// `direct:nvim foo`. This will avoid the roundtrip to `/bin/sh` but will also
@@ -2033,14 +2036,14 @@ keybind: Keybinds = .{},
 /// latency. If false, this will maximize redraw frequency but may cause tearing,
 /// and under heavy load may use more CPU and power.
 ///
-/// This defaults to true because out-of-sync rendering on macOS can
-/// cause kernel panics (macOS 14.4+) and performance issues for external
-/// displays over some hardware such as DisplayLink. If you want to minimize
-/// input latency, set this to false with the known aforementioned risks.
+/// This defaults to true. On macOS, out-of-sync rendering can cause kernel
+/// panics (macOS 14.4+) and performance issues for external displays over
+/// some hardware such as DisplayLink. If you want to minimize input latency,
+/// set this to false with the known aforementioned risks.
 ///
 /// Changing this value at runtime will only affect new terminals.
 ///
-/// This setting is only supported currently on macOS.
+/// This setting is supported on macOS and Windows.
 @"window-vsync": bool = true,
 
 /// If true, new windows will inherit the working directory of the
@@ -2292,7 +2295,7 @@ keybind: Keybinds = .{},
 ///    Never show the tab bar. Tabs are only accessible via the tab
 ///    overview or by keybind actions.
 ///
-/// Currently only supported on Linux (GTK).
+/// Currently supported on Linux (GTK) and Windows.
 @"window-show-tab-bar": WindowShowTabBar = .auto,
 
 /// Background color for the window titlebar. This only takes effect if
@@ -3759,6 +3762,10 @@ else
 /// features. An option exists in vim to modify this: `:set
 /// keyprotocol=ghostty:kitty`, however a bug in the implementation prevents it
 /// from working properly. https://github.com/vim/vim/pull/13211 fixes this.
+///
+/// On Windows, the default falls back to `xterm-256color` because the native
+/// package cannot expose a POSIX compiled terminfo database to WSL or MSYS2.
+/// An explicitly configured non-default value is still honored.
 term: []const u8 = "xterm-ghostty",
 
 /// String to send when we receive `ENQ` (`0x05`) from the command that we are
@@ -4685,7 +4692,7 @@ pub fn finalize(self: *Config) !void {
 
     // Apprt-specific defaults
     switch (build_config.app_runtime) {
-        .none => {},
+        .none, .win32 => {},
         .gtk => {
             switch (self.@"gtk-single-instance") {
                 .true, .false => {},
@@ -9066,7 +9073,7 @@ pub const GtkTitlebarStyle = enum(c_int) {
             .{ .name = "GhosttyGtkTitlebarStyle" },
         ),
 
-        .none => void,
+        .none, .win32 => void,
     };
 };
 
@@ -9781,7 +9788,7 @@ pub const WindowDecoration = enum(c_int) {
             .{ .name = "GhosttyConfigWindowDecoration" },
         ),
 
-        .none => void,
+        .none, .win32 => void,
     };
 
     pub fn parseCLI(input_: ?[]const u8) !WindowDecoration {

@@ -1,0 +1,28 @@
+//! Authoritative Windows SDK declarations used by the native application and
+//! Direct3D renderer. Keeping one import gives HWND and COM interfaces a single
+//! Zig type identity across those layers.
+
+pub const c = @cImport({
+    @cDefine("WIN32_LEAN_AND_MEAN", "1");
+    @cDefine("NOMINMAX", "1");
+    @cDefine("UNICODE", "1");
+    @cDefine("_UNICODE", "1");
+    @cDefine("CINTERFACE", "1");
+
+    @cInclude("windows.h");
+    @cInclude("commctrl.h");
+    @cInclude("shellapi.h");
+    @cInclude("d3d11.h");
+    @cInclude("dxgi1_3.h");
+    @cInclude("d3dcompiler.h");
+});
+
+test {
+    _ = c.AttachConsole;
+    _ = c.WaitForMultipleObjects;
+    _ = c.RegisterClassExW;
+    _ = c.InitCommonControlsEx;
+    _ = c.SetWindowSubclass;
+    _ = c.D3D11CreateDevice;
+    _ = c.D3DCompile;
+}

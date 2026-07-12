@@ -524,12 +524,29 @@ fn changeConfig(self: *Thread, config: *const DerivedConfig) !void {
 /// Trigger a draw. This will not update frame data or anything, it will
 /// just trigger a draw/paint.
 fn drawFrame(self: *Thread, now: bool) void {
-    // If we're invisible, we do not draw.
-    if (!self.flags.visible) return;
+    // A draw_now from an event-driven frame pacer owns an acquired frame slot.
+    // Visibility can change after that draw was requested but before this
+    // callback runs, so explicitly cancel the paced draw before returning.
+    if (!self.flags.visible) {
+        if (now and @hasDecl(rendererpkg.Renderer, "cancelFrame")) {
+            self.renderer.cancelFrame();
+        }
+        return;
+    }
 
     // If the renderer is managing a vsync on its own, we only draw
     // when we're forced to via `now`.
-    if (!now and self.renderer.hasVsync()) return;
+    if (!now and self.renderer.hasVsync()) {
+        self.renderer.requestFrame() catch |err| {
+            // A failed pacer must not freeze rendering. Fall back to the
+            // immediate path, which may block on presentation but preserves
+            // forward progress.
+            log.warn("error requesting paced frame err={}", .{err});
+            self.renderer.drawFrame(false) catch |draw_err|
+                log.warn("error drawing after frame-pacer failure err={}", .{draw_err});
+        };
+        return;
+    }
 
     if (must_draw_from_app_thread) {
         _ = self.app_mailbox.push(

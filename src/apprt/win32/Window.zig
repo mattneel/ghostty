@@ -1,0 +1,1294 @@
+//! Native Win32 top-level window and tab container.
+
+const Window = @This();
+
+const std = @import("std");
+const apprt = @import("../../apprt.zig");
+const CoreSurface = @import("../../Surface.zig");
+const App = @import("App.zig");
+const Surface = @import("Surface.zig");
+const Tab = @import("Tab.zig");
+const tab_model = @import("TabModel.zig");
+const c = @import("../../os/windows/c.zig").c;
+const native = @import("native.zig");
+
+const log = std.log.scoped(.win32);
+const tabs_subclass_id: c.UINT_PTR = 1;
+// commctrl.h defines this as TCN_FIRST - 1, but Zig's translated header
+// evaluates TCN_FIRST as unsigned and rejects the intentional underflow.
+const tcn_selchange: c.UINT = @bitCast(@as(c.INT, -551));
+
+const Tabs = tab_model.Model(*Tab);
+
+app: *App,
+hwnd: c.HWND = null,
+tab_control: c.HWND = null,
+tabs: Tabs = .{},
+closing: bool = false,
+tab_bar_visible: bool = false,
+drag_tab: ?*Tab = null,
+fullscreen: bool = false,
+windowed_style: c.DWORD = 0,
+windowed_ex_style: c.DWORD = 0,
+windowed_placement: c.WINDOWPLACEMENT = std.mem.zeroes(c.WINDOWPLACEMENT),
+
+pub fn init(self: *Window, app: *App) !void {
+    self.* = .{ .app = app };
+
+    const style: c.DWORD = c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN;
+    const ex_style: c.DWORD = c.WS_EX_APPWINDOW;
+    var rect: c.RECT = .{ .left = 0, .top = 0, .right = 960, .bottom = 640 };
+    if (c.AdjustWindowRectExForDpi(
+        &rect,
+        style,
+        0,
+        ex_style,
+        c.GetDpiForSystem(),
+    ) == 0) return error.AdjustWindowRectFailed;
+
+    const hwnd = c.CreateWindowExW(
+        ex_style,
+        native.window_class_name,
+        native.default_window_title,
+        style,
+        app.config.@"window-position-x" orelse c.CW_USEDEFAULT,
+        app.config.@"window-position-y" orelse c.CW_USEDEFAULT,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        null,
+        null,
+        app.instance,
+        self,
+    ) orelse return error.CreateWindowFailed;
+    self.hwnd = hwnd;
+    errdefer {
+        _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
+        _ = c.DestroyWindow(hwnd);
+        self.hwnd = null;
+    }
+
+    const tab_control = c.CreateWindowExW(
+        0,
+        native.tab_control_class_name,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN |
+            c.TCS_FOCUSNEVER,
+        0,
+        0,
+        0,
+        0,
+        hwnd,
+        null,
+        app.instance,
+        null,
+    ) orelse return error.CreateTabControlFailed;
+    self.tab_control = tab_control;
+    errdefer {
+        _ = c.DestroyWindow(tab_control);
+        self.tab_control = null;
+    }
+
+    if (c.SetWindowSubclass(
+        tab_control,
+        tabControlProc,
+        tabs_subclass_id,
+        @intFromPtr(self),
+    ) == 0) return error.SetWindowSubclassFailed;
+}
+
+pub fn deinit(self: *Window) void {
+    if (self.closing) return;
+    self.closing = true;
+
+    self.drag_tab = null;
+    if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
+        _ = c.RemoveWindowSubclass(
+            self.tab_control,
+            tabControlProc,
+            tabs_subclass_id,
+        );
+    }
+
+    while (self.tabs.count() > 0) {
+        const tab = self.tabs.slice()[self.tabs.count() - 1];
+        _ = self.tabs.remove(tab);
+        tab.deinit();
+        self.app.core_app.alloc.destroy(tab);
+    }
+    self.tabs.deinit(self.app.core_app.alloc);
+
+    if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
+        _ = c.DestroyWindow(self.tab_control);
+    }
+    self.tab_control = null;
+
+    if (self.hwnd != null and c.IsWindow(self.hwnd) != 0) {
+        _ = c.SetWindowLongPtrW(self.hwnd, c.GWLP_USERDATA, 0);
+        if (c.DestroyWindow(self.hwnd) == 0) {
+            log.warn("DestroyWindow failed error={d}", .{c.GetLastError()});
+        }
+    }
+    self.hwnd = null;
+}
+
+pub fn newTab(
+    self: *Window,
+    parent: ?*CoreSurface,
+    context: apprt.surface.NewSurfaceContext,
+) !*Surface {
+    const alloc = self.app.core_app.alloc;
+    const previous = self.tabs.active();
+    const tab = try alloc.create(Tab);
+    errdefer alloc.destroy(tab);
+    try tab.init(self, parent, context);
+    errdefer tab.deinit();
+
+    const insertion = switch (self.app.config.@"window-new-tab-position") {
+        .current => current: {
+            if (parent) |source| {
+                if (self.findTab(source.rt_surface)) |source_tab| {
+                    break :current self.tabs.indexOf(source_tab).? + 1;
+                }
+            }
+            break :current if (self.tabs.activeIndex()) |index|
+                index + 1
+            else
+                self.tabs.count();
+        },
+        .end => self.tabs.count(),
+    };
+    const index = try self.tabs.insert(alloc, insertion, tab, true);
+    errdefer _ = self.tabs.remove(tab);
+
+    try self.insertControlItem(index, tab);
+    errdefer _ = c.SendMessageW(
+        self.tab_control,
+        c.TCM_DELETEITEM,
+        index,
+        0,
+    );
+
+    self.refreshTabBarVisibility();
+    self.activateChange(previous, tab, true);
+    return tab.activeSurface();
+}
+
+pub fn finishInitialWindow(self: *Window) void {
+    if (self.app.config.fullscreen != .false) self.setFullscreen(true);
+}
+
+pub fn activeSurface(self: *const Window) ?*Surface {
+    const tab = self.tabs.active() orelse return null;
+    return tab.activeSurface();
+}
+
+pub fn findTab(self: *const Window, surface: *const Surface) ?*Tab {
+    for (self.tabs.slice()) |tab| {
+        if (tab.contains(surface)) return tab;
+    }
+    return null;
+}
+
+pub fn surfaceByAddress(self: *const Window, address: usize) ?*Surface {
+    for (self.tabs.slice()) |tab| {
+        if (tab.surfaceByAddress(address)) |surface| return surface;
+    }
+    return null;
+}
+
+pub fn tabByAddress(self: *const Window, address: usize) ?*Tab {
+    for (self.tabs.slice()) |tab| {
+        if (@intFromPtr(tab) == address) return tab;
+    }
+    return null;
+}
+
+pub fn selectSurface(self: *Window, surface: *Surface) bool {
+    const tab = self.findTab(surface) orelse return false;
+    const index = self.tabs.indexOf(tab).?;
+    const previous = self.tabs.active();
+    const pane_changed = tab.setActiveSurface(surface);
+    if (self.tabs.selectIndex(index)) {
+        self.activateChange(previous, tab, true);
+        return true;
+    }
+    if (pane_changed) self.activePaneChanged(tab, true) else self.focusActive();
+    return pane_changed;
+}
+
+pub fn select(self: *Window, selection: tab_model.Selection) bool {
+    const previous = self.tabs.active();
+    if (!self.tabs.select(selection)) {
+        self.focusActive();
+        return false;
+    }
+    self.activateChange(previous, self.tabs.active().?, true);
+    return true;
+}
+
+pub fn moveSurface(self: *Window, surface: *Surface, amount: isize) bool {
+    const tab = self.findTab(surface) orelse return false;
+    if (!self.tabs.move(tab, amount)) return false;
+    self.rebuildControlItems();
+    self.focusActive();
+    return true;
+}
+
+pub fn newSplit(
+    self: *Window,
+    source: *Surface,
+    direction: apprt.action.SplitDirection,
+) !*Surface {
+    const tab = self.findTab(source) orelse return error.SurfaceNotInWindow;
+    _ = tab.setActiveSurface(source);
+    const surface = try tab.newSplit(source, direction);
+    tab.setParentVisible(self.tabs.active() == tab and
+        c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
+    self.activePaneChanged(tab, false);
+    if (self.tabs.active() == tab) _ = c.SetFocus(surface.hwnd);
+    return surface;
+}
+
+pub fn gotoSplit(
+    self: *Window,
+    source: *Surface,
+    target: apprt.action.GotoSplit,
+) !bool {
+    const tab = self.findTab(source) orelse return false;
+    _ = tab.setActiveSurface(source);
+    if (!try tab.goto(switch (target) {
+        .previous => .previous_wrapped,
+        .next => .next_wrapped,
+        .up => .{ .spatial = .up },
+        .down => .{ .spatial = .down },
+        .left => .{ .spatial = .left },
+        .right => .{ .spatial = .right },
+    })) return false;
+    self.activePaneChanged(tab, self.tabs.active() == tab);
+    return true;
+}
+
+pub fn resizeSplit(
+    self: *Window,
+    source: *Surface,
+    value: apprt.action.ResizeSplit,
+) !bool {
+    const tab = self.findTab(source) orelse return false;
+    _ = tab.setActiveSurface(source);
+    return tab.resize(value.direction, value.amount);
+}
+
+pub fn equalizeSplits(self: *Window, source: *Surface) !bool {
+    const tab = self.findTab(source) orelse return false;
+    return tab.equalize();
+}
+
+pub fn toggleSplitZoom(self: *Window, source: *Surface) bool {
+    const tab = self.findTab(source) orelse return false;
+    _ = tab.setActiveSurface(source);
+    if (!tab.toggleZoom()) return false;
+    self.activePaneChanged(tab, self.tabs.active() == tab);
+    return true;
+}
+
+fn moveTabToIndex(self: *Window, tab: *Tab, destination: usize) bool {
+    const source = self.tabs.indexOf(tab) orelse return false;
+    if (destination >= self.tabs.count() or destination == source) return false;
+    const amount = @as(isize, @intCast(destination)) -
+        @as(isize, @intCast(source));
+    if (!self.tabs.move(tab, amount)) return false;
+    self.rebuildControlItems();
+    return true;
+}
+
+pub fn closeTargets(
+    self: *Window,
+    surface: *Surface,
+    mode: apprt.action.CloseTabMode,
+) !void {
+    const target = self.findTab(surface) orelse return;
+    // Match the GTK behavior: the target of other/right becomes and remains
+    // the selected tab while sibling closes are processed asynchronously.
+    _ = self.selectSurface(surface);
+    const targets = try self.tabs.closeTargets(
+        self.app.core_app.alloc,
+        target,
+        switch (mode) {
+            .this => .this,
+            .other => .other,
+            .right => .right,
+        },
+    );
+    defer self.app.core_app.alloc.free(targets);
+    for (targets) |tab| {
+        self.app.requestCloseTab(tab, tab.needsConfirmQuit());
+    }
+}
+
+pub fn destroySurface(self: *Window, surface: *Surface) void {
+    const tab = self.findTab(surface) orelse return;
+    if (tab.count() > 1) {
+        surface.setRendererVisible(false);
+        const successor = tab.removeSurface(surface) catch |err| {
+            // The surface remains valid and registered if immutable tree
+            // replacement fails, so allow a future close attempt.
+            surface.close_requested = false;
+            log.warn("unable to remove split surface error={}", .{err});
+            return;
+        };
+        tab.setParentVisible(self.tabs.active() == tab and
+            c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
+        self.activePaneChanged(tab, false);
+        if (self.tabs.active() == tab) _ = c.SetFocus(successor.hwnd);
+        return;
+    }
+    self.destroyTab(tab);
+}
+
+fn destroyTab(self: *Window, tab: *Tab) void {
+    const index = self.tabs.indexOf(tab).?;
+    const previous = self.tabs.active();
+    if (previous == tab) tab.setParentVisible(false);
+
+    _ = self.tabs.remove(tab);
+    if (self.tab_control != null) {
+        if (c.SendMessageW(self.tab_control, c.TCM_DELETEITEM, index, 0) == 0) {
+            log.warn("unable to remove native tab item index={d}", .{index});
+            self.rebuildControlItems();
+        }
+    }
+    tab.deinit();
+    self.app.core_app.alloc.destroy(tab);
+
+    if (self.tabs.count() == 0) {
+        self.app.closeWindow(self);
+        return;
+    }
+    self.refreshTabBarVisibility();
+    self.activateChange(
+        if (previous == tab) null else previous,
+        self.tabs.active().?,
+        true,
+    );
+}
+
+pub fn closeTab(self: *Window, tab: *Tab, process_active: bool) void {
+    if (self.closing or self.tabs.indexOf(tab) == null) return;
+    if (process_active and !self.confirmTabClose()) return;
+    self.destroyTab(tab);
+}
+
+pub fn needsConfirmQuit(self: *const Window) bool {
+    for (self.tabs.slice()) |tab| {
+        if (tab.needsConfirmQuit()) return true;
+    }
+    return false;
+}
+
+pub fn close(self: *Window, process_active: bool) void {
+    if (self.closing) return;
+    if (process_active) {
+        const result = c.MessageBoxW(
+            self.hwnd,
+            std.unicode.utf8ToUtf16LeStringLiteral(
+                "A terminal process is still running. Close this window?",
+            ),
+            native.default_window_title,
+            c.MB_ICONWARNING | c.MB_YESNO | c.MB_DEFBUTTON2,
+        );
+        if (result != c.IDYES) return;
+    }
+    self.app.closeWindow(self);
+}
+
+fn confirmTabClose(self: *Window) bool {
+    return c.MessageBoxW(
+        self.hwnd,
+        std.unicode.utf8ToUtf16LeStringLiteral(
+            "One or more terminal processes are still running. Close this tab?",
+        ),
+        native.default_window_title,
+        c.MB_ICONWARNING | c.MB_YESNO | c.MB_DEFBUTTON2,
+    ) == c.IDYES;
+}
+
+pub fn surfaceTitleChanged(self: *Window, surface: *Surface) void {
+    const tab = self.findTab(surface) orelse return;
+    if (tab.activeSurface() != surface) return;
+    const index = self.tabs.indexOf(tab).?;
+    self.updateControlItem(index, tab);
+    if (self.tabs.active() == tab) self.updateWindowTitle();
+}
+
+pub fn refreshConfiguration(self: *Window) void {
+    self.refreshTabBarVisibility();
+    self.rebuildControlItems();
+    for (self.tabs.slice()) |tab| tab.layout();
+    self.updateWindowTitle();
+}
+
+pub fn requestRender(self: *Window) void {
+    for (self.tabs.slice()) |tab| tab.requestRender();
+}
+
+pub fn present(self: *Window) void {
+    _ = c.ShowWindow(self.hwnd, c.SW_SHOW);
+    self.layout();
+    self.updateSurfaceVisibility();
+    _ = c.UpdateWindow(self.hwnd);
+    _ = c.SetForegroundWindow(self.hwnd);
+    self.focusActive();
+}
+
+pub fn toggleMaximize(self: *Window) void {
+    _ = c.ShowWindow(self.hwnd, if (c.IsZoomed(self.hwnd) != 0)
+        c.SW_RESTORE
+    else
+        c.SW_MAXIMIZE);
+}
+
+pub fn toggleFullscreen(self: *Window, mode: apprt.action.Fullscreen) void {
+    _ = mode;
+    self.setFullscreen(!self.fullscreen);
+}
+
+pub fn toggleVisibility(self: *Window) void {
+    _ = c.ShowWindow(self.hwnd, if (c.IsWindowVisible(self.hwnd) != 0)
+        c.SW_HIDE
+    else
+        c.SW_SHOW);
+    self.updateSurfaceVisibility();
+}
+
+pub fn setFloating(self: *Window, floating: bool) void {
+    if (c.SetWindowPos(
+        self.hwnd,
+        native.insertAfter(if (floating) -1 else -2),
+        0,
+        0,
+        0,
+        0,
+        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+    ) == 0) log.warn("unable to change floating state error={d}", .{
+        c.GetLastError(),
+    });
+}
+
+pub fn isFloating(self: *const Window) bool {
+    const ex_style: c.DWORD = @truncate(@as(usize, @bitCast(c.GetWindowLongPtrW(
+        self.hwnd,
+        c.GWL_EXSTYLE,
+    ))));
+    return ex_style & c.WS_EX_TOPMOST != 0;
+}
+
+pub fn setInitialContentSize(self: *Window, width: u32, height: u32) !void {
+    if (self.fullscreen or c.IsZoomed(self.hwnd) != 0) return;
+
+    var rect = self.outerRectForContent(width, height);
+    var info: c.MONITORINFO = .{
+        .cbSize = @sizeOf(c.MONITORINFO),
+        .rcMonitor = undefined,
+        .rcWork = undefined,
+        .dwFlags = 0,
+    };
+    const monitor = c.MonitorFromWindow(self.hwnd, c.MONITOR_DEFAULTTONEAREST);
+    if (monitor != null and c.GetMonitorInfoW(monitor, &info) != 0) {
+        rect.right = @min(rect.right, rect.left + info.rcWork.right - info.rcWork.left);
+        rect.bottom = @min(rect.bottom, rect.top + info.rcWork.bottom - info.rcWork.top);
+    }
+
+    if (c.SetWindowPos(
+        self.hwnd,
+        null,
+        0,
+        0,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+    ) == 0) return error.SetWindowPosFailed;
+}
+
+pub fn isSurfaceEffectivelyVisible(
+    self: *const Window,
+    surface: *const Surface,
+) bool {
+    const tab = self.findTab(surface) orelse return false;
+    return self.tabs.active() == tab and
+        tab.isSurfaceStructurallyVisible(surface) and
+        c.IsWindowVisible(self.hwnd) != 0 and
+        c.IsIconic(self.hwnd) == 0;
+}
+
+pub fn surfaceFocused(self: *Window, surface: *Surface) void {
+    const tab = self.findTab(surface) orelse return;
+    const index = self.tabs.indexOf(tab).?;
+    const previous = self.tabs.active();
+    const pane_changed = tab.setActiveSurface(surface);
+    if (self.tabs.selectIndex(index)) {
+        self.activateChange(previous, tab, false);
+    } else if (pane_changed) {
+        self.activePaneChanged(tab, false);
+    }
+}
+
+pub fn surfaceHovered(self: *Window, surface: *Surface) void {
+    if (!self.app.config.@"focus-follows-mouse") return;
+    if (c.GetForegroundWindow() != self.hwnd) return;
+    if (self.activeSurface() == surface) return;
+    _ = self.selectSurface(surface);
+}
+
+pub fn focusActive(self: *Window) void {
+    const surface = self.activeSurface() orelse return;
+    if (surface.hwnd != null and c.IsWindowVisible(self.hwnd) != 0) {
+        _ = c.SetFocus(surface.hwnd);
+    }
+}
+
+fn activateChange(
+    self: *Window,
+    previous: ?*Tab,
+    active: *Tab,
+    focus: bool,
+) void {
+    if (previous) |old| {
+        if (old != active) {
+            old.setParentVisible(false);
+            _ = c.ShowWindow(old.hwnd, c.SW_HIDE);
+        }
+    }
+    _ = c.SendMessageW(
+        self.tab_control,
+        c.TCM_SETCURSEL,
+        self.tabs.activeIndex().?,
+        0,
+    );
+    self.layout();
+    _ = c.ShowWindow(active.hwnd, c.SW_SHOW);
+    active.layout();
+    active.setParentVisible(
+        c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0,
+    );
+    self.updateWindowTitle();
+    if (focus) self.focusActive();
+}
+
+fn activePaneChanged(self: *Window, tab: *Tab, focus: bool) void {
+    const index = self.tabs.indexOf(tab) orelse return;
+    self.updateControlItem(index, tab);
+    tab.layout();
+    self.updateWindowTitle();
+    if (focus) self.focusActive();
+}
+
+fn refreshTabBarVisibility(self: *Window) void {
+    const visible = switch (self.app.config.@"window-show-tab-bar") {
+        .always => true,
+        .auto => self.tabs.count() >= 2,
+        .never => false,
+    };
+    if (visible == self.tab_bar_visible) {
+        self.layout();
+        return;
+    }
+    self.tab_bar_visible = visible;
+    _ = c.ShowWindow(self.tab_control, if (visible) c.SW_SHOW else c.SW_HIDE);
+    self.layout();
+}
+
+fn layout(self: *Window) void {
+    if (self.hwnd == null or self.tab_control == null or self.closing) return;
+    var client: c.RECT = undefined;
+    if (c.GetClientRect(self.hwnd, &client) == 0) return;
+    var content = client;
+
+    if (self.tab_bar_visible) {
+        _ = c.MoveWindow(
+            self.tab_control,
+            client.left,
+            client.top,
+            @max(0, client.right - client.left),
+            @max(0, client.bottom - client.top),
+            1,
+        );
+        _ = c.SendMessageW(
+            self.tab_control,
+            c.TCM_ADJUSTRECT,
+            0,
+            ptrLParam(&content),
+        );
+    }
+
+    const active = self.tabs.active();
+    for (self.tabs.slice()) |tab| {
+        if (tab == active) {
+            if (c.SetWindowPos(
+                tab.hwnd,
+                c.HWND_TOP,
+                content.left,
+                content.top,
+                @max(0, content.right - content.left),
+                @max(0, content.bottom - content.top),
+                c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
+            ) == 0) log.warn("unable to lay out active tab content error={d}", .{
+                c.GetLastError(),
+            });
+            tab.layout();
+        } else {
+            tab.setParentVisible(false);
+            _ = c.ShowWindow(tab.hwnd, c.SW_HIDE);
+        }
+    }
+}
+
+fn updateSurfaceVisibility(self: *Window) void {
+    self.updateSurfaceVisibilityForParent(
+        c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0,
+    );
+}
+
+fn updateSurfaceVisibilityForParent(
+    self: *Window,
+    parent_visible: bool,
+) void {
+    const active = self.tabs.active();
+    for (self.tabs.slice()) |tab| {
+        tab.setParentVisible(tab == active and parent_visible);
+    }
+}
+
+fn insertControlItem(self: *Window, index: usize, tab: *Tab) !void {
+    const alloc = self.app.core_app.alloc;
+    const utf16 = try allocTabTitleUtf16(alloc, tab);
+    defer alloc.free(utf16);
+    var item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    item.mask = c.TCIF_TEXT | c.TCIF_PARAM;
+    item.pszText = utf16.ptr;
+    item.lParam = ptrLParam(tab);
+    const result = c.SendMessageW(
+        self.tab_control,
+        c.TCM_INSERTITEMW,
+        index,
+        ptrLParam(&item),
+    );
+    if (result < 0) return error.InsertTabItemFailed;
+}
+
+fn updateControlItem(self: *Window, index: usize, tab: *Tab) void {
+    const alloc = self.app.core_app.alloc;
+    const utf16 = allocTabTitleUtf16(alloc, tab) catch |err| {
+        log.warn("unable to encode native tab title error={}", .{err});
+        return;
+    };
+    defer alloc.free(utf16);
+    var item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    item.mask = c.TCIF_TEXT | c.TCIF_PARAM;
+    item.pszText = utf16.ptr;
+    item.lParam = ptrLParam(tab);
+    if (c.SendMessageW(
+        self.tab_control,
+        c.TCM_SETITEMW,
+        index,
+        ptrLParam(&item),
+    ) == 0) log.warn("unable to update native tab item index={d}", .{index});
+}
+
+fn allocTabTitleUtf16(alloc: std.mem.Allocator, tab: *const Tab) ![:0]u16 {
+    const title = tab.activeSurface().getTitle() orelse "Ghostty";
+    if (!tab.isZoomed()) return std.unicode.utf8ToUtf16LeAllocZ(alloc, title);
+    const zoomed = try std.fmt.allocPrint(alloc, "🔍 {s}", .{title});
+    defer alloc.free(zoomed);
+    return std.unicode.utf8ToUtf16LeAllocZ(alloc, zoomed);
+}
+
+fn rebuildControlItems(self: *Window) void {
+    if (self.tab_control == null) return;
+    _ = c.SendMessageW(self.tab_control, c.WM_SETREDRAW, 0, 0);
+    _ = c.SendMessageW(self.tab_control, c.TCM_DELETEALLITEMS, 0, 0);
+    for (self.tabs.slice(), 0..) |tab, index| {
+        self.insertControlItem(index, tab) catch |err| {
+            log.warn("unable to rebuild native tab item error={}", .{err});
+            break;
+        };
+    }
+    if (self.tabs.activeIndex()) |index| {
+        _ = c.SendMessageW(self.tab_control, c.TCM_SETCURSEL, index, 0);
+    }
+    _ = c.SendMessageW(self.tab_control, c.WM_SETREDRAW, 1, 0);
+    _ = c.InvalidateRect(self.tab_control, null, 1);
+}
+
+fn updateWindowTitle(self: *Window) void {
+    const surface = self.activeSurface();
+    const title = if (surface) |value| value.getTitle() orelse "Ghostty" else "Ghostty";
+    const utf16 = std.unicode.utf8ToUtf16LeAllocZ(
+        self.app.core_app.alloc,
+        title,
+    ) catch |err| {
+        log.warn("unable to encode native window title error={}", .{err});
+        return;
+    };
+    defer self.app.core_app.alloc.free(utf16);
+    if (c.SetWindowTextW(self.hwnd, utf16.ptr) == 0) {
+        log.warn("unable to update window title error={d}", .{c.GetLastError()});
+    }
+}
+
+fn outerRectForContent(self: *Window, width: u32, height: u32) c.RECT {
+    var rect: c.RECT = .{
+        .left = 0,
+        .top = 0,
+        .right = win32Extent(width),
+        .bottom = win32Extent(height),
+    };
+    if (self.tab_bar_visible) {
+        _ = c.SendMessageW(
+            self.tab_control,
+            c.TCM_ADJUSTRECT,
+            1,
+            ptrLParam(&rect),
+        );
+    }
+    const style: c.DWORD = @truncate(@as(usize, @bitCast(c.GetWindowLongPtrW(
+        self.hwnd,
+        c.GWL_STYLE,
+    ))));
+    const ex_style: c.DWORD = @truncate(@as(usize, @bitCast(c.GetWindowLongPtrW(
+        self.hwnd,
+        c.GWL_EXSTYLE,
+    ))));
+    _ = c.AdjustWindowRectExForDpi(
+        &rect,
+        style,
+        0,
+        ex_style,
+        c.GetDpiForWindow(self.hwnd),
+    );
+    return rect;
+}
+
+fn applySizeLimits(self: *Window, info: *c.MINMAXINFO) void {
+    if (self.fullscreen) return;
+    const surface = self.activeSurface() orelse return;
+    if (surface.minimumSize()) |size| {
+        const rect = self.outerRectForContent(size.width, size.height);
+        info.ptMinTrackSize = .{
+            .x = rect.right - rect.left,
+            .y = rect.bottom - rect.top,
+        };
+    }
+    if (surface.maximumSize()) |size| {
+        const rect = self.outerRectForContent(size.width, size.height);
+        info.ptMaxTrackSize = .{
+            .x = rect.right - rect.left,
+            .y = rect.bottom - rect.top,
+        };
+    }
+}
+
+fn setFullscreen(self: *Window, enabled: bool) void {
+    if (enabled == self.fullscreen) return;
+    if (enabled) {
+        self.windowed_style = @truncate(@as(usize, @bitCast(c.GetWindowLongPtrW(
+            self.hwnd,
+            c.GWL_STYLE,
+        ))));
+        self.windowed_ex_style = @truncate(@as(usize, @bitCast(c.GetWindowLongPtrW(
+            self.hwnd,
+            c.GWL_EXSTYLE,
+        ))));
+        self.windowed_placement = std.mem.zeroes(c.WINDOWPLACEMENT);
+        self.windowed_placement.length = @sizeOf(c.WINDOWPLACEMENT);
+        if (c.GetWindowPlacement(self.hwnd, &self.windowed_placement) == 0) {
+            log.warn("unable to save window placement error={d}", .{c.GetLastError()});
+            return;
+        }
+
+        const monitor = c.MonitorFromWindow(self.hwnd, c.MONITOR_DEFAULTTONEAREST);
+        var info: c.MONITORINFO = .{
+            .cbSize = @sizeOf(c.MONITORINFO),
+            .rcMonitor = undefined,
+            .rcWork = undefined,
+            .dwFlags = 0,
+        };
+        if (monitor == null or c.GetMonitorInfoW(monitor, &info) == 0) {
+            log.warn("unable to query fullscreen monitor error={d}", .{c.GetLastError()});
+            return;
+        }
+
+        self.fullscreen = true;
+        _ = c.SetWindowLongPtrW(
+            self.hwnd,
+            c.GWL_STYLE,
+            @bitCast(@as(usize, c.WS_POPUP | c.WS_VISIBLE)),
+        );
+        if (c.SetWindowPos(
+            self.hwnd,
+            c.HWND_TOP,
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right - info.rcMonitor.left,
+            info.rcMonitor.bottom - info.rcMonitor.top,
+            c.SWP_FRAMECHANGED | c.SWP_NOOWNERZORDER,
+        ) == 0) {
+            log.warn("unable to enter fullscreen error={d}", .{c.GetLastError()});
+            _ = c.SetWindowLongPtrW(
+                self.hwnd,
+                c.GWL_STYLE,
+                @bitCast(@as(usize, self.windowed_style)),
+            );
+            _ = c.SetWindowPlacement(self.hwnd, &self.windowed_placement);
+            self.fullscreen = false;
+        }
+    } else {
+        self.fullscreen = false;
+        _ = c.SetWindowLongPtrW(
+            self.hwnd,
+            c.GWL_STYLE,
+            @bitCast(@as(usize, self.windowed_style)),
+        );
+        _ = c.SetWindowLongPtrW(
+            self.hwnd,
+            c.GWL_EXSTYLE,
+            @bitCast(@as(usize, self.windowed_ex_style)),
+        );
+        if (c.SetWindowPlacement(self.hwnd, &self.windowed_placement) == 0) {
+            log.warn("unable to restore window placement error={d}", .{c.GetLastError()});
+        }
+        if (c.SetWindowPos(
+            self.hwnd,
+            null,
+            0,
+            0,
+            0,
+            0,
+            c.SWP_FRAMECHANGED | c.SWP_NOMOVE | c.SWP_NOSIZE |
+                c.SWP_NOZORDER | c.SWP_NOOWNERZORDER,
+        ) == 0) log.warn("unable to leave fullscreen error={d}", .{c.GetLastError()});
+    }
+}
+
+pub fn windowProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) callconv(.winapi) c.LRESULT {
+    const self: ?*Window = if (message == c.WM_NCCREATE) create: {
+        const create_struct: *const c.CREATESTRUCTW = @ptrFromInt(
+            @as(usize, @bitCast(lparam)),
+        );
+        const parameter = create_struct.lpCreateParams orelse return 0;
+        const ptr: *Window = @ptrCast(@alignCast(parameter));
+        c.SetLastError(c.ERROR_SUCCESS);
+        if (c.SetWindowLongPtrW(
+            hwnd,
+            c.GWLP_USERDATA,
+            @bitCast(@intFromPtr(ptr)),
+        ) == 0 and c.GetLastError() != c.ERROR_SUCCESS) return 0;
+        ptr.hwnd = hwnd;
+        break :create ptr;
+    } else existing: {
+        const value = c.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA);
+        if (value == 0) break :existing null;
+        break :existing @ptrFromInt(@as(usize, @bitCast(value)));
+    };
+
+    const window = self orelse return c.DefWindowProcW(hwnd, message, wparam, lparam);
+    switch (message) {
+        c.WM_CLOSE => {
+            window.close(window.needsConfirmQuit());
+            return 0;
+        },
+        c.WM_NCDESTROY => {
+            _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
+            window.hwnd = null;
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_SIZE => {
+            if (wparam == c.SIZE_MINIMIZED) {
+                for (window.tabs.slice()) |tab| {
+                    tab.setParentVisible(false);
+                }
+            } else {
+                window.layout();
+                window.updateSurfaceVisibility();
+            }
+            return 0;
+        },
+        c.WM_SHOWWINDOW => {
+            window.updateSurfaceVisibilityForParent(
+                wparam != 0 and c.IsIconic(hwnd) == 0,
+            );
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_NOTIFY => {
+            const header: *const c.NMHDR = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (header.hwndFrom == window.tab_control and
+                header.code == tcn_selchange)
+            {
+                const result = c.SendMessageW(
+                    window.tab_control,
+                    c.TCM_GETCURSEL,
+                    0,
+                    0,
+                );
+                if (result >= 0) {
+                    const index: usize = @intCast(result);
+                    const previous = window.tabs.active();
+                    if (window.tabs.selectIndex(index)) {
+                        window.activateChange(previous, window.tabs.active().?, true);
+                    } else window.focusActive();
+                }
+                return 0;
+            }
+        },
+        c.WM_DPICHANGED => {
+            const suggested: *const c.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (c.SetWindowPos(
+                hwnd,
+                null,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+            ) == 0) log.warn("unable to apply suggested DPI bounds error={d}", .{
+                c.GetLastError(),
+            });
+            const dpi_x: u16 = @truncate(wparam);
+            const dpi_y: u16 = @truncate(wparam >> 16);
+            for (window.tabs.slice()) |tab| {
+                tab.notifyContentScale(dpi_x, dpi_y);
+            }
+            window.layout();
+            return 0;
+        },
+        c.WM_GETMINMAXINFO => {
+            window.applySizeLimits(@ptrFromInt(@as(usize, @bitCast(lparam))));
+            return 0;
+        },
+        c.WM_SETFOCUS => {
+            window.focusActive();
+            return 0;
+        },
+        c.WM_ACTIVATEAPP => {
+            window.app.core_app.focusEvent(wparam != 0);
+            return 0;
+        },
+        else => {},
+    }
+    return c.DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+fn tabControlProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+    _: c.UINT_PTR,
+    ref_data: c.DWORD_PTR,
+) callconv(.winapi) c.LRESULT {
+    const window: *Window = @ptrFromInt(ref_data);
+    switch (message) {
+        c.WM_LBUTTONDOWN => {
+            if (window.tabAtPoint(lparam)) |tab| {
+                window.drag_tab = tab;
+                _ = c.SetCapture(hwnd);
+            }
+        },
+        c.WM_MOUSEMOVE => if (window.drag_tab) |tab| {
+            if (wparam & c.MK_LBUTTON != 0) {
+                if (window.tabIndexAtPoint(lparam)) |destination| {
+                    _ = window.moveTabToIndex(tab, destination);
+                }
+            }
+        },
+        c.WM_LBUTTONUP => {
+            window.drag_tab = null;
+            if (c.GetCapture() == hwnd) _ = c.ReleaseCapture();
+        },
+        c.WM_CANCELMODE, c.WM_CAPTURECHANGED => window.drag_tab = null,
+        c.WM_NCDESTROY => {
+            window.drag_tab = null;
+            window.tab_control = null;
+        },
+        else => {},
+    }
+    const result = c.DefSubclassProc(hwnd, message, wparam, lparam);
+    if (message == c.WM_LBUTTONDOWN or message == c.WM_LBUTTONUP) {
+        window.focusActive();
+    }
+    return result;
+}
+
+fn tabAtPoint(self: *Window, lparam: c.LPARAM) ?*Tab {
+    const index = self.tabIndexAtPoint(lparam) orelse return null;
+    if (index >= self.tabs.count()) return null;
+    return self.tabs.slice()[index];
+}
+
+fn tabIndexAtPoint(self: *Window, lparam: c.LPARAM) ?usize {
+    var hit: c.TCHITTESTINFO = .{
+        .pt = .{
+            .x = signedLowWord(lparam),
+            .y = signedHighWord(lparam),
+        },
+        .flags = 0,
+    };
+    const result = c.SendMessageW(
+        self.tab_control,
+        c.TCM_HITTEST,
+        0,
+        ptrLParam(&hit),
+    );
+    if (result < 0) return null;
+    return @intCast(result);
+}
+
+fn ptrLParam(pointer: anytype) c.LPARAM {
+    return @bitCast(@intFromPtr(pointer));
+}
+
+fn signedLowWord(value: c.LPARAM) i16 {
+    const bits: usize = @bitCast(value);
+    return @bitCast(@as(u16, @truncate(bits)));
+}
+
+fn signedHighWord(value: c.LPARAM) i16 {
+    const bits: usize = @bitCast(value);
+    return @bitCast(@as(u16, @truncate(bits >> 16)));
+}
+
+fn win32Extent(value: u32) c.LONG {
+    const maximum: u32 = std.math.maxInt(c.LONG) - 65_536;
+    return @intCast(@min(value, maximum));
+}
+
+test "Win32 tab container keeps stable nested split children visible" {
+    const testing = std.testing;
+    const TestWindow = struct {
+        fn windowProc(
+            hwnd: c.HWND,
+            message: c.UINT,
+            wparam: c.WPARAM,
+            lparam: c.LPARAM,
+        ) callconv(.winapi) c.LRESULT {
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+
+        fn visibleStyle(hwnd: c.HWND) bool {
+            const style: c.DWORD = @truncate(@as(usize, @bitCast(
+                c.GetWindowLongPtrW(hwnd, c.GWL_STYLE),
+            )));
+            return style & c.WS_VISIBLE != 0;
+        }
+    };
+
+    var controls: c.INITCOMMONCONTROLSEX = .{
+        .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
+        .dwICC = c.ICC_TAB_CLASSES,
+    };
+    try testing.expect(c.InitCommonControlsEx(&controls) != 0);
+
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const class_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttyTabContainerTest",
+    );
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = TestWindow.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = c.GetSysColorBrush(c.COLOR_WINDOW),
+        .lpszMenuName = null,
+        .lpszClassName = class_name,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&wc) != 0);
+    defer _ = c.UnregisterClassW(class_name, instance);
+
+    const parent = c.CreateWindowExW(
+        c.WS_EX_TOOLWINDOW,
+        class_name,
+        native.default_window_title,
+        c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN,
+        -32_000,
+        -32_000,
+        640,
+        480,
+        null,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestWindowFailed;
+    defer _ = c.DestroyWindow(parent);
+
+    const control = c.CreateWindowExW(
+        0,
+        native.tab_control_class_name,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS,
+        0,
+        0,
+        640,
+        480,
+        parent,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestTabControlFailed;
+    const first_host = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+        0,
+        24,
+        640,
+        456,
+        parent,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateFirstTestTabHostFailed;
+    const second_host = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+        0,
+        24,
+        640,
+        456,
+        parent,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateSecondTestTabHostFailed;
+    const first = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS,
+        0,
+        0,
+        318,
+        456,
+        first_host,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateFirstTestSurfaceFailed;
+    const first_split = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS,
+        322,
+        0,
+        318,
+        456,
+        first_host,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateFirstTestSplitFailed;
+    const second = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS,
+        0,
+        0,
+        640,
+        456,
+        second_host,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateSecondTestSurfaceFailed;
+
+    try testing.expectEqual(parent, c.GetParent(first_host));
+    try testing.expectEqual(parent, c.GetParent(second_host));
+    try testing.expectEqual(first_host, c.GetParent(first));
+    try testing.expectEqual(first_host, c.GetParent(first_split));
+    try testing.expectEqual(second_host, c.GetParent(second));
+
+    var first_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    first_item.mask = c.TCIF_TEXT;
+    first_item.pszText = @constCast(std.unicode.utf8ToUtf16LeStringLiteral("first"));
+    var second_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    second_item.mask = c.TCIF_TEXT;
+    second_item.pszText = @constCast(std.unicode.utf8ToUtf16LeStringLiteral("second"));
+    try testing.expect(c.SendMessageW(
+        control,
+        c.TCM_INSERTITEMW,
+        0,
+        ptrLParam(&first_item),
+    ) >= 0);
+    try testing.expect(c.SendMessageW(
+        control,
+        c.TCM_INSERTITEMW,
+        1,
+        ptrLParam(&second_item),
+    ) >= 0);
+
+    _ = c.ShowWindow(first_host, c.SW_SHOW);
+    _ = c.ShowWindow(second_host, c.SW_HIDE);
+    _ = c.SendMessageW(control, c.TCM_SETCURSEL, 0, 0);
+    try testing.expect(TestWindow.visibleStyle(first_host));
+    try testing.expect(!TestWindow.visibleStyle(second_host));
+
+    // Switching changes host visibility without recreating any nested pane.
+    _ = c.ShowWindow(first_host, c.SW_HIDE);
+    _ = c.SetWindowPos(
+        second_host,
+        c.HWND_TOP,
+        0,
+        24,
+        640,
+        456,
+        c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
+    );
+    _ = c.SendMessageW(control, c.TCM_SETCURSEL, 1, 0);
+    try testing.expect(!TestWindow.visibleStyle(first_host));
+    try testing.expect(TestWindow.visibleStyle(second_host));
+    try testing.expectEqual(@as(c.LRESULT, 1), c.SendMessageW(
+        control,
+        c.TCM_GETCURSEL,
+        0,
+        0,
+    ));
+
+    // Hiding and restoring the parent must not make the inactive child visible.
+    _ = c.ShowWindow(parent, c.SW_SHOWNA);
+    try testing.expect(c.IsWindowVisible(second) != 0);
+    try testing.expect(c.IsWindowVisible(first) == 0);
+    try testing.expect(c.IsWindowVisible(first_split) == 0);
+    _ = c.ShowWindow(parent, c.SW_HIDE);
+    try testing.expect(c.IsWindowVisible(first) == 0);
+    _ = c.ShowWindow(parent, c.SW_SHOWNA);
+    try testing.expect(c.IsWindowVisible(first) == 0);
+    try testing.expect(c.IsWindowVisible(first_split) == 0);
+    try testing.expect(c.IsWindowVisible(second) != 0);
+
+    // Restoring the split tab exposes both structurally visible nested panes.
+    _ = c.ShowWindow(second_host, c.SW_HIDE);
+    _ = c.ShowWindow(first_host, c.SW_SHOW);
+    try testing.expect(c.IsWindowVisible(first) != 0);
+    try testing.expect(c.IsWindowVisible(first_split) != 0);
+    try testing.expect(c.IsWindowVisible(second) == 0);
+    _ = c.ShowWindow(parent, c.SW_HIDE);
+    _ = c.ShowWindow(parent, c.SW_SHOWNA);
+    try testing.expect(c.IsWindowVisible(first) != 0);
+    try testing.expect(c.IsWindowVisible(first_split) != 0);
+    try testing.expect(c.IsWindowVisible(second) == 0);
+}

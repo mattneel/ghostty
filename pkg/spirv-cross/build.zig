@@ -3,6 +3,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const hlsl = b.option(
+        bool,
+        "hlsl",
+        "Build the SPIRV-Cross HLSL backend.",
+    ) orelse (target.result.os.tag == .windows);
 
     const module = b.addModule("spirv_cross", .{ .root_source_file = b.path("main.zig"), .target = target, .optimize = optimize });
 
@@ -37,7 +42,7 @@ pub fn build(b: *std.Build) !void {
             exe.linkSystemLibrary2("spirv-cross-c-shared", dynamic_link_opts);
         }
     } else {
-        const lib = try buildSpirvCross(b, module, target, optimize);
+        const lib = try buildSpirvCross(b, module, target, optimize, hlsl);
         b.installArtifact(lib);
         if (test_exe) |exe| exe.linkLibrary(lib);
     }
@@ -48,6 +53,7 @@ fn buildSpirvCross(
     module: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    hlsl: bool,
 ) !*std.Build.Step.Compile {
     const lib = b.addLibrary(.{
         .name = "spirv_cross",
@@ -80,6 +86,7 @@ fn buildSpirvCross(
         "-fno-sanitize=undefined",
         "-fno-sanitize-trap=undefined",
     });
+    if (hlsl) try flags.append(b.allocator, "-DSPIRV_CROSS_C_API_HLSL=1");
 
     if (target.result.os.tag == .freebsd or target.result.abi == .musl) {
         try flags.append(b.allocator, "-fPIC");
@@ -107,6 +114,10 @@ fn buildSpirvCross(
                 // MSL
                 "spirv_msl.cpp",
             },
+        });
+        if (hlsl) lib.addCSourceFile(.{
+            .file = upstream.path("spirv_hlsl.cpp"),
+            .flags = flags.items,
         });
 
         lib.installHeadersDirectory(

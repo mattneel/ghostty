@@ -575,6 +575,205 @@ pub const Config = struct {
     rt_post_fork_info: Command.RtPostForkInfo,
 };
 
+const TerminalEnvironment = enum {
+    bundled,
+    configured,
+    fallback,
+};
+
+/// Set the terminal capability environment without claiming that a terminfo
+/// source file is a compiled database. An explicitly configured non-default
+/// TERM is always honored; the Ghostty default is only used when its compiled
+/// entry is actually present.
+fn setupTerminalEnvironment(
+    env: *EnvMap,
+    configured_term: []const u8,
+    resources_dir: ?[]const u8,
+    comptime target_os: std.Target.Os.Tag,
+) !TerminalEnvironment {
+    // Never leak a stale TERMINFO from a parent Ghostty. Configuration env
+    // overrides are applied later and can deliberately restore it.
+    env.remove("TERMINFO");
+    try env.put("COLORTERM", "truecolor");
+
+    if (!std.mem.eql(u8, configured_term, "xterm-ghostty")) {
+        try env.put("TERM", configured_term);
+        return .configured;
+    }
+
+    // A Windows path cannot be consumed as a terminfo database by WSL, and
+    // the Windows package only contains Ghostty's source definition. WSL does
+    // propagate TERM, so exporting xterm-ghostty here would leave every WSL
+    // program looking for an entry it cannot find.
+    if (comptime target_os != .windows) {
+        if (resources_dir) |base| {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (try bundledTerminfoDir(
+                &buf,
+                base,
+                configured_term,
+                target_os,
+            )) |dir| {
+                try env.put("TERM", configured_term);
+                try env.put("TERMINFO", dir);
+                return .bundled;
+            }
+        }
+    }
+
+    try env.put("TERM", "xterm-256color");
+    return .fallback;
+}
+
+/// Return the compiled terminfo database beside the Ghostty resources only
+/// when it contains the configured terminal entry. Both the traditional
+/// first-character and hexadecimal directory layouts are supported.
+fn bundledTerminfoDir(
+    buf: []u8,
+    resources_dir: []const u8,
+    term: []const u8,
+    comptime target_os: std.Target.Os.Tag,
+) !?[]const u8 {
+    if (term.len == 0 or
+        std.mem.indexOfAny(u8, term, "/\\") != null)
+    {
+        return null;
+    }
+
+    const share_dir = std.fs.path.dirname(resources_dir) orelse return null;
+    const root = try std.fmt.bufPrint(buf, "{s}/{s}", .{
+        share_dir,
+        if (target_os == .freebsd) "site-terminfo" else "terminfo",
+    });
+    const root_len = root.len;
+
+    const suffix = try std.fmt.bufPrint(buf[root_len..], "/{c}/{s}", .{
+        term[0],
+        term,
+    });
+    if (pathExists(buf[0 .. root_len + suffix.len])) return root;
+
+    const hex_digits = "0123456789abcdef";
+    const hex_dir = [2]u8{
+        hex_digits[term[0] >> 4],
+        hex_digits[term[0] & 0x0f],
+    };
+    const hex_suffix = try std.fmt.bufPrint(buf[root_len..], "/{s}/{s}", .{
+        &hex_dir,
+        term,
+    });
+    if (pathExists(buf[0 .. root_len + hex_suffix.len])) return root;
+
+    return null;
+}
+
+fn pathExists(path: []const u8) bool {
+    if (std.fs.path.isAbsolute(path)) {
+        std.fs.accessAbsolute(path, .{}) catch return false;
+    } else {
+        std.fs.cwd().access(path, .{}) catch return false;
+    }
+    return true;
+}
+
+test "terminal environment does not advertise Windows terminfo source as a database" {
+    const testing = std.testing;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+
+    try td.dir.makePath("share/ghostty");
+    try td.dir.makePath("share/terminfo");
+    try td.dir.writeFile(.{
+        .sub_path = "share/terminfo/ghostty.terminfo",
+        .data = "ghostty terminfo source, not a compiled database",
+    });
+
+    const root = try td.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root);
+    const resources_dir = try std.fs.path.join(
+        testing.allocator,
+        &.{ root, "share", "ghostty" },
+    );
+    defer testing.allocator.free(resources_dir);
+
+    var env = EnvMap.init(testing.allocator);
+    defer env.deinit();
+    try env.put("TERMINFO", "C:\\stale\\ghostty\\terminfo");
+
+    try testing.expectEqual(
+        TerminalEnvironment.fallback,
+        try setupTerminalEnvironment(
+            &env,
+            "xterm-ghostty",
+            resources_dir,
+            .windows,
+        ),
+    );
+    try testing.expectEqualStrings("xterm-256color", env.get("TERM").?);
+    try testing.expectEqualStrings("truecolor", env.get("COLORTERM").?);
+    try testing.expect(env.get("TERMINFO") == null);
+}
+
+test "terminal environment honors an explicit Windows TERM override" {
+    const testing = std.testing;
+    var env = EnvMap.init(testing.allocator);
+    defer env.deinit();
+    try env.put("TERMINFO", "C:\\stale\\ghostty\\terminfo");
+
+    try testing.expectEqual(
+        TerminalEnvironment.configured,
+        try setupTerminalEnvironment(
+            &env,
+            "screen-256color",
+            null,
+            .windows,
+        ),
+    );
+    try testing.expectEqualStrings("screen-256color", env.get("TERM").?);
+    try testing.expect(env.get("TERMINFO") == null);
+}
+
+test "terminal environment exports a verified compiled terminfo database" {
+    const testing = std.testing;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+
+    try td.dir.makePath("share/ghostty");
+    try td.dir.makePath("share/terminfo/x");
+    try td.dir.writeFile(.{
+        .sub_path = "share/terminfo/x/xterm-ghostty",
+        .data = "compiled entry sentinel",
+    });
+
+    const root = try td.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(root);
+    const resources_dir = try std.fs.path.join(
+        testing.allocator,
+        &.{ root, "share", "ghostty" },
+    );
+    defer testing.allocator.free(resources_dir);
+    const terminfo_dir = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s}/terminfo",
+        .{std.fs.path.dirname(resources_dir).?},
+    );
+    defer testing.allocator.free(terminfo_dir);
+
+    var env = EnvMap.init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(
+        TerminalEnvironment.bundled,
+        try setupTerminalEnvironment(
+            &env,
+            "xterm-ghostty",
+            resources_dir,
+            .linux,
+        ),
+    );
+    try testing.expectEqualStrings("xterm-ghostty", env.get("TERM").?);
+    try testing.expectEqualStrings(terminfo_dir, env.get("TERMINFO").?);
+}
+
 const Subprocess = struct {
     const c = @cImport({
         @cInclude("errno.h");
@@ -590,6 +789,8 @@ const Subprocess = struct {
     screen_size: renderer.ScreenSize,
     pty: ?Pty = null,
     process: ?Process = null,
+    job: if (builtin.os.tag == .windows) ?windows.Job else void =
+        if (builtin.os.tag == .windows) null else {},
 
     rt_pre_exec_info: Command.RtPreExecInfo,
     rt_post_fork_info: Command.RtPostForkInfo,
@@ -633,32 +834,18 @@ const Subprocess = struct {
             try env.put("GHOSTTY_RESOURCES_DIR", dir);
         }
 
-        // Set our TERM var. This is a bit complicated because we want to use
-        // the ghostty TERM value but we want to only do that if we have
-        // ghostty in the TERMINFO database.
-        //
-        // For now, we just look up a bundled dir but in the future we should
-        // also load the terminfo database and look for it.
-        if (cfg.resources_dir) |base| {
-            try env.put("TERM", cfg.term);
-            try env.put("COLORTERM", "truecolor");
-
-            // Assume that the resources directory is adjacent to the terminfo
-            // database
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const dir = try std.fmt.bufPrint(&buf, "{s}/terminfo", .{
-                std.fs.path.dirname(base) orelse unreachable,
-            });
-            try env.put("TERMINFO", dir);
-        } else {
-            if (comptime builtin.target.os.tag.isDarwin()) {
-                log.warn("ghostty terminfo not found, using xterm-256color", .{});
-                log.warn("the terminfo SHOULD exist on macos, please ensure", .{});
-                log.warn("you're using a valid app bundle.", .{});
-            }
-
-            try env.put("TERM", "xterm-256color");
-            try env.put("COLORTERM", "truecolor");
+        const terminal_env = try setupTerminalEnvironment(
+            &env,
+            cfg.term,
+            cfg.resources_dir,
+            builtin.target.os.tag,
+        );
+        if (terminal_env == .fallback and
+            comptime builtin.target.os.tag.isDarwin())
+        {
+            log.warn("ghostty terminfo not found, using xterm-256color", .{});
+            log.warn("the terminfo SHOULD exist on macos, please ensure", .{});
+            log.warn("you're using a valid app bundle.", .{});
         }
 
         // Add our binary to the path if we can find it.
@@ -890,6 +1077,7 @@ const Subprocess = struct {
         write: Pty.Fd,
     } {
         assert(self.pty == null and self.process == null);
+        if (comptime builtin.os.tag == .windows) assert(self.job == null);
 
         // This function is funny because on POSIX systems it can
         // fail in the forked process. This is flipped to true if
@@ -1005,6 +1193,14 @@ const Subprocess = struct {
             };
         }
 
+        // Assign the Windows child to a kill-on-close Job Object before its
+        // primary thread runs. This prevents a fast child from spawning
+        // descendants outside the terminal's lifetime boundary.
+        var job = if (comptime builtin.os.tag == .windows)
+            try windows.Job.init()
+        else {};
+        errdefer if (comptime builtin.os.tag == .windows) job.deinit();
+
         // Build our subcommand
         var cmd: Command = .{
             .path = self.args[0],
@@ -1015,6 +1211,7 @@ const Subprocess = struct {
             .stdout = if (builtin.os.tag == .windows) null else .{ .handle = pty.slave },
             .stderr = if (builtin.os.tag == .windows) null else .{ .handle = pty.slave },
             .pseudo_console = if (builtin.os.tag == .windows) pty.pseudo_console else {},
+            .job = if (builtin.os.tag == .windows) &job else {},
             .os_pre_exec = switch (comptime builtin.os.tag) {
                 .windows => null,
                 else => f: {
@@ -1058,6 +1255,7 @@ const Subprocess = struct {
         };
         log.info("started subcommand path={s} pid={?}", .{ self.args[0], cmd.pid });
 
+        if (comptime builtin.os.tag == .windows) self.job = job;
         self.process = .{ .fork_exec = cmd };
         return switch (builtin.os.tag) {
             .windows => .{
@@ -1083,6 +1281,13 @@ const Subprocess = struct {
     /// Called to notify that we exited externally so we can unset our
     /// running state.
     pub fn externalExit(self: *Subprocess) void {
+        if (comptime builtin.os.tag == .windows) {
+            if (self.process) |*process| switch (process.*) {
+                .fork_exec => |*cmd| closeCommandHandle(cmd),
+                .flatpak => {},
+            };
+            self.closeJob();
+        }
         self.process = null;
     }
 
@@ -1091,12 +1296,21 @@ const Subprocess = struct {
     /// for it to terminate, so it will not block.
     /// This does not close the pty.
     pub fn stop(self: *Subprocess) void {
-        switch (self.process orelse return) {
+        var process = self.process orelse {
+            if (comptime builtin.os.tag == .windows) self.closeJob();
+            return;
+        };
+        switch (process) {
             .fork_exec => |*cmd| {
-                // Note: this will also wait for the command to exit, so
-                // DO NOT call cmd.wait
-                killCommand(cmd) catch |err|
-                    log.err("error sending SIGHUP to command, may hang: {}", .{err});
+                if (comptime builtin.os.tag == .windows) {
+                    self.stopCommandWindows(cmd) catch |err|
+                        log.err("error terminating command job: {}", .{err});
+                } else {
+                    // Note: this will also wait for the command to exit, so
+                    // DO NOT call cmd.wait
+                    killCommand(cmd) catch |err|
+                        log.err("error sending SIGHUP to command, may hang: {}", .{err});
+                }
             },
 
             .flatpak => |*cmd| if (comptime build_config.flatpak) {
@@ -1108,6 +1322,41 @@ const Subprocess = struct {
         }
 
         self.process = null;
+        if (comptime builtin.os.tag == .windows) self.closeJob();
+    }
+
+    fn stopCommandWindows(self: *Subprocess, command: *Command) !void {
+        defer closeCommandHandle(command);
+
+        if (self.job != null) {
+            // KILL_ON_JOB_CLOSE terminates the command and every descendant.
+            self.closeJob();
+        } else if (command.pid) |process| {
+            // Defensive fallback for a partially initialized legacy state.
+            if (windows.kernel32.TerminateProcess(process, 0) == 0) {
+                return windows.unexpectedError(windows.kernel32.GetLastError());
+            }
+        }
+
+        if (command.pid != null) _ = try command.wait(false);
+    }
+
+    fn closeJob(self: *Subprocess) void {
+        if (comptime builtin.os.tag == .windows) {
+            if (self.job) |*job| {
+                job.deinit();
+                self.job = null;
+            }
+        }
+    }
+
+    fn closeCommandHandle(command: *Command) void {
+        if (comptime builtin.os.tag == .windows) {
+            if (command.pid) |process| {
+                windows.CloseHandle(process);
+                command.pid = null;
+            }
+        }
     }
 
     /// Resize the pty subprocess. This is safe to call anytime.
@@ -1140,6 +1389,7 @@ const Subprocess = struct {
         if (command.pid) |pid| {
             switch (builtin.os.tag) {
                 .windows => {
+                    defer closeCommandHandle(command);
                     if (windows.kernel32.TerminateProcess(pid, 0) == 0) {
                         return windows.unexpectedError(windows.kernel32.GetLastError());
                     }
@@ -1952,39 +2202,28 @@ fn execCommand(
             defer args.deinit(alloc);
 
             if (comptime builtin.os.tag == .windows) {
-                // On Windows we run the shell value directly rather than
-                // wrapping in `cmd.exe /C <shell>`. An intermediate cmd
-                // process is wasteful for the common case (`wsl ~`,
-                // `pwsh -NoLogo`, etc.) and has visible side effects
-                // (extra process in the tree, per-process cmd AutoRun
-                // state not reaching the user's actual shell).
-                //
-                // Values with arguments are split on whitespace. This
-                // does not honor Windows CLI quoting rules; users who
-                // need quoted arguments should use the direct command
-                // form, which takes an argv array as-is.
-                //
-                // Note we don't free any of the memory below since it is
-                // allocated in the arena.
-                if (std.mem.indexOfAny(u8, v, " \t") == null) {
-                    // No arguments. If the shell is literally "cmd.exe"
-                    // (the default), resolve via %COMSPEC% which is the
-                    // documented path to the current command processor.
-                    // Other values are passed as-is and resolved by
-                    // `internal_os.path.expand` in Command.startWindows.
-                    const argv0 = if (std.ascii.eqlIgnoreCase(v, "cmd.exe"))
-                        std.process.getEnvVarOwned(alloc, "COMSPEC") catch
-                            try alloc.dupe(u8, v)
-                    else
-                        try alloc.dupe(u8, v);
-                    try args.append(alloc, try alloc.dupeZ(u8, argv0));
-                } else {
-                    var it = std.mem.tokenizeAny(u8, v, " \t");
-                    while (it.next()) |tok| {
-                        try args.append(alloc, try alloc.dupeZ(u8, tok));
-                    }
+                // Windows has no implicit shell between Ghostty and the
+                // configured program. Parse the string using the modern
+                // Microsoft CRT rules, then Command serializes the resulting
+                // argv with the exact inverse rules for CreateProcessW.
+                var parsed = windows.command_line.parse(alloc, v) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.EmptyCommand, error.InvalidUtf8 => {
+                        log.err("invalid Windows command line error={}", .{err});
+                        return error.SystemError;
+                    },
+                };
+
+                // Resolve the default command processor through COMSPEC even
+                // when it has additional configured arguments.
+                if (std.ascii.eqlIgnoreCase(parsed[0], "cmd.exe")) {
+                    const comspec = std.process.getEnvVarOwned(
+                        alloc,
+                        "COMSPEC",
+                    ) catch try alloc.dupe(u8, "cmd.exe");
+                    parsed[0] = try alloc.dupeZ(u8, comspec);
                 }
-                break :shell try args.toOwnedSlice(alloc);
+                break :shell parsed;
             } else {
                 // We run our shell wrapped in `/bin/sh` so that we don't have
                 // to parse the command line ourselves if it has arguments.
@@ -2213,7 +2452,7 @@ test "execCommand windows: bare non-cmd shell is passed through" {
     try testing.expectEqualStrings("pwsh.exe", result[0]);
 }
 
-test "execCommand windows: shell with args is split on whitespace" {
+test "execCommand windows: shell with args uses CRT command-line parsing" {
     if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
 
     const testing = std.testing;
@@ -2230,6 +2469,39 @@ test "execCommand windows: shell with args is split on whitespace" {
     try testing.expectEqual(2, result.len);
     try testing.expectEqualStrings("wsl", result[0]);
     try testing.expectEqualStrings("~", result[1]);
+}
+
+test "execCommand windows: quoted path empty args backslashes and Unicode" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const result = try execCommand(alloc, .{
+        .shell =
+        \\"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo "arg with spaces" "" C:\path\tail\\ "quoted \"value\"" --emoji=🗿
+        ,
+    }, struct {
+        fn get(_: Allocator) !PasswdEntry {
+            return .{};
+        }
+    });
+
+    const expected = [_][]const u8{
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        "-NoLogo",
+        "arg with spaces",
+        "",
+        "C:\\path\\tail\\\\",
+        "quoted \"value\"",
+        "--emoji=🗿",
+    };
+    try testing.expectEqual(expected.len, result.len);
+    for (expected, result) |want, actual| {
+        try testing.expectEqualStrings(want, actual);
+    }
 }
 
 test "execCommand windows: direct command is passed through unchanged" {

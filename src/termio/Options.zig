@@ -1,5 +1,6 @@
 //! The options that are used to configure a terminal IO implementation.
 
+const std = @import("std");
 const xev = @import("../global.zig").xev;
 const apprt = @import("../apprt.zig");
 const renderer = @import("../renderer.zig");
@@ -31,11 +32,18 @@ mailbox: termio.Mailbox,
 renderer_state: *renderer.State,
 
 /// A handle to wake up the renderer. This hints to the renderer that
-/// a repaint should happen.
-renderer_wakeup: xev.Async,
+/// a repaint should happen. This must point to the renderer thread's stable
+/// instance because libxev's IOCP Async stores registration state in-place.
+renderer_wakeup: *xev.Async,
 
 /// The mailbox for renderer messages.
 renderer_mailbox: *renderer.Thread.Mailbox,
 
 /// The mailbox for sending the surface messages.
 surface_mailbox: apprt.surface.Mailbox,
+
+test "renderer wakeup preserves IOCP waiter state" {
+    try std.testing.expect(
+        @FieldType(@This(), "renderer_wakeup") == *xev.Async,
+    );
+}

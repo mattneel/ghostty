@@ -43,6 +43,22 @@ const DisplayLink = switch (builtin.os.tag) {
 
 const log = std.log.scoped(.generic_renderer);
 
+const GraphicsRecovery = struct {
+    pending: bool = false,
+    attempted: bool = false,
+
+    fn request(self: *GraphicsRecovery) void {
+        if (!self.attempted) self.pending = true;
+    }
+
+    fn begin(self: *GraphicsRecovery) bool {
+        if (!self.pending or self.attempted) return false;
+        self.pending = false;
+        self.attempted = true;
+        return true;
+    }
+};
+
 /// Create a renderer type with the provided graphics API wrapper.
 ///
 /// The graphics API wrapper must provide the interface outlined below.
@@ -176,6 +192,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// The images that we may render.
         images: ImageState = .empty,
 
+        /// Device recovery drops GPU image textures. The next terminal-state
+        /// update must rebuild placements and pending uploads even when the
+        /// terminal's normal image dirty bit is clear.
+        images_need_rebuild: bool = false,
+
         /// Background image, if we have one.
         bg_image: ?imagepkg.Image = null,
         /// Set whenever the background image changes, signalling
@@ -201,6 +222,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Health of the most recently completed frame.
         health: std.atomic.Value(Health) = .{ .raw = .healthy },
+
+        /// Graphics APIs that support recovery get one full resource rebuild.
+        /// These fields are renderer-thread-owned.
+        graphics_recovery: GraphicsRecovery = .{},
 
         /// Our swap chain (multiple buffering)
         swap_chain: SwapChain,
@@ -900,6 +925,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.api.loopEnter();
             }
 
+            if (@hasDecl(GraphicsAPI, "startFramePacing")) {
+                try self.api.startFramePacing(&thr.draw_now);
+                errdefer self.api.stopFramePacing();
+            }
+
             // If we don't support a display link we have no work to do.
             if (comptime DisplayLink == void) return;
 
@@ -917,6 +947,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Called by renderer.Thread when it exits the main loop.
         pub fn loopExit(self: *Self) void {
+            if (@hasDecl(GraphicsAPI, "stopFramePacing")) {
+                self.api.stopFramePacing();
+            }
+
             // If our API has to do things on loop exit, let it.
             if (@hasDecl(GraphicsAPI, "loopExit")) {
                 self.api.loopExit();
@@ -1018,9 +1052,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// is responsible for triggering draw_now calls to the render thread.
         /// That is the only way to trigger a drawFrame.
         pub fn hasVsync(self: *const Self) bool {
+            if (@hasDecl(GraphicsAPI, "hasVsync") and self.api.hasVsync())
+                return true;
+
             if (comptime DisplayLink == void) return false;
             const display_link = self.display_link orelse return false;
             return display_link.isRunning();
+        }
+
+        /// Request one frame from a graphics API with event-driven pacing.
+        pub fn requestFrame(self: *Self) !void {
+            if (@hasDecl(GraphicsAPI, "requestFrame")) {
+                try self.api.requestFrame();
+            }
+        }
+
+        /// Cancel a frame previously released by an event-driven frame pacer.
+        pub fn cancelFrame(self: *Self) void {
+            if (@hasDecl(GraphicsAPI, "cancelFrame")) {
+                self.api.cancelFrame();
+            }
         }
 
         /// Callback when the focus changes for the terminal this is rendering.
@@ -1237,7 +1288,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If we have any virtual references, we must also rebuild our
                 // kitty state on every frame because any cell change can move
                 // an image.
-                if (self.images.kittyRequiresUpdate(state.terminal)) {
+                if (self.images_need_rebuild or
+                    self.images.kittyRequiresUpdate(state.terminal))
+                {
                     // We need to grab the draw mutex since this updates
                     // our image state that drawFrame uses.
                     self.draw_mutex.lock();
@@ -1250,6 +1303,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                             .height = self.grid_metrics.cell_height,
                         },
                     );
+                    self.images_need_rebuild = false;
                 }
 
                 // Get our OSC8 links we're hovering if we have a mouse.
@@ -1460,6 +1514,41 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.draw_mutex.lock();
             defer self.draw_mutex.unlock();
 
+            errdefer |err| {
+                if (comptime @hasDecl(GraphicsAPI, "isDeviceLostError")) {
+                    if (GraphicsAPI.isDeviceLostError(err)) {
+                        self.setHealth(.unhealthy);
+                    }
+                }
+            }
+
+            if (comptime @hasDecl(GraphicsAPI, "recover")) {
+                if (self.graphics_recovery.begin()) {
+                    self.recoverGraphics() catch |err| {
+                        log.err("graphics recovery failed error={}", .{err});
+                        // Health is already unhealthy, so force a second
+                        // notification to distinguish final recovery failure
+                        // from the initial device-loss notification.
+                        _ = self.surface_mailbox.push(.{
+                            .renderer_health = .unhealthy,
+                        }, .{ .forever = {} });
+                        return error.GraphicsRecoveryFailed;
+                    };
+                    self.setHealth(.healthy);
+
+                    // Recovery discarded GPU image state after updateFrame
+                    // already ran. Let the healthy notification request a
+                    // fresh state update before rendering the replacement's
+                    // first frame.
+                    return;
+                }
+
+                // A failed single recovery attempt leaves the renderer inert
+                // until the application closes the surface.
+                if (self.health.load(.seq_cst) == .unhealthy)
+                    return error.RendererUnhealthy;
+            }
+
             // After the graphics API is complete (so we defer) we want to
             // update our scrollbar state.
             defer if (self.scrollbar_dirty) {
@@ -1505,7 +1594,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Wait for a frame to be available.
             const frame = try self.swap_chain.nextFrame();
-            errdefer self.swap_chain.releaseFrame();
+            var release_frame_on_error = true;
+            errdefer if (release_frame_on_error) self.swap_chain.releaseFrame();
             // log.debug("drawing frame index={}", .{self.swap_chain.frame_index});
 
             // If we need to reinitialize our shaders, do so.
@@ -1601,6 +1691,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
+            // From this point Frame.complete owns the semaphore even if a
+            // later upload fails and drawFrame unwinds with an error.
+            release_frame_on_error = false;
             defer frame_ctx.complete(sync);
 
             {
@@ -1739,6 +1832,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self: *Self,
             health: Health,
         ) void {
+            self.setHealth(health);
+
+            // Always release our semaphore
+            self.swap_chain.releaseFrame();
+        }
+
+        fn setHealth(self: *Self, health: Health) void {
+            if (comptime @hasDecl(GraphicsAPI, "recover")) {
+                if (health == .unhealthy) {
+                    self.graphics_recovery.request();
+                    if (@hasDecl(GraphicsAPI, "suspendFramePacing")) {
+                        self.api.suspendFramePacing();
+                    }
+                }
+            }
+
             // If our health value hasn't changed, then we do nothing. We don't
             // do a cmpxchg here because strict atomicity isn't important.
             if (self.health.load(.seq_cst) != health) {
@@ -1750,9 +1859,40 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .renderer_health = health,
                 }, .{ .forever = {} });
             }
+        }
 
-            // Always release our semaphore
-            self.swap_chain.releaseFrame();
+        fn recoverGraphics(self: *Self) !void {
+            if (comptime !@hasDecl(GraphicsAPI, "recover")) unreachable;
+
+            log.warn("attempting one complete graphics resource rebuild", .{});
+
+            // Release every object tied to the lost device before asking the
+            // backend for a replacement. CPU-side terminal and font state are
+            // retained and will repopulate the new frame resources.
+            self.swap_chain.deinit();
+            self.deinitShaders();
+            self.images.deinit(self.alloc);
+            self.images = .empty;
+            self.images_need_rebuild = true;
+            if (self.bg_image) |image| image.deinit(self.alloc);
+            self.bg_image = null;
+
+            try self.api.recover();
+
+            try self.initShaders();
+            errdefer self.deinitShaders();
+
+            const replacement = try SwapChain.init(
+                self.api,
+                self.has_custom_shaders,
+            );
+            self.swap_chain = replacement;
+
+            self.bg_image_buffer_modified +%= 1;
+            try self.prepBackgroundImage();
+            self.cells_rebuilt = true;
+
+            log.info("graphics resource rebuild completed", .{});
         }
 
         /// Call this any time the background image path changes.
@@ -3385,4 +3525,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+test "graphics recovery has a single-attempt budget" {
+    var recovery: GraphicsRecovery = .{};
+    try std.testing.expect(!recovery.begin());
+
+    recovery.request();
+    recovery.request();
+    try std.testing.expect(recovery.begin());
+    try std.testing.expect(!recovery.begin());
+
+    recovery.request();
+    try std.testing.expect(!recovery.begin());
 }

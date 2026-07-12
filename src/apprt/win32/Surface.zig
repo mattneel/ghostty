@@ -1,0 +1,1322 @@
+//! Native Win32 terminal surface.
+
+const Surface = @This();
+
+const std = @import("std");
+const apprt = @import("../../apprt.zig");
+const datastruct = @import("../../datastruct/main.zig");
+const inputpkg = @import("../../input.zig");
+const internal_os = @import("../../os/main.zig");
+const terminal = @import("../../terminal/main.zig");
+const CoreSurface = @import("../../Surface.zig");
+const App = @import("App.zig");
+const Window = @import("Window.zig");
+const c = @import("../../os/windows/c.zig").c;
+const native = @import("native.zig");
+const win32_input = @import("input.zig");
+
+const log = std.log.scoped(.win32);
+
+const clipboard_read_timer: usize = 1;
+const clipboard_write_timer: usize = 2;
+const clipboard_retry_ms: c.UINT = 10;
+const clipboard_max_attempts: u8 = 8;
+
+pub const Tree = datastruct.SplitTree(Surface);
+
+app: *App,
+window: *Window,
+hwnd: c.HWND,
+overlay_hwnd: c.HWND = null,
+ref_count: usize = 1,
+ui_thread_id: c.DWORD,
+core_surface: CoreSurface = undefined,
+core_initialized: bool = false,
+closing: bool = false,
+close_requested: bool = false,
+title_text: ?[:0]u8 = null,
+cursor: c.HCURSOR,
+cursor_visible: bool = true,
+min_client_size: ?apprt.SurfaceSize = null,
+max_client_size: ?apprt.SurfaceSize = null,
+pending_clipboard_read: ?PendingClipboardRead = null,
+pending_clipboard_write: ?PendingClipboardWrite = null,
+utf16_input: win32_input.Utf16Decoder = .{},
+altgr_synthetic_ctrl_down: bool = false,
+altgr_alt_up_time: ?c.DWORD = null,
+tracking_mouse_leave: bool = false,
+pressed_mouse_buttons: u8 = 0,
+renderer_recovery_started: bool = false,
+renderer_visible: bool = true,
+
+const PendingClipboardRead = struct {
+    request: apprt.ClipboardRequest,
+    attempts: u8,
+};
+
+const PendingClipboardWrite = struct {
+    text: [:0]u16,
+    attempts: u8,
+};
+
+pub fn init(
+    self: *Surface,
+    app: *App,
+    window: *Window,
+    parent_hwnd: c.HWND,
+    context: apprt.surface.NewSurfaceContext,
+) !void {
+    const cursor = native.cursor(native.cursor_ibeam) orelse
+        return error.LoadCursorFailed;
+    self.* = .{
+        .app = app,
+        .window = window,
+        .hwnd = null,
+        .overlay_hwnd = null,
+        .cursor = cursor,
+        .ui_thread_id = c.GetCurrentThreadId(),
+    };
+
+    const hwnd = c.CreateWindowExW(
+        0,
+        native.surface_class_name,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+        0,
+        0,
+        960,
+        640,
+        parent_hwnd,
+        null,
+        app.instance,
+        self,
+    ) orelse return error.CreateWindowFailed;
+    self.hwnd = hwnd;
+    errdefer {
+        _ = c.DestroyWindow(hwnd);
+        self.hwnd = null;
+    }
+
+    const overlay_hwnd = c.CreateWindowExW(
+        c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT | c.WS_EX_NOACTIVATE,
+        native.split_overlay_class_name,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS,
+        0,
+        0,
+        0,
+        0,
+        parent_hwnd,
+        null,
+        app.instance,
+        self,
+    ) orelse return error.CreateSplitOverlayFailed;
+    self.overlay_hwnd = overlay_hwnd;
+    errdefer {
+        _ = c.SetWindowLongPtrW(overlay_hwnd, c.GWLP_USERDATA, 0);
+        _ = c.DestroyWindow(overlay_hwnd);
+        self.overlay_hwnd = null;
+    }
+
+    try app.core_app.addSurface(self);
+    errdefer app.core_app.deleteSurface(self);
+
+    var config = try apprt.surface.newConfig(app.core_app, &app.config, context);
+    defer config.deinit();
+
+    try self.core_surface.init(
+        app.core_app.alloc,
+        &config,
+        app.core_app,
+        app,
+        self,
+    );
+    self.core_initialized = true;
+    errdefer {
+        self.core_surface.deinit();
+        self.core_initialized = false;
+    }
+
+    // CreateWindowEx starts hidden, while the renderer defaults to visible.
+    // Synchronize that state before App presents the fully initialized window.
+    self.setRendererVisible(false);
+}
+
+pub fn deinit(self: *Surface) void {
+    if (self.closing) return;
+    self.closing = true;
+
+    self.cancelClipboardOperations();
+
+    if (self.core_initialized) {
+        self.app.core_app.deleteSurface(self);
+        self.core_surface.deinit();
+        self.core_initialized = false;
+    }
+
+    if (self.title_text) |title| {
+        self.app.core_app.alloc.free(title);
+        self.title_text = null;
+    }
+
+    if (self.overlay_hwnd != null and c.IsWindow(self.overlay_hwnd) != 0) {
+        _ = c.SetWindowLongPtrW(self.overlay_hwnd, c.GWLP_USERDATA, 0);
+        if (c.DestroyWindow(self.overlay_hwnd) == 0) {
+            log.warn("unable to destroy split overlay error={d}", .{c.GetLastError()});
+        }
+    }
+    self.overlay_hwnd = null;
+
+    if (self.hwnd != null and c.IsWindow(self.hwnd) != 0) {
+        // Never leave an HWND pointing at storage that App is about to free,
+        // even in the unlikely event that DestroyWindow itself fails.
+        _ = c.SetWindowLongPtrW(self.hwnd, c.GWLP_USERDATA, 0);
+        if (c.DestroyWindow(self.hwnd) == 0) {
+            log.warn("DestroyWindow failed error={d}", .{c.GetLastError()});
+        }
+    }
+    self.hwnd = null;
+}
+
+/// Add one split-tree/creator reference. Surface ownership is confined to the
+/// Win32 UI thread, so this intentionally does not use atomics.
+pub fn ref(self: *Surface) *Surface {
+    std.debug.assert(c.GetCurrentThreadId() == self.ui_thread_id);
+    std.debug.assert(!self.closing);
+    std.debug.assert(self.ref_count > 0);
+    self.ref_count += 1;
+    return self;
+}
+
+/// Release one split-tree/creator reference. The final reference owns the
+/// existing native/core teardown and allocation destruction.
+pub fn unref(self: *Surface, alloc: std.mem.Allocator) void {
+    std.debug.assert(c.GetCurrentThreadId() == self.ui_thread_id);
+    std.debug.assert(self.ref_count > 0);
+    self.ref_count -= 1;
+    if (self.ref_count != 0) return;
+    self.deinit();
+    alloc.destroy(self);
+}
+
+pub fn eql(self: *const Surface, other: *const Surface) bool {
+    return self == other;
+}
+
+pub fn core(self: *Surface) *CoreSurface {
+    std.debug.assert(self.core_initialized);
+    return &self.core_surface;
+}
+
+pub fn rtApp(self: *Surface) *App {
+    return self.app;
+}
+
+pub fn close(self: *Surface, process_active: bool) void {
+    if (self.closing) return;
+    if (process_active) {
+        const result = c.MessageBoxW(
+            self.window.hwnd,
+            std.unicode.utf8ToUtf16LeStringLiteral(
+                "A terminal process is still running. Close this terminal?",
+            ),
+            native.default_window_title,
+            c.MB_ICONWARNING | c.MB_YESNO | c.MB_DEFBUTTON2,
+        );
+        if (result != c.IDYES) return;
+    }
+    self.app.closeSurface(self);
+}
+
+pub fn getTitle(self: *Surface) ?[:0]const u8 {
+    return self.title_text;
+}
+
+pub fn getContentScale(self: *const Surface) !apprt.ContentScale {
+    const dpi = c.GetDpiForWindow(self.hwnd);
+    if (dpi == 0) {
+        log.warn("unable to query window DPI error={d}", .{c.GetLastError()});
+        return .{ .x = 1, .y = 1 };
+    }
+    const scale: f32 = @as(f32, @floatFromInt(dpi)) /
+        @as(f32, @floatFromInt(c.USER_DEFAULT_SCREEN_DPI));
+    return .{ .x = scale, .y = scale };
+}
+
+pub fn getSize(self: *const Surface) !apprt.SurfaceSize {
+    var rect: c.RECT = undefined;
+    if (c.GetClientRect(self.hwnd, &rect) == 0) return error.GetClientRectFailed;
+    return .{
+        .width = @intCast(@max(0, rect.right - rect.left)),
+        .height = @intCast(@max(0, rect.bottom - rect.top)),
+    };
+}
+
+pub fn getCursorPos(self: *const Surface) !apprt.CursorPos {
+    var point: c.POINT = undefined;
+    if (c.GetCursorPos(&point) == 0) return error.GetCursorPosFailed;
+    if (c.ScreenToClient(self.hwnd, &point) == 0) return error.ScreenToClientFailed;
+    return .{
+        .x = @floatFromInt(point.x),
+        .y = @floatFromInt(point.y),
+    };
+}
+
+pub fn supportsClipboard(_: *const Surface, clipboard: apprt.Clipboard) bool {
+    return clipboard == .standard;
+}
+
+pub fn clipboardRequest(
+    self: *Surface,
+    clipboard: apprt.Clipboard,
+    request: apprt.ClipboardRequest,
+) !bool {
+    if (clipboard != .standard) return false;
+    if (self.pending_clipboard_read != null) return false;
+    if (c.IsClipboardFormatAvailable(c.CF_UNICODETEXT) == 0) return false;
+
+    return switch (try self.readClipboard(request)) {
+        .complete => true,
+        .busy => try self.scheduleClipboardRead(request, 1),
+    };
+}
+
+pub fn setClipboard(
+    self: *Surface,
+    clipboard: apprt.Clipboard,
+    contents: []const apprt.ClipboardContent,
+    confirm: bool,
+) !void {
+    if (clipboard != .standard) return;
+
+    const content = for (contents) |item| {
+        if (std.mem.eql(u8, item.mime, "text/plain")) break item.data;
+    } else return;
+
+    if (confirm) {
+        const result = c.MessageBoxW(
+            self.window.hwnd,
+            std.unicode.utf8ToUtf16LeStringLiteral(
+                "Allow the terminal application to write to the clipboard?",
+            ),
+            native.default_window_title,
+            c.MB_ICONQUESTION | c.MB_OKCANCEL | c.MB_DEFBUTTON2,
+        );
+        if (result != c.IDOK) return;
+    }
+
+    const alloc = self.app.core_app.alloc;
+    const text = try std.unicode.utf8ToUtf16LeAllocZ(alloc, content);
+    errdefer alloc.free(text);
+    if (self.pending_clipboard_write) |pending| {
+        _ = c.KillTimer(self.hwnd, clipboard_write_timer);
+        alloc.free(pending.text);
+        self.pending_clipboard_write = null;
+    }
+    if (try self.writeClipboard(text)) {
+        alloc.free(text);
+        return;
+    }
+
+    self.pending_clipboard_write = .{ .text = text, .attempts = 1 };
+    if (c.SetTimer(self.hwnd, clipboard_write_timer, clipboard_retry_ms, null) == 0) {
+        self.pending_clipboard_write = null;
+        return error.SetClipboardTimerFailed;
+    }
+}
+
+pub fn defaultTermioEnv(self: *Surface) !std.process.EnvMap {
+    return internal_os.getEnvMap(self.app.core_app.alloc);
+}
+
+pub fn setTitle(self: *Surface, title: [:0]const u8) !void {
+    const alloc = self.app.core_app.alloc;
+    const replacement = try alloc.dupeZ(u8, title);
+    errdefer alloc.free(replacement);
+
+    if (self.title_text) |previous| alloc.free(previous);
+    self.title_text = replacement;
+    self.window.surfaceTitleChanged(self);
+}
+
+pub fn setInitialWindowSize(self: *Surface, width: u32, height: u32) !void {
+    try self.window.setInitialContentSize(width, height);
+}
+
+pub fn setSizeLimits(
+    self: *Surface,
+    minimum: apprt.SurfaceSize,
+    maximum: ?apprt.SurfaceSize,
+) void {
+    self.min_client_size = minimum;
+    self.max_client_size = maximum;
+}
+
+pub fn setMouseShape(self: *Surface, shape: terminal.MouseShape) void {
+    const cursor_id: u16 = switch (shape) {
+        .text, .vertical_text => native.cursor_ibeam,
+        .pointer, .alias, .copy, .grab, .grabbing => native.cursor_hand,
+        .context_menu, .default, .zoom_in, .zoom_out => native.cursor_arrow,
+        .help => native.cursor_help,
+        .crosshair, .cell => native.cursor_cross,
+        .wait => native.cursor_wait,
+        .progress => native.cursor_app_starting,
+        .not_allowed, .no_drop => native.cursor_no,
+        .move, .all_scroll => native.cursor_size_all,
+        .col_resize, .e_resize, .w_resize, .ew_resize => native.cursor_size_we,
+        .row_resize, .n_resize, .s_resize, .ns_resize => native.cursor_size_ns,
+        .ne_resize, .sw_resize, .nesw_resize => native.cursor_size_nesw,
+        .nw_resize, .se_resize, .nwse_resize => native.cursor_size_nwse,
+    };
+    const cursor = native.cursor(cursor_id);
+    if (cursor != null) self.cursor = cursor;
+    if (self.cursor_visible) _ = c.SetCursor(self.cursor);
+}
+
+pub fn setMouseVisibility(self: *Surface, visible: bool) void {
+    self.cursor_visible = visible;
+    _ = c.SetCursor(if (visible) self.cursor else null);
+}
+
+pub fn requestRender(self: *Surface) void {
+    if (self.hwnd != null) _ = c.InvalidateRect(self.hwnd, null, 0);
+}
+
+pub fn layoutInactiveOverlay(
+    self: *Surface,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    visible: bool,
+) void {
+    if (self.overlay_hwnd == null) return;
+    const opacity = std.math.clamp(
+        self.app.config.@"unfocused-split-opacity",
+        0.0,
+        1.0,
+    );
+    const alpha: u8 = @intFromFloat(@round((1.0 - opacity) * 255.0));
+    if (!visible or alpha == 0 or width <= 0 or height <= 0) {
+        _ = c.ShowWindow(self.overlay_hwnd, c.SW_HIDE);
+        return;
+    }
+
+    if (c.SetLayeredWindowAttributes(
+        self.overlay_hwnd,
+        0,
+        alpha,
+        c.LWA_ALPHA,
+    ) == 0) log.warn("unable to set split overlay opacity error={d}", .{
+        c.GetLastError(),
+    });
+    _ = c.InvalidateRect(self.overlay_hwnd, null, 1);
+    if (c.SetWindowPos(
+        self.overlay_hwnd,
+        c.HWND_TOP,
+        x,
+        y,
+        width,
+        height,
+        c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
+    ) == 0) log.warn("unable to position split overlay error={d}", .{
+        c.GetLastError(),
+    });
+}
+
+pub fn present(self: *Surface) void {
+    _ = self.window.selectSurface(self);
+    self.window.present();
+}
+
+pub fn toggleMaximize(self: *Surface) void {
+    self.window.toggleMaximize();
+}
+
+pub fn toggleFullscreen(self: *Surface, mode: apprt.action.Fullscreen) void {
+    self.window.toggleFullscreen(mode);
+}
+
+pub fn toggleVisibility(self: *Surface) void {
+    self.window.toggleVisibility();
+}
+
+pub fn setFloating(self: *Surface, floating: bool) void {
+    self.window.setFloating(floating);
+}
+
+pub fn isFloating(self: *const Surface) bool {
+    return self.window.isFloating();
+}
+
+pub fn windowProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) callconv(.winapi) c.LRESULT {
+    const self: ?*Surface = if (message == c.WM_NCCREATE) create: {
+        const create_struct: *const c.CREATESTRUCTW = @ptrFromInt(
+            @as(usize, @bitCast(lparam)),
+        );
+        const create_parameter = create_struct.lpCreateParams orelse return 0;
+        const ptr: *Surface = @ptrCast(@alignCast(create_parameter));
+        c.SetLastError(c.ERROR_SUCCESS);
+        if (c.SetWindowLongPtrW(
+            hwnd,
+            c.GWLP_USERDATA,
+            @bitCast(@intFromPtr(ptr)),
+        ) == 0 and c.GetLastError() != c.ERROR_SUCCESS) return 0;
+        ptr.hwnd = hwnd;
+        break :create ptr;
+    } else existing: {
+        const value = c.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA);
+        if (value == 0) break :existing null;
+        break :existing @ptrFromInt(@as(usize, @bitCast(value)));
+    };
+
+    const surface = self orelse return c.DefWindowProcW(hwnd, message, wparam, lparam);
+    switch (message) {
+        c.WM_ERASEBKGND => return 1,
+        c.WM_CLOSE => {
+            surface.app.requestCloseSurface(
+                surface,
+                surface.core_initialized and surface.core_surface.needsConfirmQuit(),
+            );
+            return 0;
+        },
+        c.WM_NCDESTROY => {
+            _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
+            surface.hwnd = null;
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_PAINT => {
+            var paint: c.PAINTSTRUCT = undefined;
+            _ = c.BeginPaint(hwnd, &paint);
+            _ = c.EndPaint(hwnd, &paint);
+            if (surface.core_initialized) surface.core_surface.refreshCallback() catch |err|
+                log.warn("refresh callback failed error={}", .{err});
+            return 0;
+        },
+        c.WM_SIZE => {
+            surface.notifySize();
+            surface.setRendererVisible(
+                wparam != c.SIZE_MINIMIZED and
+                    surface.window.isSurfaceEffectivelyVisible(surface),
+            );
+            return 0;
+        },
+        c.WM_SHOWWINDOW => {
+            surface.setRendererVisible(
+                wparam != 0 and
+                    surface.window.isSurfaceEffectivelyVisible(surface),
+            );
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_SETFOCUS, c.WM_KILLFOCUS => {
+            if (message == c.WM_KILLFOCUS) {
+                surface.utf16_input.reset();
+                win32_input.clearDeadKeyState();
+                surface.altgr_synthetic_ctrl_down = false;
+                surface.altgr_alt_up_time = null;
+            }
+            if (surface.core_initialized) {
+                const focused = message == c.WM_SETFOCUS;
+                if (focused) surface.window.surfaceFocused(surface);
+                surface.core_surface.focusCallback(focused) catch |err|
+                    log.warn("focus callback failed error={}", .{err});
+                if (focused) surface.app.core_app.focusSurface(&surface.core_surface);
+            }
+            return 0;
+        },
+        c.WM_INPUTLANGCHANGE => {
+            surface.utf16_input.reset();
+            win32_input.clearDeadKeyState();
+            surface.altgr_synthetic_ctrl_down = false;
+            surface.altgr_alt_up_time = null;
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_SETCURSOR => if ((@as(usize, @bitCast(lparam)) & 0xffff) == c.HTCLIENT) {
+            _ = c.SetCursor(if (surface.cursor_visible) surface.cursor else null);
+            return 1;
+        },
+        c.WM_KEYDOWN, c.WM_SYSKEYDOWN, c.WM_KEYUP, c.WM_SYSKEYUP => {
+            // KEYEVENTF_UNICODE arrives as VK_PACKET, while an active IME owns
+            // VK_PROCESSKEY. The message loop translates both and committed
+            // UTF-16 is delivered through WM_CHAR below.
+            if (wparam == c.VK_PACKET or wparam == c.VK_PROCESSKEY)
+                return c.DefWindowProcW(hwnd, message, wparam, lparam);
+            // Preserve the standard top-level-window commands. DXGI's own
+            // Alt+Enter handling is disabled, but Alt+F4 and Alt+Space remain
+            // native close/system-menu gestures.
+            if ((message == c.WM_SYSKEYDOWN or message == c.WM_SYSKEYUP) and
+                wparam == c.VK_F4)
+            {
+                if (message == c.WM_SYSKEYDOWN) {
+                    _ = c.PostMessageW(surface.window.hwnd, c.WM_CLOSE, 0, 0);
+                }
+                return 0;
+            }
+            if ((message == c.WM_SYSKEYDOWN or message == c.WM_SYSKEYUP) and
+                wparam == c.VK_SPACE)
+            {
+                if (message == c.WM_SYSKEYDOWN) {
+                    _ = c.PostMessageW(
+                        surface.window.hwnd,
+                        c.WM_SYSCOMMAND,
+                        c.SC_KEYMENU,
+                        ' ',
+                    );
+                }
+                return 0;
+            }
+            if (surface.handleKey(message, wparam, lparam)) return 0;
+        },
+        c.WM_CHAR, c.WM_SYSCHAR => {
+            surface.handleUtf16Character(@truncate(wparam));
+            return 0;
+        },
+        c.WM_DEADCHAR, c.WM_SYSDEADCHAR => return 0,
+        c.WM_UNICHAR => {
+            if (wparam == c.UNICODE_NOCHAR) return 1;
+            surface.utf16_input.reset();
+            if (surface.core_initialized) {
+                var utf8: [4]u8 = undefined;
+                const codepoint = std.math.cast(u21, wparam) orelse return 0;
+                const length = std.unicode.utf8Encode(codepoint, &utf8) catch return 0;
+                surface.core_surface.textCallback(utf8[0..length]) catch |err|
+                    log.warn("Unicode input failed error={}", .{err});
+            }
+            return 0;
+        },
+        c.WM_MOUSEMOVE => {
+            surface.handleMouseMove(lparam);
+            return 0;
+        },
+        c.WM_MOUSELEAVE => {
+            surface.handleMouseLeave();
+            return 0;
+        },
+        c.WM_CAPTURECHANGED, c.WM_CANCELMODE => {
+            surface.cancelMouseCapture(message == c.WM_CANCELMODE);
+            return 0;
+        },
+        c.WM_LBUTTONDOWN,
+        c.WM_LBUTTONUP,
+        c.WM_RBUTTONDOWN,
+        c.WM_RBUTTONUP,
+        c.WM_MBUTTONDOWN,
+        c.WM_MBUTTONUP,
+        c.WM_XBUTTONDOWN,
+        c.WM_XBUTTONUP,
+        => {
+            surface.handleMouseButton(message, wparam, lparam);
+            return if (message == c.WM_XBUTTONDOWN or message == c.WM_XBUTTONUP) 1 else 0;
+        },
+        c.WM_MOUSEWHEEL, c.WM_MOUSEHWHEEL => {
+            surface.handleMouseWheel(message, wparam, lparam);
+            return 0;
+        },
+        c.WM_TIMER => {
+            surface.handleTimer(wparam);
+            return 0;
+        },
+        else => {},
+    }
+    return c.DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+pub fn overlayWindowProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) callconv(.winapi) c.LRESULT {
+    // These input semantics do not depend on instance state and remain true
+    // even during the narrow create/destroy windows where userdata is absent.
+    switch (message) {
+        c.WM_NCHITTEST => return c.HTTRANSPARENT,
+        c.WM_MOUSEACTIVATE => return c.MA_NOACTIVATE,
+        else => {},
+    }
+
+    const self: ?*Surface = if (message == c.WM_NCCREATE) create: {
+        const create_struct: *const c.CREATESTRUCTW = @ptrFromInt(
+            @as(usize, @bitCast(lparam)),
+        );
+        const parameter = create_struct.lpCreateParams orelse return 0;
+        const ptr: *Surface = @ptrCast(@alignCast(parameter));
+        c.SetLastError(c.ERROR_SUCCESS);
+        if (c.SetWindowLongPtrW(
+            hwnd,
+            c.GWLP_USERDATA,
+            @bitCast(@intFromPtr(ptr)),
+        ) == 0 and c.GetLastError() != c.ERROR_SUCCESS) return 0;
+        ptr.overlay_hwnd = hwnd;
+        break :create ptr;
+    } else existing: {
+        const value = c.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA);
+        if (value == 0) break :existing null;
+        break :existing @ptrFromInt(@as(usize, @bitCast(value)));
+    };
+
+    const surface = self orelse return c.DefWindowProcW(hwnd, message, wparam, lparam);
+    switch (message) {
+        c.WM_ERASEBKGND => return 1,
+        c.WM_PAINT => {
+            var paint: c.PAINTSTRUCT = undefined;
+            const dc = c.BeginPaint(hwnd, &paint);
+            if (dc != null) {
+                var client: c.RECT = undefined;
+                if (c.GetClientRect(hwnd, &client) != 0) {
+                    const color = surface.app.config.@"unfocused-split-fill" orelse
+                        surface.app.config.background;
+                    const brush = c.CreateSolidBrush(native.colorRef(color));
+                    if (brush != null) {
+                        _ = c.FillRect(dc, &client, brush);
+                        _ = c.DeleteObject(@ptrCast(brush));
+                    }
+                }
+                _ = c.EndPaint(hwnd, &paint);
+            }
+            return 0;
+        },
+        c.WM_NCDESTROY => {
+            _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
+            surface.overlay_hwnd = null;
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        else => {},
+    }
+    return c.DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+pub fn notifySize(self: *Surface) void {
+    if (!self.core_initialized or self.closing) return;
+    const size = self.getSize() catch |err| {
+        log.warn("unable to query client size error={}", .{err});
+        return;
+    };
+    self.core_surface.sizeCallback(size) catch |err|
+        log.warn("size callback failed error={}", .{err});
+}
+
+pub fn setRendererVisible(self: *Surface, visible: bool) void {
+    if (!self.core_initialized or self.closing or
+        self.renderer_visible == visible) return;
+    self.renderer_visible = visible;
+    self.core_surface.occlusionCallback(visible) catch |err|
+        log.warn("occlusion callback failed error={}", .{err});
+}
+
+pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
+    if (!self.core_initialized or dpi_x == 0 or dpi_y == 0) return;
+    const default_dpi: f32 = @floatFromInt(c.USER_DEFAULT_SCREEN_DPI);
+    self.core_surface.contentScaleCallback(.{
+        .x = @as(f32, @floatFromInt(dpi_x)) / default_dpi,
+        .y = @as(f32, @floatFromInt(dpi_y)) / default_dpi,
+    }) catch |err| log.warn("DPI callback failed error={}", .{err});
+}
+
+pub fn minimumSize(self: *const Surface) ?apprt.SurfaceSize {
+    return self.min_client_size;
+}
+
+pub fn maximumSize(self: *const Surface) ?apprt.SurfaceSize {
+    return self.max_client_size;
+}
+
+fn handleKey(self: *Surface, message: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) bool {
+    if (!self.core_initialized or self.closing) return false;
+    if (win32_input.isSyntheticAltGrControlPress(
+        self.hwnd,
+        message,
+        wparam,
+        lparam,
+    )) {
+        self.altgr_synthetic_ctrl_down = true;
+        self.altgr_alt_up_time = null;
+        return true;
+    }
+
+    const release = message == c.WM_KEYUP or message == c.WM_SYSKEYUP;
+    const physical_key = win32_input.keyFromScanCode(win32_input.messageScanCode(
+        @intCast(wparam),
+        lparam,
+    ));
+    const message_time: c.DWORD = @bitCast(c.GetMessageTime());
+    if (self.altgr_synthetic_ctrl_down and release) {
+        if (physical_key == .alt_right) {
+            self.altgr_alt_up_time = message_time;
+        } else if (physical_key == .control_left and
+            win32_input.isSyntheticAltGrControlRelease(
+                self.altgr_alt_up_time,
+                message_time,
+            ))
+        {
+            self.altgr_synthetic_ctrl_down = false;
+            self.altgr_alt_up_time = null;
+            return true;
+        } else if (physical_key == .control_left and
+            self.altgr_alt_up_time != null)
+        {
+            // The release was not the same-timestamp synthetic pair. Deliver
+            // it as a real Control release and discard stale AltGr state.
+            self.altgr_synthetic_ctrl_down = false;
+            self.altgr_alt_up_time = null;
+        }
+    }
+
+    var translated = win32_input.translateKey(message, wparam, lparam) catch |err| {
+        log.warn("key translation failed error={}", .{err});
+        return false;
+    };
+    const effect = self.core_surface.keyCallback(translated.finalize()) catch |err| {
+        log.warn("key callback failed error={}", .{err});
+        return false;
+    };
+    return effect != .ignored;
+}
+
+fn handleUtf16Character(self: *Surface, unit: u16) void {
+    if (!self.core_initialized or self.closing) return;
+
+    var utf8: [4]u8 = undefined;
+    const text = self.utf16_input.push(unit, &utf8) catch |err| retry: {
+        log.warn("invalid committed UTF-16 input error={}", .{err});
+        // A non-low unit following an unmatched high surrogate is still the
+        // start of valid new input. The decoder cleared the stale half before
+        // returning the error, so preserve the current unit on one retry.
+        break :retry self.utf16_input.push(unit, &utf8) catch return;
+    } orelse return;
+    self.core_surface.textCallback(text) catch |err|
+        log.warn("committed text input failed error={}", .{err});
+}
+
+fn handleMouseMove(self: *Surface, lparam: c.LPARAM) void {
+    if (!self.core_initialized or self.closing) return;
+    self.trackMouseLeave();
+    if (self.app.config.@"focus-follows-mouse") {
+        self.window.surfaceHovered(self);
+    }
+    self.core_surface.cursorPosCallback(.{
+        .x = @floatFromInt(signedLowWord(lparam)),
+        .y = @floatFromInt(signedHighWord(lparam)),
+    }, win32_input.currentModifiers()) catch |err|
+        log.warn("cursor callback failed error={}", .{err});
+}
+
+fn handleMouseLeave(self: *Surface) void {
+    self.tracking_mouse_leave = false;
+    if (!self.core_initialized or self.closing) return;
+    self.core_surface.cursorPosCallback(
+        .{ .x = -1, .y = -1 },
+        win32_input.currentModifiers(),
+    ) catch |err| log.warn("mouse leave callback failed error={}", .{err});
+}
+
+fn trackMouseLeave(self: *Surface) void {
+    if (self.tracking_mouse_leave) return;
+    var event: c.TRACKMOUSEEVENT = .{
+        .cbSize = @sizeOf(c.TRACKMOUSEEVENT),
+        .dwFlags = c.TME_LEAVE,
+        .hwndTrack = self.hwnd,
+        .dwHoverTime = 0,
+    };
+    if (c.TrackMouseEvent(&event) != 0) {
+        self.tracking_mouse_leave = true;
+    } else {
+        log.warn("unable to track mouse leave error={d}", .{c.GetLastError()});
+    }
+}
+
+fn handleMouseButton(
+    self: *Surface,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) void {
+    if (!self.core_initialized or self.closing) return;
+    self.core_surface.cursorPosCallback(.{
+        .x = @floatFromInt(signedLowWord(lparam)),
+        .y = @floatFromInt(signedHighWord(lparam)),
+    }, win32_input.currentModifiers()) catch |err|
+        log.warn("button cursor callback failed error={}", .{err});
+    const pressed = switch (message) {
+        c.WM_LBUTTONDOWN, c.WM_RBUTTONDOWN, c.WM_MBUTTONDOWN, c.WM_XBUTTONDOWN => true,
+        else => false,
+    };
+    const button: inputpkg.MouseButton = switch (message) {
+        c.WM_LBUTTONDOWN, c.WM_LBUTTONUP => .left,
+        c.WM_RBUTTONDOWN, c.WM_RBUTTONUP => .right,
+        c.WM_MBUTTONDOWN, c.WM_MBUTTONUP => .middle,
+        c.WM_XBUTTONDOWN, c.WM_XBUTTONUP => if (((wparam >> 16) & 0xffff) == c.XBUTTON1)
+            .four
+        else
+            .five,
+        else => unreachable,
+    };
+    const button_mask: u8 = switch (button) {
+        .left => 1 << 0,
+        .right => 1 << 1,
+        .middle => 1 << 2,
+        .four => 1 << 3,
+        .five => 1 << 4,
+        else => unreachable,
+    };
+    if (pressed) {
+        _ = c.SetFocus(self.hwnd);
+        if (self.pressed_mouse_buttons == 0) _ = c.SetCapture(self.hwnd);
+        self.pressed_mouse_buttons |= button_mask;
+    } else {
+        self.pressed_mouse_buttons &= ~button_mask;
+        if (self.pressed_mouse_buttons == 0 and c.GetCapture() == self.hwnd) {
+            _ = c.ReleaseCapture();
+        }
+    }
+    _ = self.core_surface.mouseButtonCallback(
+        if (pressed) .press else .release,
+        button,
+        win32_input.currentModifiers(),
+    ) catch |err| log.warn("mouse button callback failed error={}", .{err});
+}
+
+fn cancelMouseCapture(self: *Surface, release_capture: bool) void {
+    const pressed = self.pressed_mouse_buttons;
+    self.pressed_mouse_buttons = 0;
+    if (release_capture and c.GetCapture() == self.hwnd) _ = c.ReleaseCapture();
+    if (!self.core_initialized or self.closing) return;
+
+    const buttons = [_]struct { mask: u8, button: inputpkg.MouseButton }{
+        .{ .mask = 1 << 0, .button = .left },
+        .{ .mask = 1 << 1, .button = .right },
+        .{ .mask = 1 << 2, .button = .middle },
+        .{ .mask = 1 << 3, .button = .four },
+        .{ .mask = 1 << 4, .button = .five },
+    };
+    for (buttons) |entry| {
+        if (pressed & entry.mask == 0) continue;
+        _ = self.core_surface.mouseButtonCallback(
+            .release,
+            entry.button,
+            win32_input.currentModifiers(),
+        ) catch |err| log.warn("mouse capture release failed error={}", .{err});
+    }
+}
+
+fn handleMouseWheel(
+    self: *Surface,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) void {
+    if (!self.core_initialized or self.closing) return;
+    var point: c.POINT = .{
+        .x = signedLowWord(lparam),
+        .y = signedHighWord(lparam),
+    };
+    if (c.ScreenToClient(self.hwnd, &point) != 0) {
+        self.core_surface.cursorPosCallback(.{
+            .x = @floatFromInt(point.x),
+            .y = @floatFromInt(point.y),
+        }, win32_input.currentModifiers()) catch |err|
+            log.warn("wheel cursor callback failed error={}", .{err});
+    }
+    const raw: u16 = @truncate(wparam >> 16);
+    const delta: i16 = @bitCast(raw);
+    const ticks = @as(f64, @floatFromInt(delta)) / c.WHEEL_DELTA;
+    self.core_surface.scrollCallback(
+        if (message == c.WM_MOUSEHWHEEL) ticks else 0,
+        if (message == c.WM_MOUSEWHEEL) ticks else 0,
+        .{},
+    ) catch |err| log.warn("mouse wheel callback failed error={}", .{err});
+}
+
+const ClipboardReadResult = enum { complete, busy };
+
+fn readClipboard(self: *Surface, request: apprt.ClipboardRequest) !ClipboardReadResult {
+    if (c.OpenClipboard(self.hwnd) == 0) return .busy;
+    const alloc = self.app.core_app.alloc;
+    const text = read: {
+        defer _ = c.CloseClipboard();
+
+        const handle = c.GetClipboardData(c.CF_UNICODETEXT) orelse
+            break :read try alloc.dupeZ(u8, "");
+        const byte_size = c.GlobalSize(handle);
+        if (byte_size < @sizeOf(u16)) break :read try alloc.dupeZ(u8, "");
+
+        const locked = c.GlobalLock(handle) orelse return error.GlobalLockFailed;
+        defer _ = c.GlobalUnlock(handle);
+
+        const units: [*]const u16 = @ptrCast(@alignCast(locked));
+        const available = units[0 .. byte_size / @sizeOf(u16)];
+        const length = std.mem.indexOfScalar(u16, available, 0) orelse
+            available.len;
+        break :read try std.unicode.utf16LeToUtf8AllocZ(
+            alloc,
+            available[0..length],
+        );
+    };
+    defer alloc.free(text);
+
+    try self.completeClipboardRead(request, text);
+    return .complete;
+}
+
+fn completeClipboardRead(
+    self: *Surface,
+    request: apprt.ClipboardRequest,
+    text: [:0]const u8,
+) !void {
+    self.core_surface.completeClipboardRequest(request, text, false) catch |err| switch (err) {
+        error.UnsafePaste, error.UnauthorizedPaste => {
+            const result = c.MessageBoxW(
+                self.window.hwnd,
+                std.unicode.utf8ToUtf16LeStringLiteral(
+                    "The clipboard operation requires confirmation. Continue?",
+                ),
+                native.default_window_title,
+                c.MB_ICONWARNING | c.MB_OKCANCEL | c.MB_DEFBUTTON2,
+            );
+            if (result == c.IDOK) try self.core_surface.completeClipboardRequest(
+                request,
+                text,
+                true,
+            );
+        },
+        else => return err,
+    };
+}
+
+fn scheduleClipboardRead(
+    self: *Surface,
+    request: apprt.ClipboardRequest,
+    attempts: u8,
+) !bool {
+    self.pending_clipboard_read = .{ .request = request, .attempts = attempts };
+    if (c.SetTimer(self.hwnd, clipboard_read_timer, clipboard_retry_ms, null) == 0) {
+        self.pending_clipboard_read = null;
+        return error.SetClipboardTimerFailed;
+    }
+    return true;
+}
+
+fn writeClipboard(self: *Surface, text: [:0]const u16) !bool {
+    const unit_count = std.math.add(usize, text.len, 1) catch
+        return error.ClipboardTooLarge;
+    const byte_size = std.math.mul(usize, unit_count, @sizeOf(u16)) catch
+        return error.ClipboardTooLarge;
+    const memory = c.GlobalAlloc(c.GMEM_MOVEABLE, byte_size) orelse
+        return error.GlobalAllocFailed;
+    var memory_owned = true;
+    defer if (memory_owned) {
+        _ = c.GlobalFree(memory);
+    };
+    const locked = c.GlobalLock(memory) orelse return error.GlobalLockFailed;
+    const destination: [*]u16 = @ptrCast(@alignCast(locked));
+    @memcpy(destination[0..unit_count], text.ptr[0..unit_count]);
+    _ = c.GlobalUnlock(memory);
+
+    if (c.OpenClipboard(self.hwnd) == 0) return false;
+    defer _ = c.CloseClipboard();
+
+    // Populate the replacement before clearing the existing clipboard so an
+    // allocation failure never destroys the user's data.
+    if (c.EmptyClipboard() == 0) return error.EmptyClipboardFailed;
+    if (c.SetClipboardData(c.CF_UNICODETEXT, memory) == null)
+        return error.SetClipboardDataFailed;
+    // SetClipboardData owns the allocation after success.
+    memory_owned = false;
+    return true;
+}
+
+fn handleTimer(self: *Surface, timer: c.WPARAM) void {
+    switch (timer) {
+        clipboard_read_timer => {
+            const pending = self.pending_clipboard_read orelse return;
+            if (self.readClipboard(pending.request)) |result| switch (result) {
+                .complete => {
+                    _ = c.KillTimer(self.hwnd, clipboard_read_timer);
+                    self.pending_clipboard_read = null;
+                },
+                .busy => {
+                    if (pending.attempts >= clipboard_max_attempts) {
+                        log.warn("clipboard remained locked after {d} attempts", .{pending.attempts});
+                        _ = c.KillTimer(self.hwnd, clipboard_read_timer);
+                        self.pending_clipboard_read = null;
+                    } else {
+                        self.pending_clipboard_read.?.attempts += 1;
+                    }
+                },
+            } else |err| {
+                log.warn("clipboard read failed error={}", .{err});
+                _ = c.KillTimer(self.hwnd, clipboard_read_timer);
+                self.pending_clipboard_read = null;
+            }
+        },
+        clipboard_write_timer => {
+            const pending = self.pending_clipboard_write orelse return;
+            if (self.writeClipboard(pending.text)) |complete| {
+                if (complete) {
+                    _ = c.KillTimer(self.hwnd, clipboard_write_timer);
+                    self.app.core_app.alloc.free(pending.text);
+                    self.pending_clipboard_write = null;
+                } else if (pending.attempts >= clipboard_max_attempts) {
+                    log.warn("clipboard remained locked after {d} attempts", .{pending.attempts});
+                    _ = c.KillTimer(self.hwnd, clipboard_write_timer);
+                    self.app.core_app.alloc.free(pending.text);
+                    self.pending_clipboard_write = null;
+                } else self.pending_clipboard_write.?.attempts += 1;
+            } else |err| {
+                log.warn("clipboard write failed error={}", .{err});
+                _ = c.KillTimer(self.hwnd, clipboard_write_timer);
+                self.app.core_app.alloc.free(pending.text);
+                self.pending_clipboard_write = null;
+            }
+        },
+        else => {},
+    }
+}
+
+fn cancelClipboardOperations(self: *Surface) void {
+    if (self.hwnd != null) {
+        _ = c.KillTimer(self.hwnd, clipboard_read_timer);
+        _ = c.KillTimer(self.hwnd, clipboard_write_timer);
+    }
+    self.pending_clipboard_read = null;
+    if (self.pending_clipboard_write) |pending| {
+        self.app.core_app.alloc.free(pending.text);
+        self.pending_clipboard_write = null;
+    }
+}
+
+fn signedLowWord(value: c.LPARAM) i16 {
+    const bits: usize = @bitCast(value);
+    return @bitCast(@as(u16, @truncate(bits)));
+}
+
+fn signedHighWord(value: c.LPARAM) i16 {
+    const bits: usize = @bitCast(value);
+    return @bitCast(@as(u16, @truncate(bits >> 16)));
+}
+
+fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
+    const surface = try alloc.create(Surface);
+    surface.* = undefined;
+    surface.hwnd = null;
+    surface.overlay_hwnd = null;
+    surface.ref_count = 1;
+    surface.ui_thread_id = c.GetCurrentThreadId();
+    surface.core_initialized = false;
+    surface.closing = false;
+    surface.title_text = null;
+    surface.pending_clipboard_read = null;
+    surface.pending_clipboard_write = null;
+    return surface;
+}
+
+test "Win32 split Surface tree preserves stable ownership" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const first = try initReferenceOnlyTestSurface(alloc);
+    const second = try initReferenceOnlyTestSurface(alloc);
+
+    var first_tree = try Tree.init(alloc, first);
+    defer first_tree.deinit();
+    first.unref(alloc);
+    var second_tree = try Tree.init(alloc, second);
+    defer second_tree.deinit();
+    second.unref(alloc);
+    try testing.expectEqual(@as(usize, 1), first.ref_count);
+    try testing.expectEqual(@as(usize, 1), second.ref_count);
+
+    var combined = try first_tree.split(alloc, .root, .right, 0.5, &second_tree);
+    defer combined.deinit();
+    try testing.expectEqual(@as(usize, 2), first.ref_count);
+    try testing.expectEqual(@as(usize, 2), second.ref_count);
+    var it = combined.iterator();
+    var found_first = false;
+    var second_handle: ?Tree.Node.Handle = null;
+    while (it.next()) |entry| {
+        if (entry.view == first) found_first = true;
+        if (entry.view == second) second_handle = entry.handle;
+    }
+    try testing.expect(found_first);
+    try testing.expect(second_handle != null);
+
+    // Releasing the source versions leaves the exact same pointers alive in
+    // the replacement tree.
+    first_tree.deinit();
+    first_tree = .empty;
+    second_tree.deinit();
+    second_tree = .empty;
+    try testing.expectEqual(@as(usize, 1), first.ref_count);
+    try testing.expectEqual(@as(usize, 1), second.ref_count);
+
+    var removed = try combined.remove(alloc, second_handle.?);
+    defer removed.deinit();
+    var removed_it = removed.iterator();
+    try testing.expectEqual(first, removed_it.next().?.view);
+    try testing.expectEqual(@as(usize, 2), first.ref_count);
+    try testing.expectEqual(@as(usize, 1), second.ref_count);
+
+    // Combined owns the removed pane until its version is released; removed
+    // owns the survivor. TestingAllocator verifies both final unrefs destroy
+    // their allocations exactly once.
+    combined.deinit();
+    combined = .empty;
+    removed.deinit();
+    removed = .empty;
+}
+
+test "Win32 split overlay is layered and input transparent" {
+    const testing = std.testing;
+    const TestWindow = struct {
+        fn windowProc(
+            hwnd: c.HWND,
+            message: c.UINT,
+            wparam: c.WPARAM,
+            lparam: c.LPARAM,
+        ) callconv(.winapi) c.LRESULT {
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+
+        fn hasStyle(hwnd: c.HWND, index: c_int, style: c.DWORD) bool {
+            const value: c.DWORD = @truncate(@as(usize, @bitCast(
+                c.GetWindowLongPtrW(hwnd, index),
+            )));
+            return value & style == style;
+        }
+    };
+
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const parent_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySplitOverlayParentTest",
+    );
+    const overlay_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySplitOverlayChildTest",
+    );
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const parent_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = TestWindow.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = parent_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&parent_wc) != 0);
+    defer _ = c.UnregisterClassW(parent_class, instance);
+    const overlay_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = overlayWindowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = overlay_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&overlay_wc) != 0);
+    defer _ = c.UnregisterClassW(overlay_class, instance);
+
+    const parent = c.CreateWindowExW(
+        c.WS_EX_TOOLWINDOW,
+        parent_class,
+        null,
+        c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN,
+        -32_000,
+        -32_000,
+        320,
+        240,
+        null,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestWindowFailed;
+    defer _ = c.DestroyWindow(parent);
+    const base = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE,
+        0,
+        0,
+        100,
+        100,
+        parent,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestBaseChildFailed;
+
+    var surface: Surface = undefined;
+    const overlay = c.CreateWindowExW(
+        c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT | c.WS_EX_NOACTIVATE,
+        overlay_class,
+        null,
+        c.WS_CHILD,
+        0,
+        0,
+        100,
+        100,
+        parent,
+        null,
+        instance,
+        &surface,
+    ) orelse return error.CreateTestOverlayFailed;
+
+    try testing.expectEqual(parent, c.GetParent(overlay));
+    try testing.expect(TestWindow.hasStyle(
+        overlay,
+        c.GWL_EXSTYLE,
+        c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT | c.WS_EX_NOACTIVATE,
+    ));
+    try testing.expect(c.SetLayeredWindowAttributes(overlay, 0, 128, c.LWA_ALPHA) != 0);
+    try testing.expectEqual(@as(c.LRESULT, c.HTTRANSPARENT), c.SendMessageW(
+        overlay,
+        c.WM_NCHITTEST,
+        0,
+        0,
+    ));
+    try testing.expectEqual(@as(c.LRESULT, c.MA_NOACTIVATE), c.SendMessageW(
+        overlay,
+        c.WM_MOUSEACTIVATE,
+        0,
+        0,
+    ));
+
+    try testing.expect(c.SetWindowPos(
+        overlay,
+        c.HWND_TOP,
+        0,
+        0,
+        100,
+        100,
+        c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
+    ) != 0);
+    try testing.expect(TestWindow.hasStyle(overlay, c.GWL_STYLE, c.WS_VISIBLE));
+    try testing.expectEqual(@as(c.HWND, null), c.GetWindow(overlay, c.GW_HWNDPREV));
+    try testing.expectEqual(overlay, c.GetWindow(base, c.GW_HWNDPREV));
+    _ = c.ShowWindow(overlay, c.SW_HIDE);
+    try testing.expect(!TestWindow.hasStyle(overlay, c.GWL_STYLE, c.WS_VISIBLE));
+}
+
+test "signed mouse coordinates" {
+    const testing = std.testing;
+    const value: usize = (@as(usize, @as(u16, @bitCast(@as(i16, -4)))) << 16) |
+        @as(u16, @bitCast(@as(i16, -2)));
+    try testing.expectEqual(@as(i16, -2), signedLowWord(@bitCast(value)));
+    try testing.expectEqual(@as(i16, -4), signedHighWord(@bitCast(value)));
+}

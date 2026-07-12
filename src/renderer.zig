@@ -8,6 +8,7 @@
 //! setup (OpenGL has a context, Vulkan has a surface, etc.)
 
 const build_config = @import("build_config.zig");
+const builtin = @import("builtin");
 
 const cursor = @import("renderer/cursor.zig");
 const message = @import("renderer/message.zig");
@@ -15,6 +16,10 @@ const size = @import("renderer/size.zig");
 pub const shadertoy = @import("renderer/shadertoy.zig");
 pub const Backend = @import("renderer/backend.zig").Backend;
 pub const GenericRenderer = @import("renderer/generic.zig").Renderer;
+pub const Direct3D11 = if (builtin.os.tag == .windows)
+    @import("renderer/Direct3D11.zig")
+else
+    void;
 pub const Metal = @import("renderer/Metal.zig");
 pub const OpenGL = @import("renderer/OpenGL.zig");
 pub const WebGL = @import("renderer/WebGL.zig");
@@ -36,6 +41,7 @@ pub const lib = @import("lib/main.zig");
 /// The implementation to use for the renderer. This is comptime chosen
 /// so that every build has exactly one renderer implementation.
 pub const Renderer = switch (build_config.renderer) {
+    .direct3d11 => GenericRenderer(Direct3D11),
     .metal => GenericRenderer(Metal),
     .opengl => GenericRenderer(OpenGL),
     .webgl => WebGL,

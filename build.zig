@@ -352,6 +352,15 @@ pub fn build(b: *std.Build) !void {
             // Crash on x86_64 without this
             .use_llvm = true,
         });
+        if (config.app_runtime == .win32) {
+            // Child layered windows require an explicit Windows 8+ awareness
+            // manifest. Keep native tests under the same activation context
+            // as the executable they exercise.
+            test_exe.addWin32ResourceFile(.{
+                .file = b.path("dist/windows/ghostty.rc"),
+                .flags = &.{},
+            });
+        }
         if (config.emit_test_exe) b.installArtifact(test_exe);
         _ = try deps.add(test_exe);
 

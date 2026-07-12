@@ -161,8 +161,39 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
     config.renderer = b.option(
         RendererBackend,
         "renderer",
-        "The app runtime to use. Not all values supported on all platforms.",
-    ) orelse RendererBackend.default(target.result, wasm_target);
+        "The renderer backend to use. Not all values are supported on all platforms.",
+    ) orelse defaultRenderer(
+        target.result,
+        config.app_runtime,
+        wasm_target,
+    );
+
+    validatePlatformInterfaces(
+        target.result.os.tag,
+        config.app_runtime,
+        config.renderer,
+    ) catch |err| {
+        switch (err) {
+            error.Win32RequiresWindows => std.log.err(
+                "the win32 app runtime requires a Windows target",
+                .{},
+            ),
+            error.Direct3D11RequiresWindows => std.log.err(
+                "the direct3d11 renderer requires a Windows target",
+                .{},
+            ),
+            error.Win32RequiresDirect3D11 => std.log.err(
+                "the win32 app runtime requires the direct3d11 renderer",
+                .{},
+            ),
+            error.Direct3D11RequiresWin32 => std.log.err(
+                "the direct3d11 renderer requires the win32 app runtime",
+                .{},
+            ),
+        }
+
+        return err;
+    };
 
     //---------------------------------------------------------------
     // Feature Flags
@@ -410,7 +441,7 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
     config.emit_terminfo = b.option(
         bool,
         "emit-terminfo",
-        "Install Ghostty terminfo source file",
+        "Install Ghostty terminfo source file (not the compiled database)",
     ) orelse switch (target.result.os.tag) {
         .windows => true,
         else => switch (optimize) {
@@ -522,6 +553,90 @@ pub fn init(b: *std.Build, appVersion: []const u8, libVersion: []const u8) !Conf
     return config;
 }
 
+const PlatformInterfaceError = error{
+    Win32RequiresWindows,
+    Direct3D11RequiresWindows,
+    Win32RequiresDirect3D11,
+    Direct3D11RequiresWin32,
+};
+
+fn defaultRenderer(
+    target: std.Target,
+    app_runtime: ApprtRuntime,
+    wasm_target: WasmTarget,
+) RendererBackend {
+    // The historical Windows library exposes the embedded surface ABI, which
+    // does not carry an HWND. Preserve its host-provided OpenGL renderer; the
+    // native Win32 application uses Direct3D 11.
+    if (target.os.tag == .windows and app_runtime == .none) return .opengl;
+    return RendererBackend.default(target, wasm_target);
+}
+
+fn validatePlatformInterfaces(
+    os: std.Target.Os.Tag,
+    app_runtime: ApprtRuntime,
+    renderer: RendererBackend,
+) PlatformInterfaceError!void {
+    if (app_runtime == .win32 and os != .windows) {
+        return error.Win32RequiresWindows;
+    }
+
+    if (renderer == .direct3d11 and os != .windows) {
+        return error.Direct3D11RequiresWindows;
+    }
+
+    if (app_runtime == .win32 and renderer != .direct3d11) {
+        return error.Win32RequiresDirect3D11;
+    }
+
+    if (renderer == .direct3d11 and app_runtime != .win32) {
+        return error.Direct3D11RequiresWin32;
+    }
+}
+
+test "platform interface validation" {
+    try validatePlatformInterfaces(.windows, .win32, .direct3d11);
+    try validatePlatformInterfaces(.windows, .none, .opengl);
+    try validatePlatformInterfaces(.linux, .gtk, .opengl);
+
+    try std.testing.expectError(
+        error.Win32RequiresWindows,
+        validatePlatformInterfaces(.linux, .win32, .direct3d11),
+    );
+    try std.testing.expectError(
+        error.Direct3D11RequiresWindows,
+        validatePlatformInterfaces(.linux, .none, .direct3d11),
+    );
+    try std.testing.expectError(
+        error.Win32RequiresDirect3D11,
+        validatePlatformInterfaces(.windows, .win32, .opengl),
+    );
+    try std.testing.expectError(
+        error.Direct3D11RequiresWin32,
+        validatePlatformInterfaces(.windows, .none, .direct3d11),
+    );
+}
+
+test "Windows minimum is version 1809" {
+    try std.testing.expectEqual(
+        std.Target.Os.WindowsVersion.win10_rs5,
+        osVersionMin(.windows).?.windows,
+    );
+}
+
+test "Windows renderer default follows the selected runtime" {
+    var target = @import("builtin").target;
+    target.os.tag = .windows;
+    try std.testing.expectEqual(
+        RendererBackend.direct3d11,
+        defaultRenderer(target, .win32, .browser),
+    );
+    try std.testing.expectEqual(
+        RendererBackend.opengl,
+        defaultRenderer(target, .none, .browser),
+    );
+}
+
 /// Configure the build options with our values.
 pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
     // We need to break these down individual because addOption doesn't
@@ -630,10 +745,13 @@ pub fn fromOptions() Config {
     };
 }
 
-/// Returns the minimum OS version for the given OS tag. This shouldn't
-/// be used generally, it should only be used for Darwin-based OS currently.
+/// Returns the minimum supported OS version for targets that have one.
 pub fn osVersionMin(tag: std.Target.Os.Tag) ?std.Target.Query.OsVersion {
     return switch (tag) {
+        // The native runtime uses ConPTY, which establishes the Windows 10
+        // version 1809 floor.
+        .windows => .{ .windows = .win10_rs5 },
+
         // We support back to the earliest officially supported version
         // of macOS by Apple. EOL versions are not supported.
         .macos => .{ .semver = .{

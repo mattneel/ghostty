@@ -330,6 +330,7 @@ pub fn add(
     if (b.lazyDependency("spirv_cross", .{
         .target = target,
         .optimize = optimize,
+        .hlsl = self.config.renderer == .direct3d11,
     })) |spirv_cross_dep| {
         step.root_module.addImport(
             "spirv_cross",
@@ -449,8 +450,10 @@ pub fn add(
     }
 
     // Other dependencies, mostly pure Zig
-    if (b.lazyDependency("opengl", .{})) |dep| {
-        step.root_module.addImport("opengl", dep.module("opengl"));
+    if (self.config.renderer == .opengl) {
+        if (b.lazyDependency("opengl", .{})) |dep| {
+            step.root_module.addImport("opengl", dep.module("opengl"));
+        }
     }
     if (b.lazyDependency("vaxis", .{})) |dep| {
         step.root_module.addImport("vaxis", dep.module("vaxis"));
@@ -538,9 +541,7 @@ pub fn add(
         .freetype = true,
         .@"backend-metal" = target.result.os.tag.isDarwin(),
         .@"backend-osx" = target.result.os.tag == .macos,
-        // OpenGL3 backend should only be built on non-Apple targets.
-        // Apple platforms use Metal (and macOS may also use the OSX backend).
-        .@"backend-opengl3" = !target.result.os.tag.isDarwin(),
+        .@"backend-opengl3" = self.config.renderer == .opengl,
     })) |dep| {
         step.root_module.addImport("dcimgui", dep.module("dcimgui"));
         step.linkLibrary(dep.artifact("dcimgui"));
@@ -591,12 +592,13 @@ pub fn add(
 
     // If we're building an exe then we have additional dependencies.
     if (step.kind != .lib) {
-        // We always statically compile glad
-        step.addIncludePath(b.path("vendor/glad/include/"));
-        step.addCSourceFile(.{
-            .file = b.path("vendor/glad/src/gl.c"),
-            .flags = &.{},
-        });
+        if (self.config.renderer == .opengl) {
+            step.addIncludePath(b.path("vendor/glad/include/"));
+            step.addCSourceFile(.{
+                .file = b.path("vendor/glad/src/gl.c"),
+                .flags = &.{},
+            });
+        }
 
         // When we're targeting flatpak we ALWAYS link GTK so we
         // get access to glib for dbus.
@@ -605,6 +607,16 @@ pub fn add(
         switch (self.config.app_runtime) {
             .none => {},
             .gtk => try self.addGtkNg(step),
+            .win32 => {
+                step.linkSystemLibrary("user32");
+                step.linkSystemLibrary("gdi32");
+                step.linkSystemLibrary("comctl32");
+                step.linkSystemLibrary("shell32");
+                step.linkSystemLibrary("ole32");
+                step.linkSystemLibrary("d3d11");
+                step.linkSystemLibrary("dxguid");
+                step.linkSystemLibrary("d3dcompiler");
+            },
         }
     }
 

@@ -179,6 +179,11 @@ pub const std_options: std.Options = .{
 };
 
 test {
+    if (builtin.os.tag == .windows) {
+        _ = @import("os/windows/console.zig");
+        _ = @import("main_windows_launcher.zig");
+    }
+
     _ = @import("pty.zig");
     _ = @import("Command.zig");
     _ = @import("font/main.zig");

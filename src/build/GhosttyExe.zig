@@ -10,11 +10,22 @@ exe: *std.Build.Step.Compile,
 /// The install step for the executable.
 install_step: *std.Build.Step.InstallArtifact,
 
+/// Native Windows installs a small console-subsystem launcher beside the GUI
+/// executable. Other targets have only the primary install step above.
+launcher_install_step: ?*std.Build.Step.InstallArtifact,
+
 pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty {
+    const native_windows_app = cfg.target.result.os.tag == .windows and
+        cfg.app_runtime == .win32;
+    const root_source_file = if (native_windows_app)
+        b.path("src/main_windows.zig")
+    else
+        b.path("src/main.zig");
+
     const exe: *std.Build.Step.Compile = b.addExecutable(.{
-        .name = "ghostty",
+        .name = if (native_windows_app) "ghostty-gui" else "ghostty",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = root_source_file,
             .target = cfg.target,
             .optimize = cfg.optimize,
             .strip = cfg.strip,
@@ -25,6 +36,27 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
         .use_llvm = true,
     });
     const install_step = b.addInstallArtifact(exe, .{});
+
+    const launcher_install_step = if (native_windows_app) launcher: {
+        const launcher_exe = b.addExecutable(.{
+            .name = "ghostty",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main_windows_launcher.zig"),
+                .target = cfg.target,
+                .optimize = cfg.optimize,
+                .strip = cfg.strip,
+                .omit_frame_pointer = cfg.strip,
+                .unwind_tables = if (cfg.strip) .none else .sync,
+            }),
+            .use_llvm = true,
+        });
+        launcher_exe.subsystem = .Console;
+        if (cfg.pie) launcher_exe.pie = true;
+        launcher_exe.addWin32ResourceFile(.{
+            .file = b.path("dist/windows/ghostty.rc"),
+        });
+        break :launcher b.addInstallArtifact(launcher_exe, .{});
+    } else null;
 
     // Set PIE if requested
     if (cfg.pie) exe.pie = true;
@@ -49,9 +81,23 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
     // OS-specific
     switch (cfg.target.result.os.tag) {
         .windows => {
-            exe.subsystem = .Windows;
+            if (native_windows_app) {
+                exe.subsystem = .Windows;
+                // The native root exports wWinMain while the MSVC CRT owns
+                // process initialization. Name its wide GUI startup routine
+                // explicitly so LLD cannot select the ANSI entrypoint.
+                exe.entry = .{ .symbol_name = "wWinMainCRTStartup" };
+            } else {
+                // Runtime-none is a CLI helper and must have normal console
+                // waiting, redirection, and exit-code semantics.
+                exe.subsystem = .Console;
+            }
             exe.addWin32ResourceFile(.{
                 .file = b.path("dist/windows/ghostty.rc"),
+                .flags = if (native_windows_app)
+                    &.{"/DGHOSTTY_GUI=1"}
+                else
+                    &.{},
             });
         },
 
@@ -61,6 +107,7 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
     return .{
         .exe = exe,
         .install_step = install_step,
+        .launcher_install_step = launcher_install_step,
     };
 }
 
@@ -68,6 +115,9 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
 pub fn install(self: *const Ghostty) void {
     const b = self.install_step.step.owner;
     b.getInstallStep().dependOn(&self.install_step.step);
+    if (self.launcher_install_step) |step| {
+        b.getInstallStep().dependOn(&step.step);
+    }
 }
 
 /// If we're in NixOS but not in the shell environment then we issue
