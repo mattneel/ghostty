@@ -739,7 +739,7 @@ fn registerWindowClass(self: *App) !void {
     var controls: c.INITCOMMONCONTROLSEX = .{
         .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
         .dwICC = c.ICC_TAB_CLASSES | c.ICC_STANDARD_CLASSES |
-            c.ICC_LISTVIEW_CLASSES,
+            c.ICC_LISTVIEW_CLASSES | c.ICC_PROGRESS_CLASS,
     };
     if (c.InitCommonControlsEx(&controls) == 0)
         return error.InitCommonControlsFailed;

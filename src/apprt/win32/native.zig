@@ -33,6 +33,9 @@ pub const tab_control_class_name = @import("std").unicode.utf8ToUtf16LeStringLit
 pub const list_view_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "SysListView32",
 );
+pub const progress_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "msctls_progress32",
+);
 pub const default_window_title = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "Ghostty",
 );

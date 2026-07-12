@@ -208,7 +208,7 @@ exact set actions.
 
 ---
 
-## WTAB-4: Progress model and native Surface progress overlay
+## WTAB-4: Progress model and native Surface progress overlay ✅
 
 **Specs**: `core-flows.md` Flow 4/8, `tech-plan.md` progress modules/mapping
 **Files**: `src/apprt/win32/{ProgressModel,ProgressOverlay}.zig`, exports,
@@ -236,12 +236,12 @@ marquee/state messages, 15-second generation timer, layout, teardown
 
 **Acceptance criteria**:
 
-- [ ] Every locked report mapping produces the expected visible/native state.
-- [ ] Values clamp to 0–100; pause without value retains prior position.
-- [ ] Remove/config disable and current-generation expiry hide and clear state.
-- [ ] Stale timer callbacks cannot hide newer state or touch destroyed hosts.
-- [ ] Renderer bounds/grid dimensions are unchanged.
-- [ ] Native controls/timers leak no handles or callbacks.
+- [x] Every locked report mapping produces the expected visible/native state.
+- [x] Values clamp to 0–100; pause without value retains prior position.
+- [x] Remove/config disable and current-generation expiry hide and clear state.
+- [x] Stale timer callbacks cannot hide newer state or touch destroyed hosts.
+- [x] Renderer bounds/grid dimensions are unchanged.
+- [x] Native controls/timers leak no handles or callbacks.
 
 **Verification**:
 
@@ -249,6 +249,20 @@ marquee/state messages, 15-second generation timer, layout, teardown
 - `zig build test -Dtest-filter="Win32 progress overlay"`
 - `zig fmt --check src/apprt/win32/ProgressModel.zig src/apprt/win32/ProgressOverlay.zig src/apprt/win32.zig`
 - `git diff --check`
+
+All gates passed on 2026-07-12. `ProgressModel` exhaustively maps hidden,
+normal/error determinate, normal/error marquee, and paused states; clamps to
+0–100; retains the last determinate position for pause-without-value; exposes
+non-color-only summary text; and rejects stale generations. The native wrapper
+uses `msctls_progress32`, `PBM_SETSTATE`, position and marquee messages, a
+DPI-scaled top layout that excludes the right inset, and a 15-second timer.
+
+Each report receives a distinct native timer ID in addition to its model
+generation, preventing an already-queued `WM_TIMER` from an older report from
+expiring newer state. Hidden tests cover every mapping, stale/current expiry,
+configuration disable, removal, independent Surface hosts, 96/192 DPI, invalid
+parent unwind, and repeated teardown. The broad hidden `Win32` sweep,
+production build, formatting, and diff checks passed.
 
 **Rollback**: remove standalone progress modules/export; no production routing
 has changed yet.
