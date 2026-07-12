@@ -170,8 +170,40 @@ pub fn clear(self: *Accessibility, hwnd: c.HWND) void {
     });
 }
 
+/// Read the name through the same public MSAA proxy used by assistive
+/// technology. Primarily useful for native integration verification.
+pub fn readName(alloc: std.mem.Allocator, hwnd: c.HWND) ![]u8 {
+    if (hwnd == null or c.IsWindow(hwnd) == 0) return error.InvalidAccessibilityWindow;
+    var raw: ?*anyopaque = null;
+    const object_hr = c.AccessibleObjectFromWindow(
+        hwnd,
+        @as(c.DWORD, @bitCast(@as(c.LONG, c.OBJID_CLIENT))),
+        &iid_accessible,
+        &raw,
+    );
+    if (object_hr < 0 or raw == null) return error.GetAccessibleObjectFailed;
+    const accessible: *c.IAccessible = @ptrCast(@alignCast(raw.?));
+    defer {
+        const unknown: *c.IUnknown = @ptrCast(accessible);
+        _ = call(unknown, "Release", .{});
+    }
+
+    var child: c.VARIANT = std.mem.zeroes(c.VARIANT);
+    child.unnamed_0.unnamed_0.vt = c.VT_I4;
+    child.unnamed_0.unnamed_0.unnamed_0.lVal = c.CHILDID_SELF;
+    var name: c.BSTR = null;
+    const name_hr = call(accessible, "get_accName", .{ child, &name });
+    if (name_hr < 0 or name == null) return error.GetAccessibleNameFailed;
+    defer c.SysFreeString(name);
+    return std.unicode.utf16LeToUtf8Alloc(alloc, name[0..c.SysStringLen(name)]);
+}
+
 pub fn notifyNameChanged(hwnd: c.HWND) void {
     notify(c.EVENT_OBJECT_NAMECHANGE, hwnd);
+}
+
+pub fn notifyDescriptionChanged(hwnd: c.HWND) void {
+    notify(c.EVENT_OBJECT_DESCRIPTIONCHANGE, hwnd);
 }
 
 pub fn notifyFocus(hwnd: c.HWND) void {

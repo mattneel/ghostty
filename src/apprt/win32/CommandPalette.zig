@@ -8,6 +8,7 @@ const c = @import("../../os/windows/c.zig").c;
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const control_font = @import("ControlFont.zig");
 const native = @import("native.zig");
+const Accessibility = @import("Accessibility.zig");
 
 const log = std.log.scoped(.win32);
 const control_subclass_id: c.UINT_PTR = 1;
@@ -26,6 +27,7 @@ const ShowMode = enum { activate, offscreen_no_activate };
 
 pub const Callbacks = struct {
     userdata: *anyopaque,
+    accessibility: ?*Accessibility = null,
     populate: *const fn (*anyopaque, *CommandPalette) anyerror!void,
     activate: *const fn (
         *anyopaque,
@@ -278,11 +280,13 @@ fn ensureCreated(self: *CommandPalette) !void {
     self.dpi = control_font.normalizeDpi(c.GetDpiForWindow(self.hwnd));
     try self.font.update(self.dpi, &self.controls());
     self.created = true;
+    self.annotateAccessibility();
     self.layoutChildren();
 }
 
 fn destroyNative(self: *CommandPalette) void {
     self.visible = false;
+    self.clearAccessibility();
     for (self.interactiveControls()) |control| {
         if (control != null and c.IsWindow(control) != 0) {
             _ = c.RemoveWindowSubclass(
@@ -308,6 +312,27 @@ fn destroyNative(self: *CommandPalette) void {
     self.results = null;
     self.description = null;
     self.created = false;
+}
+
+fn annotateAccessibility(self: *CommandPalette) void {
+    const accessibility = self.callbacks.accessibility orelse return;
+    const named_controls = [_]struct { hwnd: c.HWND, name: []const u8 }{
+        .{ .hwnd = self.hwnd, .name = "Command palette" },
+        .{ .hwnd = self.query, .name = "Search commands" },
+        .{ .hwnd = self.close_button, .name = "Close command palette" },
+        .{ .hwnd = self.results, .name = "Command results" },
+    };
+    for (named_controls) |control| accessibility.setName(
+        self.alloc,
+        control.hwnd,
+        control.name,
+    ) catch |err| log.warn("unable to name command-palette control error={}", .{err});
+}
+
+fn clearAccessibility(self: *CommandPalette) void {
+    const accessibility = self.callbacks.accessibility orelse return;
+    for (self.controls()) |control| accessibility.clear(control);
+    accessibility.clear(self.hwnd);
 }
 
 fn createControl(
@@ -916,6 +941,16 @@ test "Win32 command palette owns native controls, filters, and activates" {
         .dwICC = c.ICC_STANDARD_CLASSES | c.ICC_LISTVIEW_CLASSES,
     };
     try testing.expect(c.InitCommonControlsEx(&common_controls) != 0);
+    const com_initialized = c.CoInitializeEx(
+        null,
+        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
+    );
+    if (com_initialized < 0 and com_initialized != c.RPC_E_CHANGED_MODE)
+        return error.CoInitializeFailed;
+    defer if (com_initialized >= 0) c.CoUninitialize();
+    var accessibility: Accessibility = .{};
+    try accessibility.init();
+    defer accessibility.deinit();
     const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
         return error.GetModuleHandleFailed);
     const owner_class = std.unicode.utf8ToUtf16LeStringLiteral(
@@ -977,6 +1012,7 @@ test "Win32 command palette owns native controls, filters, and activates" {
     var palette: CommandPalette = .{};
     palette.init(testing.allocator, instance, owner, palette_class, .{
         .userdata = &state,
+        .accessibility = &accessibility,
         .populate = Test.populate,
         .activate = Test.activate,
     });
@@ -996,6 +1032,12 @@ test "Win32 command palette owns native controls, filters, and activates" {
         0,
     ));
     try testing.expectEqual(owner, c.GetWindow(palette.hwnd, c.GW_OWNER));
+    const query_name = try Accessibility.readName(testing.allocator, palette.query);
+    defer testing.allocator.free(query_name);
+    try testing.expectEqualStrings("Search commands", query_name);
+    const close_name = try Accessibility.readName(testing.allocator, palette.close_button);
+    defer testing.allocator.free(close_name);
+    try testing.expectEqualStrings("Close command palette", close_name);
 
     const query = std.unicode.utf8ToUtf16LeStringLiteral("STRASSE");
     try testing.expect(c.SetWindowTextW(palette.query, query) != 0);

@@ -7,6 +7,7 @@ const c = @import("../../os/windows/c.zig").c;
 const control_font = @import("ControlFont.zig");
 const native = @import("native.zig");
 const TabOverviewModel = @import("TabOverviewModel.zig");
+const Accessibility = @import("Accessibility.zig");
 
 const log = std.log.scoped(.win32);
 const control_subclass_id: c.UINT_PTR = 1;
@@ -27,6 +28,7 @@ const ShowMode = enum { activate, offscreen_no_activate };
 
 pub const Callbacks = struct {
     userdata: *anyopaque,
+    accessibility: ?*Accessibility = null,
     populate: *const fn (*anyopaque, *TabOverviewModel) anyerror!void,
     activate: *const fn (*anyopaque, usize) void,
     new_tab: *const fn (*anyopaque, usize) void,
@@ -291,12 +293,14 @@ fn ensureCreated(self: *TabOverview) !void {
     self.dpi = control_font.normalizeDpi(c.GetDpiForWindow(self.hwnd));
     try self.font.update(self.dpi, &self.controls());
     self.created = true;
+    self.annotateAccessibility();
     self.layoutChildren();
 }
 
 fn destroyNative(self: *TabOverview) void {
     self.visible = false;
     self.close_pending = false;
+    self.clearAccessibility();
     for (self.interactiveControls()) |control| {
         if (control != null and c.IsWindow(control) != 0) {
             _ = c.RemoveWindowSubclass(
@@ -324,6 +328,29 @@ fn destroyNative(self: *TabOverview) void {
     self.new_tab_button = null;
     self.close_tab_button = null;
     self.created = false;
+}
+
+fn annotateAccessibility(self: *TabOverview) void {
+    const accessibility = self.callbacks.accessibility orelse return;
+    const named_controls = [_]struct { hwnd: c.HWND, name: []const u8 }{
+        .{ .hwnd = self.hwnd, .name = "Tab overview" },
+        .{ .hwnd = self.query, .name = "Filter tabs" },
+        .{ .hwnd = self.close_button, .name = "Close tab overview" },
+        .{ .hwnd = self.results, .name = "Tabs" },
+        .{ .hwnd = self.new_tab_button, .name = "New tab" },
+        .{ .hwnd = self.close_tab_button, .name = "Close selected tab" },
+    };
+    for (named_controls) |control| accessibility.setName(
+        self.alloc,
+        control.hwnd,
+        control.name,
+    ) catch |err| log.warn("unable to name tab-overview control error={}", .{err});
+}
+
+fn clearAccessibility(self: *TabOverview) void {
+    const accessibility = self.callbacks.accessibility orelse return;
+    for (self.controls()) |control| accessibility.clear(control);
+    accessibility.clear(self.hwnd);
 }
 
 fn createControl(

@@ -236,6 +236,7 @@ pub fn init(
         .{
             .userdata = self,
             .disable = readonlyDisable,
+            .focus_changed = chromeFocusChanged,
         },
     );
     errdefer self.readonly_overlay.deinit();
@@ -247,6 +248,7 @@ pub fn init(
         .{
             .userdata = self,
             .close = childExitedClose,
+            .focus_changed = chromeFocusChanged,
         },
     );
     errdefer self.child_exited_overlay.deinit();
@@ -265,6 +267,19 @@ pub fn deinit(self: *Surface) void {
     // Pure split-tree ownership fixtures intentionally carry no live App/HWND
     // boundary. Only dereference App when native annotation can exist.
     if (self.overlay_hwnd != null or self.hwnd != null or self.host_hwnd != null) {
+        const annotated_controls = [_]c.HWND{
+            self.search_overlay.hwnd,
+            self.search_overlay.edit,
+            self.search_overlay.counter,
+            self.search_overlay.previous_button,
+            self.search_overlay.next_button,
+            self.search_overlay.close_button,
+            self.scrollbar.hwnd,
+            self.progress_overlay.hwnd,
+            self.readonly_overlay.button,
+            self.child_exited_overlay.close_button,
+        };
+        for (annotated_controls) |control| self.app.accessibility.clear(control);
         self.app.accessibility.clear(self.overlay_hwnd);
         self.app.accessibility.clear(self.hwnd);
         self.app.accessibility.clear(self.host_hwnd);

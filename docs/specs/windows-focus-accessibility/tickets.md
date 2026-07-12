@@ -52,10 +52,20 @@ production link, ownership regression, and the broad hidden Win32 suite passed.
 
 ## WFA-4: Native control semantics
 
-- [ ] Name query fields, glyph buttons, lists, progress, scrollbars, and status controls.
-- [ ] Preserve standard control roles/default actions and terminal Tab semantics.
-- [ ] Add name/state/focus event coverage where deterministic.
-- [ ] Pass focused component tests and commit.
+- [x] Name query fields, glyph buttons, lists, progress, scrollbars, and status controls.
+- [x] Preserve standard control roles/default actions and terminal Tab semantics.
+- [x] Add name/state/focus event coverage where deterministic.
+- [x] Pass focused component tests and commit.
+
+Implemented on 2026-07-12. Search input/navigation/close, terminal scrollbar,
+progress, read-only action, child-exit close, command palette, title editor, and
+tab overview now retain their standard Win32 proxy roles/actions while exposing
+purposeful names instead of glyphs or blank labels. Progress descriptions track
+the existing non-color-only summary. Accessibility-driven focus on read-only
+and child-exit controls now crosses the same Surface focus authority as search
+and scrollbars. Annotation cleanup precedes HWND teardown. Hidden component
+tests passed, including real `IAccessible` reads of lazy popup control names;
+ordinary terminal Tab traversal and `TCS_FOCUSNEVER` remain unchanged.
 
 ## WFA-5: Regression and parity completion
 

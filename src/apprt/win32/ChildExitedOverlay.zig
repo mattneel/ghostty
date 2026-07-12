@@ -16,6 +16,7 @@ const control_subclass_id: c.UINT_PTR = 1;
 pub const Callbacks = struct {
     userdata: *anyopaque,
     close: *const fn (*anyopaque) void,
+    focus_changed: ?*const fn (*anyopaque, bool, usize) void = null,
 };
 
 const Metrics = struct {
@@ -310,6 +311,12 @@ fn controlProc(
     const self: *ChildExitedOverlay = @ptrFromInt(ref_data);
     switch (message) {
         c.WM_MOUSEACTIVATE => return c.MA_NOACTIVATE,
+        c.WM_SETFOCUS, c.WM_KILLFOCUS => if (self.callbacks.focus_changed) |callback|
+            callback(
+                self.callbacks.userdata,
+                message == c.WM_SETFOCUS,
+                wparam,
+            ),
         c.WM_NCDESTROY => {
             if (self.message == hwnd) self.message = null;
             if (self.close_button == hwnd) self.close_button = null;

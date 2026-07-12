@@ -30,6 +30,11 @@ const tcn_selchange: c.UINT = @bitCast(@as(c.INT, -551));
 
 const Tabs = tab_model.Model(*Tab);
 const AccessibilityEvent = enum { none, name, reorder, selection, state };
+const NamedControl = struct {
+    hwnd: c.HWND,
+    name: []const u8,
+    description: ?[]const u8 = null,
+};
 
 app: *App,
 hwnd: c.HWND = null,
@@ -123,6 +128,7 @@ pub fn init(self: *Window, app: *App) !void {
         native.command_palette_class_name,
         .{
             .userdata = self,
+            .accessibility = &app.accessibility,
             .populate = populateCommandPalette,
             .activate = activateCommandPalette,
             .restore_focus = restorePopupFocus,
@@ -135,6 +141,7 @@ pub fn init(self: *Window, app: *App) !void {
         native.title_editor_class_name,
         .{
             .userdata = self,
+            .accessibility = &app.accessibility,
             .commit = commitTitleEdit,
             .restore_focus = restorePopupFocus,
         },
@@ -146,6 +153,7 @@ pub fn init(self: *Window, app: *App) !void {
         native.tab_overview_class_name,
         .{
             .userdata = self,
+            .accessibility = &app.accessibility,
             .populate = populateTabOverview,
             .activate = activateTabOverview,
             .new_tab = newTabFromOverview,
@@ -409,6 +417,7 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
                 surface.overlay_hwnd,
                 Accessibility.decorativeState(),
             ) catch |err| log.warn("unable to hide decorative overlay from accessibility error={}", .{err});
+            self.annotateSurfaceControls(surface);
         }
     }
 
@@ -437,6 +446,57 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
             }
         },
     }
+}
+
+fn annotateSurfaceControls(self: *Window, surface: *Surface) void {
+    const alloc = self.app.core_app.alloc;
+    self.app.accessibility.setRole(
+        surface.search_overlay.hwnd,
+        c.ROLE_SYSTEM_GROUPING,
+    ) catch |err| log.warn("unable to set terminal search role error={}", .{err});
+    const controls = [_]NamedControl{
+        .{
+            .hwnd = surface.search_overlay.hwnd,
+            .name = "Find in terminal",
+            .description = "Search controls for this terminal pane",
+        },
+        .{ .hwnd = surface.search_overlay.edit, .name = "Find text" },
+        .{ .hwnd = surface.search_overlay.counter, .name = "Search match count" },
+        .{ .hwnd = surface.search_overlay.previous_button, .name = "Previous match" },
+        .{ .hwnd = surface.search_overlay.next_button, .name = "Next match" },
+        .{ .hwnd = surface.search_overlay.close_button, .name = "Close search" },
+        .{
+            .hwnd = surface.scrollbar.hwnd,
+            .name = "Terminal scrollback",
+            .description = "Scroll through this terminal pane's history",
+        },
+        .{ .hwnd = surface.progress_overlay.hwnd, .name = "Terminal progress" },
+        .{
+            .hwnd = surface.readonly_overlay.button,
+            .name = "Disable read-only mode",
+            .description = "Allows keyboard and mouse input to reach the terminal again",
+        },
+        .{ .hwnd = surface.child_exited_overlay.close_button, .name = "Close terminal" },
+    };
+    for (controls) |control| {
+        if (control.hwnd == null or c.IsWindow(control.hwnd) == 0) continue;
+        self.app.accessibility.setName(alloc, control.hwnd, control.name) catch |err|
+            log.warn("unable to name native terminal control error={}", .{err});
+        if (control.description) |description| {
+            self.app.accessibility.setDescription(
+                alloc,
+                control.hwnd,
+                description,
+            ) catch |err| log.warn("unable to describe native terminal control error={}", .{err});
+        }
+    }
+    var progress_buffer: [64]u8 = undefined;
+    const progress = surface.progress_overlay.model.summary(&progress_buffer);
+    self.app.accessibility.setDescription(
+        alloc,
+        surface.progress_overlay.hwnd,
+        if (progress.len > 0) progress else "No terminal task progress",
+    ) catch |err| log.warn("unable to describe terminal progress error={}", .{err});
 }
 
 fn restorePopupFocus(
@@ -800,6 +860,8 @@ pub fn tabTitleChanged(self: *Window, tab: *Tab) void {
 pub fn surfaceProgressChanged(self: *Window, surface: *Surface) void {
     const tab = self.findTab(surface) orelse return;
     if (tab.activeSurface() == surface) self.refreshTabOverview();
+    self.refreshAccessibility(.state);
+    Accessibility.notifyDescriptionChanged(surface.progress_overlay.hwnd);
 }
 
 pub fn surfacePwdChanged(self: *Window, surface: *Surface) void {

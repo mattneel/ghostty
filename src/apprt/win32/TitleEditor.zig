@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("../../os/windows/c.zig").c;
 const control_font = @import("ControlFont.zig");
 const native = @import("native.zig");
+const Accessibility = @import("Accessibility.zig");
 
 const log = std.log.scoped(.win32);
 const control_subclass_id: c.UINT_PTR = 1;
@@ -25,6 +26,7 @@ pub const Target = union(enum) {
 
 pub const Callbacks = struct {
     userdata: *anyopaque,
+    accessibility: ?*Accessibility = null,
     /// `text` is borrowed only for this call. The receiver must copy it before
     /// returning if the value will outlive the callback.
     commit: *const fn (*anyopaque, Target, []const u8) void,
@@ -244,6 +246,7 @@ fn ensureCreated(self: *TitleEditor) !void {
     self.dpi = control_font.normalizeDpi(c.GetDpiForWindow(self.hwnd));
     try self.font.update(self.dpi, &self.controls());
     self.created = true;
+    self.annotateAccessibility();
     self.layoutChildren();
 }
 
@@ -251,6 +254,7 @@ fn destroyNative(self: *TitleEditor) void {
     self.visible = false;
     self.target = null;
     self.restore_focus = null;
+    self.clearAccessibility();
     for (self.interactiveControls()) |control| {
         if (control != null and c.IsWindow(control) != 0) {
             _ = c.RemoveWindowSubclass(
@@ -275,6 +279,25 @@ fn destroyNative(self: *TitleEditor) void {
     self.ok_button = null;
     self.cancel_button = null;
     self.created = false;
+}
+
+fn annotateAccessibility(self: *TitleEditor) void {
+    const accessibility = self.callbacks.accessibility orelse return;
+    const named_controls = [_]struct { hwnd: c.HWND, name: []const u8 }{
+        .{ .hwnd = self.hwnd, .name = "Edit terminal title" },
+        .{ .hwnd = self.edit, .name = "Title" },
+    };
+    for (named_controls) |control| accessibility.setName(
+        self.alloc,
+        control.hwnd,
+        control.name,
+    ) catch |err| log.warn("unable to name title-editor control error={}", .{err});
+}
+
+fn clearAccessibility(self: *TitleEditor) void {
+    const accessibility = self.callbacks.accessibility orelse return;
+    for (self.controls()) |control| accessibility.clear(control);
+    accessibility.clear(self.hwnd);
 }
 
 fn createControl(

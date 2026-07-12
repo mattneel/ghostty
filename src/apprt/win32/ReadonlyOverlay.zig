@@ -25,6 +25,7 @@ const tooltip_text: [*:0]const u16 = tooltip: {
 pub const Callbacks = struct {
     userdata: *anyopaque,
     disable: *const fn (*anyopaque) void,
+    focus_changed: ?*const fn (*anyopaque, bool, usize) void = null,
 };
 
 const Metrics = struct {
@@ -302,6 +303,12 @@ fn controlProc(
     const self: *ReadonlyOverlay = @ptrFromInt(ref_data);
     switch (message) {
         c.WM_MOUSEACTIVATE => return c.MA_NOACTIVATE,
+        c.WM_SETFOCUS, c.WM_KILLFOCUS => if (self.callbacks.focus_changed) |callback|
+            callback(
+                self.callbacks.userdata,
+                message == c.WM_SETFOCUS,
+                wparam,
+            ),
         c.WM_NCDESTROY => if (self.button == hwnd) {
             self.button = null;
             self.tool_id = 0;
