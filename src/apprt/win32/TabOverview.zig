@@ -31,6 +31,7 @@ pub const Callbacks = struct {
     activate: *const fn (*anyopaque, usize) void,
     new_tab: *const fn (*anyopaque, usize) void,
     close_tab: *const fn (*anyopaque, usize) void,
+    restore_focus: ?*const fn (*anyopaque, usize, usize) void = null,
 };
 
 const Metrics = struct {
@@ -160,17 +161,11 @@ pub fn hide(self: *TabOverview, restore: bool) void {
     const may_restore = restore and
         (foreground == self.hwnd or foreground == self.owner);
     _ = c.ShowWindow(self.hwnd, c.SW_HIDE);
-    if (may_restore and self.owner != null and c.IsWindow(self.owner) != 0 and
-        c.IsWindowVisible(self.owner) != 0 and c.IsIconic(self.owner) == 0)
-    {
-        _ = c.SetActiveWindow(self.owner);
-        const target = if (self.restore_focus != null and
-            c.IsWindow(self.restore_focus) != 0)
-            self.restore_focus
-        else
-            self.owner;
-        _ = c.SetFocus(target);
-    }
+    if (may_restore) if (self.callbacks.restore_focus) |callback| callback(
+        self.callbacks.userdata,
+        self.invoking_surface,
+        if (self.restore_focus) |hwnd| @intFromPtr(hwnd) else 0,
+    );
     self.restore_focus = null;
 }
 

@@ -11,6 +11,7 @@ const Tab = @import("Tab.zig");
 const tab_model = @import("TabModel.zig");
 const control_font = @import("ControlFont.zig");
 const FocusModel = @import("FocusModel.zig");
+const FocusRestore = @import("FocusRestore.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const TitleEditor = @import("TitleEditor.zig");
@@ -122,6 +123,7 @@ pub fn init(self: *Window, app: *App) !void {
             .userdata = self,
             .populate = populateCommandPalette,
             .activate = activateCommandPalette,
+            .restore_focus = restorePopupFocus,
         },
     );
     self.title_editor.init(
@@ -132,6 +134,7 @@ pub fn init(self: *Window, app: *App) !void {
         .{
             .userdata = self,
             .commit = commitTitleEdit,
+            .restore_focus = restorePopupFocus,
         },
     );
     self.tab_overview.init(
@@ -145,6 +148,7 @@ pub fn init(self: *Window, app: *App) !void {
             .activate = activateTabOverview,
             .new_tab = newTabFromOverview,
             .close_tab = closeTabFromOverview,
+            .restore_focus = restorePopupFocus,
         },
     );
 }
@@ -289,6 +293,46 @@ pub fn canFocusSurface(self: *const Window, surface: *const Surface) bool {
     return self.tabs.active() == tab and
         tab.activeSurface() == surface and
         tab.isSurfaceStructurallyVisible(surface);
+}
+
+fn restorePopupFocus(
+    userdata: *anyopaque,
+    invoking_surface: usize,
+    preferred_hwnd: usize,
+) void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    if (self.closing or self.hwnd == null or c.IsWindow(self.hwnd) == 0) return;
+
+    // Popup `hide` calls this only when foreground ownership was still ours.
+    // Re-activating an owner on the same UI thread cannot steal focus from a
+    // different foreground application.
+    _ = c.SetActiveWindow(self.hwnd);
+    const surface = self.surfaceByAddress(invoking_surface);
+    const preferred: c.HWND = if (preferred_hwnd == 0)
+        null
+    else
+        @ptrFromInt(preferred_hwnd);
+    const preferred_live = preferred != null and c.IsWindow(preferred) != 0;
+    const target = FocusRestore.choose(.{
+        .owner_eligible = self.focusOwnerEligible(),
+        .invoking_surface_live = surface != null,
+        .invoking_surface_selected = if (surface) |value|
+            self.canFocusSurface(value)
+        else
+            false,
+        .preferred_child_live = preferred_live,
+        .preferred_child_visible = preferred_live and
+            c.IsWindowVisible(preferred) != 0,
+        .preferred_child_within_surface = if (surface) |value|
+            preferred_live and value.containsHwnd(preferred)
+        else
+            false,
+    });
+    switch (target) {
+        .none => {},
+        .preferred_child => _ = c.SetFocus(preferred),
+        .surface_default => surface.?.focusTarget(),
+    }
 }
 
 /// Reconcile focus reported by any renderer or focusable native child. The
@@ -674,7 +718,7 @@ pub fn promptTitle(
         return error.GetTitleEditorAnchorFailed;
     self.tab_overview.ownerHidden();
     self.command_palette.ownerHidden();
-    try self.title_editor.show(target, initial, anchor);
+    try self.title_editor.show(@intFromPtr(source), target, initial, anchor);
     return true;
 }
 

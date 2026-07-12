@@ -19,10 +19,18 @@ input, split, and Tab filters passed without launching or activating Ghostty.
 
 ## WFA-2: Exact popup focus restoration
 
-- [ ] Replace independent raw-HWND fallback with a shared Window validation seam.
-- [ ] Re-resolve invoking Surface and validate captured child ancestry.
-- [ ] Cover all three modeless popups, stale targets, owner loss, and teardown.
-- [ ] Pass popup/Window focus regressions and commit.
+- [x] Replace independent raw-HWND fallback with a shared Window validation seam.
+- [x] Re-resolve invoking Surface and validate captured child ancestry.
+- [x] Cover all three modeless popups, stale targets, owner loss, and teardown.
+- [x] Pass popup/Window focus regressions and commit.
+
+Implemented on 2026-07-12. Command palette, title editor, and tab overview now
+delegate restoration to one Window callback carrying the exact invoking Surface
+identity. The Window re-resolves that Surface, requires it to remain selected
+and focus-eligible, and accepts a captured child HWND only while it is live,
+visible, and still inside the exact Surface host. There is no bare-owner or
+current-tab fallback. The pure stale/foreign-child policy and all three hidden
+popup suites passed without activating a foreground window.
 
 ## WFA-3: Accessibility foundation and semantic hierarchy
 

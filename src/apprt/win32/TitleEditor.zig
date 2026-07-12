@@ -28,6 +28,7 @@ pub const Callbacks = struct {
     /// `text` is borrowed only for this call. The receiver must copy it before
     /// returning if the value will outlive the callback.
     commit: *const fn (*anyopaque, Target, []const u8) void,
+    restore_focus: ?*const fn (*anyopaque, usize, usize) void = null,
 };
 
 const Metrics = struct {
@@ -54,6 +55,7 @@ cancel_button: c.HWND = null,
 font: control_font.Message = .{},
 dpi: c.UINT = c.USER_DEFAULT_SCREEN_DPI,
 target: ?Target = null,
+invoking_surface: usize = 0,
 restore_focus: c.HWND = null,
 visible: bool = false,
 created: bool = false,
@@ -88,15 +90,17 @@ pub fn deinit(self: *TitleEditor) void {
 
 pub fn show(
     self: *TitleEditor,
+    invoking_surface: usize,
     target: Target,
     initial: []const u8,
     anchor: c.RECT,
 ) !void {
-    try self.showWithMode(target, initial, anchor, .activate);
+    try self.showWithMode(invoking_surface, target, initial, anchor, .activate);
 }
 
 fn showWithMode(
     self: *TitleEditor,
+    invoking_surface: usize,
     target: Target,
     initial: []const u8,
     anchor: c.RECT,
@@ -113,9 +117,11 @@ fn showWithMode(
 
     if (self.visible) self.hide(false);
     self.target = target;
+    self.invoking_surface = invoking_surface;
     self.restore_focus = if (mode == .activate) c.GetFocus() else null;
     errdefer {
         self.target = null;
+        self.invoking_surface = 0;
         self.restore_focus = null;
     }
     try self.updateLabels(target);
@@ -138,6 +144,7 @@ fn showWithMode(
 pub fn hide(self: *TitleEditor, restore: bool) void {
     if (!self.visible) {
         self.target = null;
+        self.invoking_surface = 0;
         self.restore_focus = null;
         return;
     }
@@ -147,17 +154,12 @@ pub fn hide(self: *TitleEditor, restore: bool) void {
     const may_restore = restore and
         (foreground == self.hwnd or foreground == self.owner);
     _ = c.ShowWindow(self.hwnd, c.SW_HIDE);
-    if (may_restore and self.owner != null and c.IsWindow(self.owner) != 0 and
-        c.IsWindowVisible(self.owner) != 0 and c.IsIconic(self.owner) == 0)
-    {
-        _ = c.SetActiveWindow(self.owner);
-        const target = if (self.restore_focus != null and
-            c.IsWindow(self.restore_focus) != 0)
-            self.restore_focus
-        else
-            self.owner;
-        _ = c.SetFocus(target);
-    }
+    if (may_restore) if (self.callbacks.restore_focus) |callback| callback(
+        self.callbacks.userdata,
+        self.invoking_surface,
+        if (self.restore_focus) |hwnd| @intFromPtr(hwnd) else 0,
+    );
+    self.invoking_surface = 0;
     self.restore_focus = null;
 }
 
@@ -750,6 +752,7 @@ test "Win32 title editor owns controls commits exact targets and tears down" {
     defer editor.deinit();
 
     try editor.showWithMode(
+        41,
         .{ .surface = 41 },
         "shell 日本語",
         anchor,
@@ -768,6 +771,7 @@ test "Win32 title editor owns controls commits exact targets and tears down" {
     );
 
     try editor.showWithMode(
+        42,
         .{ .surface = 42 },
         "replace",
         anchor,
@@ -782,6 +786,7 @@ test "Win32 title editor owns controls commits exact targets and tears down" {
     try testing.expectEqualStrings("   ", state.text[0..state.text_len]);
 
     try editor.showWithMode(
+        73,
         .{ .tab = 73 },
         "tab",
         anchor,
@@ -794,6 +799,7 @@ test "Win32 title editor owns controls commits exact targets and tears down" {
     try testing.expectEqualStrings("", state.text[0..state.text_len]);
 
     try editor.showWithMode(
+        99,
         .{ .surface = 99 },
         "cancel",
         anchor,
@@ -804,6 +810,7 @@ test "Win32 title editor owns controls commits exact targets and tears down" {
     try testing.expectEqual(@as(usize, 3), state.commits);
 
     try editor.showWithMode(
+        100,
         .{ .surface = 100 },
         "hidden",
         anchor,
@@ -814,6 +821,7 @@ test "Win32 title editor owns controls commits exact targets and tears down" {
     try testing.expectEqual(@as(usize, 3), state.commits);
 
     try editor.showWithMode(
+        101,
         .{ .tab = 101 },
         "font",
         anchor,
@@ -867,6 +875,7 @@ test "Win32 title editor unwinds invalid native class" {
     );
     defer editor.deinit();
     try testing.expectError(error.CreateTitleEditorFailed, editor.showWithMode(
+        1,
         .{ .surface = 1 },
         "value",
         .{ .left = -32_000, .top = -32_000, .right = -31_800, .bottom = -31_900 },
