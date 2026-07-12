@@ -67,7 +67,8 @@ pending_lock_flags: c.DWORD = 0,
 pending_text_change: ?c.TS_TEXTCHANGE = null,
 pending_selection_change: bool = false,
 pending_preedit: bool = false,
-pending_commit: ?[]u16 = null,
+pending_commit: std.ArrayListUnmanaged(u16) = .empty,
+pending_direct_commit: ?[]u16 = null,
 last_text_rect: ?c.RECT = null,
 detached: bool = false,
 
@@ -106,6 +107,9 @@ pub fn release(self: *TsfTextStore) void {
 pub fn setSnapshot(self: *TsfTextStore, value: []const u16) !void {
     self.assertUiThread();
     if (self.detached or self.model.compositionRange() != null) return;
+    const selection = self.model.getSelection().range;
+    if (std.mem.eql(u16, self.model.slice(), value) and
+        selection.start == 0 and selection.end == value.len) return;
     const previous_end = self.model.endACP();
     try self.model.setSnapshot(value);
     self.pending_text_change = .{
@@ -115,6 +119,10 @@ pub fn setSnapshot(self: *TsfTextStore, value: []const u16) !void {
     };
     self.pending_selection_change = true;
     self.flushAfterLock();
+}
+
+pub fn hasComposition(self: *const TsfTextStore) bool {
+    return self.model.compositionRange() != null;
 }
 
 pub fn cancelComposition(self: *TsfTextStore) void {
@@ -151,7 +159,8 @@ fn destroy(self: *TsfTextStore) void {
     std.debug.assert(self.ref_count.load(.acquire) == 0);
     if (self.sink) |sink| _ = call(sink, "Release", .{});
     if (self.sink_identity) |identity| _ = call(identity, "Release", .{});
-    if (self.pending_commit) |value| self.alloc.free(value);
+    self.pending_commit.deinit(self.alloc);
+    if (self.pending_direct_commit) |value| self.alloc.free(value);
     self.model.deinit();
     const alloc = self.alloc;
     self.* = undefined;
@@ -177,9 +186,32 @@ fn queueMutationPublication(self: *TsfTextStore) void {
     if (self.model.compositionRange() != null) self.pending_preedit = true;
 }
 
+fn replacePendingDirectCommit(self: *TsfTextStore, value: ?[]u16) void {
+    if (self.pending_direct_commit) |previous| self.alloc.free(previous);
+    self.pending_direct_commit = value;
+}
+
 fn flushAfterLock(self: *TsfTextStore) void {
     if (self.lock_flags != 0) return;
 
+    if (self.pending_direct_commit) |direct| {
+        self.pending_direct_commit = null;
+        if (self.model.compositionRange() != null) {
+            // A text service may write first and start composition later in the
+            // same lock. That text is preedit, not a premature direct commit.
+            self.alloc.free(direct);
+            self.pending_preedit = true;
+        } else {
+            self.model.clear();
+            if (self.callbacks.preedit) |callback|
+                callback(self.callbacks.userdata, null);
+            if (direct.len > 0) {
+                if (self.callbacks.commit) |callback|
+                    callback(self.callbacks.userdata, direct);
+            }
+            self.alloc.free(direct);
+        }
+    }
     if (self.pending_preedit) {
         self.pending_preedit = false;
         if (self.callbacks.preedit) |callback| {
@@ -187,11 +219,10 @@ fn flushAfterLock(self: *TsfTextStore) void {
         }
         self.notifyLayoutChanged();
     }
-    if (self.pending_commit) |committed| {
-        self.pending_commit = null;
+    if (self.pending_commit.items.len > 0) {
         if (self.callbacks.commit) |callback|
-            callback(self.callbacks.userdata, committed);
-        self.alloc.free(committed);
+            callback(self.callbacks.userdata, self.pending_commit.items);
+        self.pending_commit.clearRetainingCapacity();
     }
 
     const sink = self.sink orelse {
@@ -493,9 +524,17 @@ fn textSetText(
     const self = fromText(this);
     if (!self.hasWriteLock()) return c.TS_E_NOLOCK;
     const replacement = if (count == 0) &.{} else value[0..count];
+    const direct = if (self.model.compositionRange() == null)
+        self.alloc.dupe(u16, replacement) catch return c.E_OUTOFMEMORY
+    else
+        null;
     const change = self.model.replace(start, end, replacement) catch |err|
-        return modelHresult(err);
+        {
+            if (direct) |pending| self.alloc.free(pending);
+            return modelHresult(err);
+        };
     output[0] = textChange(change);
+    if (direct != null) self.replacePendingDirectCommit(direct);
     self.queueMutationPublication();
     return c.S_OK;
 }
@@ -580,12 +619,20 @@ fn textInsertTextAtSelection(
     if (flags & c.TS_IAS_QUERYONLY != 0) return c.S_OK;
 
     const replacement = if (count == 0) &.{} else value[0..count];
+    const direct = if (self.model.compositionRange() == null)
+        self.alloc.dupe(u16, replacement) catch return c.E_OUTOFMEMORY
+    else
+        null;
     const change = self.model.replace(
         @intCast(selection.start),
         @intCast(selection.end),
         replacement,
-    ) catch |err| return modelHresult(err);
+    ) catch |err| {
+        if (direct) |pending| self.alloc.free(pending);
+        return modelHresult(err);
+    };
     if (output_change != null) output_change[0] = textChange(change);
+    if (direct != null) self.replacePendingDirectCommit(direct);
     self.queueMutationPublication();
     return c.S_OK;
 }
@@ -789,8 +836,17 @@ fn compositionUpdate(
     const self = fromComposition(this);
     self.assertUiThread();
     const range_ = compositionRangeFromRange(range) orelse return c.E_INVALIDARG;
-    self.model.updateComposition(@intCast(range_.start), @intCast(range_.end)) catch |err|
-        return modelHresult(err);
+    const previous = self.model.compositionRange() orelse return c.E_UNEXPECTED;
+    self.pending_commit.ensureUnusedCapacity(self.alloc, previous.len()) catch
+        return c.E_OUTOFMEMORY;
+    const committed = self.model.updateComposition(
+        @intCast(range_.start),
+        @intCast(range_.end),
+    ) catch |err| return modelHresult(err);
+    if (committed) |value| {
+        self.pending_commit.appendSliceAssumeCapacity(value);
+        self.alloc.free(value);
+    }
     self.pending_preedit = true;
     self.flushAfterLock();
     return c.S_OK;
@@ -802,10 +858,16 @@ fn compositionEnd(
 ) callconv(.c) c.HRESULT {
     const self = fromComposition(this);
     self.assertUiThread();
+    const range_ = self.model.compositionRange() orelse return c.E_UNEXPECTED;
+    self.pending_commit.ensureUnusedCapacity(self.alloc, range_.len()) catch
+        return c.E_OUTOFMEMORY;
     const committed = self.model.finishComposition() catch |err|
         return modelHresult(err);
     self.pending_preedit = true;
-    self.pending_commit = committed;
+    if (committed) |value| {
+        self.pending_commit.appendSliceAssumeCapacity(value);
+        self.alloc.free(value);
+    }
     self.flushAfterLock();
     return c.S_OK;
 }
@@ -1100,6 +1162,52 @@ const test_sink_vtable: c.ITextStoreACPSinkVtbl = .{
     .OnEndEditTransaction = TestSink.onEndEditTransaction,
 };
 
+const PublicationRecorder = struct {
+    const Kind = enum { clear, preedit, commit };
+    const Event = struct {
+        kind: Kind,
+        text: [16]u16 = .{0} ** 16,
+        len: usize = 0,
+    };
+
+    events: [16]Event = undefined,
+    count: usize = 0,
+
+    fn preedit(userdata: ?*anyopaque, value: ?[]const u16) void {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        self.record(if (value == null or value.?.len == 0) .clear else .preedit, value orelse &.{});
+    }
+
+    fn commit(userdata: ?*anyopaque, value: []const u16) void {
+        const self: *@This() = @ptrCast(@alignCast(userdata.?));
+        self.record(.commit, value);
+    }
+
+    fn record(self: *@This(), kind: Kind, value: []const u16) void {
+        if (self.count >= self.events.len) return;
+        var event: Event = .{ .kind = kind };
+        event.len = @min(value.len, event.text.len);
+        @memcpy(event.text[0..event.len], value[0..event.len]);
+        self.events[self.count] = event;
+        self.count += 1;
+    }
+
+    fn reset(self: *@This()) void {
+        self.count = 0;
+    }
+};
+
+fn createRecordingStore(
+    alloc: Allocator,
+    recorder: *PublicationRecorder,
+) !*TsfTextStore {
+    return TsfTextStore.create(alloc, null, .{
+        .userdata = recorder,
+        .preedit = PublicationRecorder.preedit,
+        .commit = PublicationRecorder.commit,
+    });
+}
+
 fn adviseTestSink(store: *TsfTextStore, sink: *TestSink, mask: c.DWORD) !void {
     const result = textAdviseSink(
         store.textStore(),
@@ -1220,7 +1328,7 @@ test "Win32 TSF text insertion reports exact change after lock" {
     try testing.expectEqual(c.S_OK, sink.operation_result);
     try testing.expectEqual(@as(c.LONG, 2), sink.query_start);
     try testing.expectEqual(@as(c.LONG, 2), sink.query_end);
-    try testing.expectEqualSlices(u16, &.{ 'X', 'Y' }, store.model.slice());
+    try testing.expectEqual(@as(u32, 0), store.model.endACP());
     try testing.expectEqual(@as(usize, 0), sink.text_changes);
     try testing.expectEqual(@as(usize, 0), sink.selection_changes);
     try testing.expectEqual(@as(c.LONG, 0), sink.change.acpStart);
@@ -1405,4 +1513,140 @@ test "Win32 TSF screen extent uses hidden nonactivating renderer window" {
         textGetScreenExt(store.textStore(), view_cookie, &screen),
     );
     try testing.expectEqual(foreground_before, c.GetForegroundWindow());
+}
+
+test "Win32 TSF composition publishes preedit clear then one commit" {
+    const testing = std.testing;
+    var recorder: PublicationRecorder = .{};
+    const store = try createRecordingStore(testing.allocator, &recorder);
+    defer store.release();
+    try store.setSnapshot(&.{});
+
+    var accepted: c.BOOL = c.FALSE;
+    try testing.expectEqual(
+        c.S_OK,
+        compositionStart(&store.composition_sink, null, &accepted),
+    );
+    try testing.expectEqual(c.TRUE, accepted);
+    recorder.reset();
+
+    store.lock_flags = c.TS_LF_READWRITE;
+    const korean = [_]u16{ 0xD55C, 0xAE00 };
+    var change: c.TS_TEXTCHANGE = undefined;
+    try testing.expectEqual(c.S_OK, textSetText(
+        store.textStore(),
+        0,
+        0,
+        0,
+        &korean,
+        korean.len,
+        &change,
+    ));
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+    store.lock_flags = 0;
+    store.flushAfterLock();
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqual(PublicationRecorder.Kind.preedit, recorder.events[0].kind);
+    try testing.expectEqualSlices(u16, &korean, recorder.events[0].text[0..recorder.events[0].len]);
+
+    recorder.reset();
+    try testing.expectEqual(c.S_OK, compositionEnd(&store.composition_sink, null));
+    try testing.expectEqual(@as(usize, 2), recorder.count);
+    try testing.expectEqual(PublicationRecorder.Kind.clear, recorder.events[0].kind);
+    try testing.expectEqual(PublicationRecorder.Kind.commit, recorder.events[1].kind);
+    try testing.expectEqualSlices(u16, &korean, recorder.events[1].text[0..recorder.events[1].len]);
+    try testing.expectEqual(c.E_UNEXPECTED, compositionEnd(&store.composition_sink, null));
+    try testing.expectEqual(@as(usize, 2), recorder.count);
+}
+
+test "Win32 TSF write before composition start does not commit early" {
+    const testing = std.testing;
+    var recorder: PublicationRecorder = .{};
+    const store = try createRecordingStore(testing.allocator, &recorder);
+    defer store.release();
+    try store.setSnapshot(&.{});
+
+    store.lock_flags = c.TS_LF_READWRITE;
+    const value = [_]u16{'x'};
+    var change: c.TS_TEXTCHANGE = undefined;
+    try testing.expectEqual(c.S_OK, textSetText(
+        store.textStore(),
+        0,
+        0,
+        0,
+        &value,
+        value.len,
+        &change,
+    ));
+    try store.model.setSelection(0, 1, .end);
+    var accepted: c.BOOL = c.FALSE;
+    try testing.expectEqual(
+        c.S_OK,
+        compositionStart(&store.composition_sink, null, &accepted),
+    );
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+    store.lock_flags = 0;
+    store.flushAfterLock();
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqual(PublicationRecorder.Kind.preedit, recorder.events[0].kind);
+    try testing.expectEqualSlices(u16, &value, recorder.events[0].text[0..recorder.events[0].len]);
+}
+
+test "Win32 TSF direct write commits when composition start is omitted" {
+    const testing = std.testing;
+    var recorder: PublicationRecorder = .{};
+    const store = try createRecordingStore(testing.allocator, &recorder);
+    defer store.release();
+    try store.setSnapshot(&.{});
+    recorder.reset();
+
+    store.lock_flags = c.TS_LF_READWRITE;
+    const value = [_]u16{ 0xD83D, 0xDE00 };
+    var change: c.TS_TEXTCHANGE = undefined;
+    try testing.expectEqual(c.S_OK, textSetText(
+        store.textStore(),
+        0,
+        0,
+        0,
+        &value,
+        value.len,
+        &change,
+    ));
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+    store.lock_flags = 0;
+    store.flushAfterLock();
+    try testing.expectEqual(@as(usize, 2), recorder.count);
+    try testing.expectEqual(PublicationRecorder.Kind.clear, recorder.events[0].kind);
+    try testing.expectEqual(PublicationRecorder.Kind.commit, recorder.events[1].kind);
+    try testing.expectEqualSlices(u16, &value, recorder.events[1].text[0..recorder.events[1].len]);
+}
+
+test "Win32 TSF partial composition commits text leaving the range" {
+    const testing = std.testing;
+    var recorder: PublicationRecorder = .{};
+    const store = try createRecordingStore(testing.allocator, &recorder);
+    defer store.release();
+    try store.setSnapshot(&.{ 'a', 'b', 'c', 'd' });
+    var accepted: c.BOOL = c.FALSE;
+    try testing.expectEqual(
+        c.S_OK,
+        compositionStart(&store.composition_sink, null, &accepted),
+    );
+    recorder.reset();
+
+    const committed = (try store.model.updateComposition(2, 4)).?;
+    try store.pending_commit.appendSlice(store.alloc, committed);
+    store.alloc.free(committed);
+    store.pending_preedit = true;
+    store.flushAfterLock();
+    try testing.expectEqual(@as(usize, 2), recorder.count);
+    try testing.expectEqual(PublicationRecorder.Kind.preedit, recorder.events[0].kind);
+    try testing.expectEqualSlices(u16, &.{ 'c', 'd' }, recorder.events[0].text[0..recorder.events[0].len]);
+    try testing.expectEqual(PublicationRecorder.Kind.commit, recorder.events[1].kind);
+    try testing.expectEqualSlices(u16, &.{ 'a', 'b' }, recorder.events[1].text[0..recorder.events[1].len]);
+
+    recorder.reset();
+    store.cancelComposition();
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqual(PublicationRecorder.Kind.clear, recorder.events[0].kind);
 }

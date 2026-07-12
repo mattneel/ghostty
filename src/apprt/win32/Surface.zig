@@ -268,6 +268,8 @@ pub fn init(
             hwnd,
             .{
                 .userdata = self,
+                .preedit = tsfPreedit,
+                .commit = tsfCommit,
                 .text_rect = tsfTextRect,
             },
         ) catch |err| tsf: {
@@ -559,6 +561,40 @@ pub fn setMouseVisibility(self: *Surface, visible: bool) void {
 pub fn requestRender(self: *Surface) void {
     if (self.tsfStore()) |store| store.notifyLayoutChanged();
     if (self.hwnd != null) _ = c.InvalidateRect(self.hwnd, null, 0);
+}
+
+pub fn handleTsfKey(
+    self: *Surface,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) bool {
+    if (!self.core_initialized or self.closing) return false;
+    if (message != c.WM_KEYDOWN and message != c.WM_KEYUP) return false;
+    if (message == c.WM_KEYDOWN) self.refreshTsfSelection();
+    return self.app.tsf.handleKey(message, wparam, lparam);
+}
+
+pub fn refreshTsfSelection(self: *Surface) void {
+    const store = self.tsfStore() orelse return;
+    if (!self.core_initialized or self.closing or store.hasComposition()) return;
+
+    const selected = self.core_surface.selectionString(self.app.core_app.alloc) catch |err| {
+        log.warn("unable to copy terminal selection for text services error={}", .{err});
+        return;
+    };
+    defer if (selected) |value| self.app.core_app.alloc.free(value);
+    const utf8: []const u8 = if (selected) |value| value else "";
+    const utf16 = std.unicode.utf8ToUtf16LeAlloc(
+        self.app.core_app.alloc,
+        utf8,
+    ) catch |err| {
+        log.warn("unable to encode terminal selection for text services error={}", .{err});
+        return;
+    };
+    defer self.app.core_app.alloc.free(utf16);
+    store.setSnapshot(utf16) catch |err|
+        log.warn("unable to refresh text-services selection error={}", .{err});
 }
 
 pub fn focusTarget(self: *Surface) void {
@@ -998,6 +1034,7 @@ pub fn windowProc(
                 win32_input.clearDeadKeyState();
                 surface.altgr_synthetic_ctrl_down = false;
                 surface.altgr_alt_up_time = null;
+                surface.cancelTsfComposition();
             }
             if (surface.core_initialized) {
                 const focused = message == c.WM_SETFOCUS;
@@ -1187,6 +1224,9 @@ pub fn setRendererVisible(self: *Surface, visible: bool) void {
     if (!self.core_initialized or self.closing or
         self.renderer_visible == visible) return;
     self.renderer_visible = visible;
+    if (!visible) {
+        self.cancelTsfComposition();
+    }
     self.core_surface.occlusionCallback(visible) catch |err|
         log.warn("occlusion callback failed error={}", .{err});
     if (self.tsfStore()) |store| store.notifyLayoutChanged();
@@ -1221,6 +1261,10 @@ fn tsfStore(self: *Surface) ?*TsfTextStore {
     return null;
 }
 
+fn cancelTsfComposition(self: *Surface) void {
+    if (self.tsf_document) |*document| document.cancelComposition();
+}
+
 fn tsfTextRect(userdata: ?*anyopaque) ?c.RECT {
     const self: *Surface = @ptrCast(@alignCast(userdata orelse return null));
     if (self.closing or !self.core_initialized or !self.renderer_visible or
@@ -1244,6 +1288,47 @@ fn tsfTextRect(userdata: ?*anyopaque) ?c.RECT {
         .bottom = bottom_right.y,
     };
     return rect;
+}
+
+fn tsfPreedit(userdata: ?*anyopaque, value: ?[]const u16) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata orelse return));
+    if (!self.core_initialized or self.closing) return;
+    const utf16 = value orelse {
+        self.core_surface.preeditCallback(null) catch |err|
+            log.warn("unable to clear TSF preedit error={}", .{err});
+        return;
+    };
+    const utf8 = std.unicode.utf16LeToUtf8Alloc(
+        self.app.core_app.alloc,
+        utf16,
+    ) catch |err| {
+        log.warn("unable to decode TSF preedit error={}", .{err});
+        return;
+    };
+    defer self.app.core_app.alloc.free(utf8);
+    self.core_surface.preeditCallback(if (utf8.len == 0) null else utf8) catch |err|
+        log.warn("unable to update TSF preedit error={}", .{err});
+}
+
+fn tsfCommit(userdata: ?*anyopaque, value: []const u16) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata orelse return));
+    if (!self.core_initialized or self.closing or value.len == 0) return;
+    const utf8 = std.unicode.utf16LeToUtf8Alloc(
+        self.app.core_app.alloc,
+        value,
+    ) catch |err| {
+        log.warn("unable to decode TSF commit error={}", .{err});
+        return;
+    };
+    defer self.app.core_app.alloc.free(utf8);
+    _ = self.core_surface.keyCallback(.{
+        .action = .press,
+        .key = .unidentified,
+        .mods = .{},
+        .consumed_mods = .{},
+        .composing = false,
+        .utf8 = utf8,
+    }) catch |err| log.warn("unable to commit TSF text error={}", .{err});
 }
 
 fn imeClientRect(point: apprt.IMEPos, dpi: c.UINT) ?c.RECT {
@@ -1348,6 +1433,9 @@ fn handleKey(self: *Surface, message: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM
         log.warn("key callback failed error={}", .{err});
         return false;
     };
+    if (effect != .ignored) {
+        self.cancelTsfComposition();
+    }
     return effect != .ignored;
 }
 

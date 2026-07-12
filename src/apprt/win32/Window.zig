@@ -274,10 +274,18 @@ pub fn surfaceByAddress(self: *const Window, address: usize) ?*Surface {
 }
 
 pub fn isRendererHwnd(self: *const Window, hwnd: c.HWND) bool {
+    return self.rendererSurface(hwnd) != null;
+}
+
+pub fn rendererSurface(self: *const Window, hwnd: c.HWND) ?*Surface {
+    if (hwnd == null) return null;
     for (self.tabs.slice()) |tab| {
-        if (tab.isRendererHwnd(hwnd)) return true;
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| {
+            if (entry.view.hwnd == hwnd) return entry.view;
+        }
     }
-    return false;
+    return null;
 }
 
 fn surfaceForHwnd(self: *const Window, hwnd: c.HWND) ?*Surface {

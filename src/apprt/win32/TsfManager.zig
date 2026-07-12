@@ -26,6 +26,12 @@ const iid_keystroke_manager: c.GUID = .{
     .Data3 = 0x11d2,
     .Data4 = .{ 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e },
 };
+const iid_context_owner_composition_services: c.GUID = .{
+    .Data1 = 0x86462810,
+    .Data2 = 0x593b,
+    .Data3 = 0x4916,
+    .Data4 = .{ 0x97, 0x64, 0x19, 0xc0, 0x8e, 0x9c, 0xe1, 0x10 },
+};
 
 thread_manager: ?*c.ITfThreadMgr = null,
 keystroke_manager: ?*c.ITfKeystrokeMgr = null,
@@ -107,6 +113,33 @@ pub fn keystrokeManager(self: *TsfManager) ?*c.ITfKeystrokeMgr {
 
 pub fn clientId(self: *const TsfManager) c.TfClientId {
     return self.client_id;
+}
+
+/// Offer one renderer key message to the active TSF text service. Returning
+/// true means neither DispatchMessage nor Ghostty's direct ToUnicodeEx path may
+/// process the message again.
+pub fn handleKey(
+    self: *TsfManager,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) bool {
+    const manager = self.keystrokeManager() orelse return false;
+    var eaten: c.BOOL = c.FALSE;
+    const test_hr = switch (message) {
+        c.WM_KEYDOWN => call(manager, "TestKeyDown", .{ wparam, lparam, &eaten }),
+        c.WM_KEYUP => call(manager, "TestKeyUp", .{ wparam, lparam, &eaten }),
+        else => return false,
+    };
+    if (test_hr < 0 or eaten == c.FALSE) return false;
+
+    eaten = c.FALSE;
+    const key_hr = switch (message) {
+        c.WM_KEYDOWN => call(manager, "KeyDown", .{ wparam, lparam, &eaten }),
+        c.WM_KEYUP => call(manager, "KeyUp", .{ wparam, lparam, &eaten }),
+        else => unreachable,
+    };
+    return key_hr >= 0 and eaten != c.FALSE;
 }
 
 /// Per-Surface document/context association. This value is owned by the
@@ -218,6 +251,22 @@ pub const Document = struct {
     pub fn textStore(self: *Document) ?*TsfTextStore {
         return self.store;
     }
+
+    /// Cancel Ghostty's transient composition and ask TSF to terminate its
+    /// matching composition object so later updates cannot revive stale state.
+    pub fn cancelComposition(self: *Document) void {
+        if (!self.active) return;
+        if (self.store) |store| store.cancelComposition();
+        const context = self.context orelse return;
+        var raw: ?*anyopaque = null;
+        if (call(context, "QueryInterface", .{
+            &iid_context_owner_composition_services,
+            &raw,
+        }) < 0 or raw == null) return;
+        const services: *c.ITfContextOwnerCompositionServices = @ptrCast(@alignCast(raw.?));
+        defer _ = call(services, "Release", .{});
+        _ = call(services, "TerminateComposition", .{@as(?*c.ITfCompositionView, null)});
+    }
 };
 
 inline fn call(
@@ -287,6 +336,7 @@ test "Win32 TSF document associates a hidden nonactivating HWND" {
     var document = try Document.init(testing.allocator, &manager, hwnd, .{});
     try testing.expect(document.active);
     try testing.expect(document.textStore() != null);
+    document.cancelComposition();
     try testing.expectEqual(foreground_before, c.GetForegroundWindow());
     document.deinit();
     document.deinit();

@@ -238,10 +238,17 @@ fn dispatchMessage(self: *App, msg: *const c.MSG) void {
         return;
     }
 
-    // Renderer surfaces handle key translation with ToUnicodeEx so physical
-    // and textual data reach core in one event; translating their key-downs
-    // would generate duplicate WM_CHAR input. Native controls still require
-    // the standard TranslateMessage path for EDIT/IME behavior.
+    // Give TSF first refusal on terminal key messages. A consumed message must
+    // bypass both DispatchMessage and the direct ToUnicodeEx path.
+    if (self.rendererSurface(msg.hwnd)) |surface| {
+        if (shouldOfferTsf(true, msg.message) and
+            surface.handleTsfKey(msg.message, msg.wParam, msg.lParam)) return;
+    }
+
+    // Renderer surfaces handle remaining key translation with ToUnicodeEx so
+    // physical and textual data reach core in one event; translating their
+    // key-downs would generate duplicate WM_CHAR input. Native controls still
+    // require the standard TranslateMessage path for EDIT/IME behavior.
     if (shouldTranslateMessage(
         self.isRendererHwnd(msg.hwnd),
         msg.message,
@@ -535,9 +542,16 @@ pub fn performAction(
             },
         },
 
+        .selection_changed => switch (target) {
+            .app => {},
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                surface.refreshTsfSelection();
+            },
+        },
+
         // Notifications that require no additional Win32 state.
         .cell_size,
-        .selection_changed,
         .color_change,
         .command_finished,
         => {},
@@ -690,11 +704,15 @@ pub fn commandPaletteActionSupported(action: input.Binding.Action) bool {
 }
 
 fn isRendererHwnd(self: *const App, hwnd: c.HWND) bool {
-    if (hwnd == null) return false;
+    return self.rendererSurface(hwnd) != null;
+}
+
+fn rendererSurface(self: *const App, hwnd: c.HWND) ?*Surface {
+    if (hwnd == null) return null;
     for (self.windows.items) |window| {
-        if (window.isRendererHwnd(hwnd)) return true;
+        if (window.rendererSurface(hwnd)) |surface| return surface;
     }
-    return false;
+    return null;
 }
 
 fn shouldTranslateMessage(
@@ -705,6 +723,10 @@ fn shouldTranslateMessage(
     const key_down = message == c.WM_KEYDOWN or message == c.WM_SYSKEYDOWN;
     return !key_down or !renderer_target or
         wparam == c.VK_PACKET or wparam == c.VK_PROCESSKEY;
+}
+
+fn shouldOfferTsf(renderer_target: bool, message: c.UINT) bool {
+    return renderer_target and (message == c.WM_KEYDOWN or message == c.WM_KEYUP);
 }
 
 fn tabByAddress(self: *const App, address: usize) ?*Tab {
@@ -1008,6 +1030,11 @@ test "Win32 native controls receive translated characters without changing termi
     try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PACKET));
     try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PROCESSKEY));
     try testing.expect(shouldTranslateMessage(true, c.WM_CHAR, 'A'));
+    try testing.expect(shouldOfferTsf(true, c.WM_KEYDOWN));
+    try testing.expect(shouldOfferTsf(true, c.WM_KEYUP));
+    try testing.expect(!shouldOfferTsf(true, c.WM_SYSKEYDOWN));
+    try testing.expect(!shouldOfferTsf(true, c.WM_CHAR));
+    try testing.expect(!shouldOfferTsf(false, c.WM_KEYDOWN));
 }
 
 test "Win32 surface close requests queue one exact address" {

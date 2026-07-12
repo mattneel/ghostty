@@ -202,9 +202,40 @@ pub fn startComposition(self: *TsfModel, start: i32, end: i32) Error!void {
     self.composition = try self.resolveRange(start, end);
 }
 
-pub fn updateComposition(self: *TsfModel, start: i32, end: i32) Error!void {
-    if (self.composition == null) return error.NoComposition;
-    self.composition = try self.resolveRange(start, end);
+/// Update the active composition range. Text that left the range is a partial
+/// commit and is returned as one owned UTF-16 sequence in document order.
+pub fn updateComposition(self: *TsfModel, start: i32, end: i32) Error!?[]u16 {
+    const previous = self.composition orelse return error.NoComposition;
+    const next = try self.resolveRange(start, end);
+
+    const prefix_end = @min(previous.end, next.start);
+    const prefix_length = if (prefix_end > previous.start)
+        prefix_end - previous.start
+    else
+        0;
+    const suffix_start = @max(previous.start, next.end);
+    const suffix_length = if (previous.end > suffix_start)
+        previous.end - suffix_start
+    else
+        0;
+    const committed_length = prefix_length + suffix_length;
+    if (committed_length == 0) {
+        self.composition = next;
+        return null;
+    }
+
+    const committed = try self.alloc.alloc(u16, committed_length);
+    errdefer self.alloc.free(committed);
+    @memcpy(
+        committed[0..prefix_length],
+        self.text[previous.start..prefix_end],
+    );
+    @memcpy(
+        committed[prefix_length..],
+        self.text[suffix_start..previous.end],
+    );
+    self.composition = next;
+    return committed;
 }
 
 /// Finish composition and return an owned copy of the committed UTF-16. The
@@ -393,6 +424,24 @@ test "TSF model tracks composition edits and returns one commit" {
     try testing.expectEqual(@as(u32, 0), model.endACP());
     try testing.expect(model.compositionRange() == null);
     try testing.expectError(error.NoComposition, model.finishComposition());
+}
+
+test "TSF model returns text leaving a shrinking composition" {
+    const testing = std.testing;
+    var model = TsfModel.init(testing.allocator);
+    defer model.deinit();
+
+    try model.setSnapshot(&.{ 'a', 'b', 'c', 'd' });
+    try model.startComposition(0, 4);
+    const prefix = (try model.updateComposition(2, 4)).?;
+    defer testing.allocator.free(prefix);
+    try testing.expectEqualSlices(u16, &.{ 'a', 'b' }, prefix);
+    try testing.expectEqualSlices(u16, &.{ 'c', 'd' }, model.compositionText().?);
+
+    const suffix = (try model.updateComposition(2, 3)).?;
+    defer testing.allocator.free(suffix);
+    try testing.expectEqualSlices(u16, &.{'d'}, suffix);
+    try testing.expectEqualSlices(u16, &.{'c'}, model.compositionText().?);
 }
 
 test "TSF model cancellation clears transient state" {

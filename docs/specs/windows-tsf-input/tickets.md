@@ -57,12 +57,25 @@ foreground window.
 
 ## WTSF-4: Composition and reconversion integration
 
-- [ ] Connect composition sink start/update/end to model and core preedit.
-- [ ] Clear then commit completed text through an unidentified key event.
-- [ ] Cancel safely on focus loss, hide, teardown, and invalid context.
-- [ ] Refresh an idle store from copied terminal selection for reconversion.
-- [ ] Prevent duplicate `WM_CHAR` commits and selection/composition corruption.
-- [ ] Pass focused integration tests and commit.
+- [x] Connect composition sink start/update/end to model and core preedit.
+- [x] Clear then commit completed text through an unidentified key event.
+- [x] Cancel safely on focus loss, hide, teardown, and invalid context.
+- [x] Refresh an idle store from copied terminal selection for reconversion.
+- [x] Prevent duplicate `WM_CHAR` commits and selection/composition corruption.
+- [x] Pass focused integration tests and commit.
+
+Implemented on 2026-07-12. Renderer keydown/keyup messages now go through the
+active `ITfKeystrokeMgr` before dispatch or `ToUnicodeEx`; eaten messages reach
+neither fallback, while ordinary and system-key paths retain their existing
+behavior. Composition changes publish copied UTF-16 as core UTF-8 preedit only
+after the TSF lock callback unwinds. Completion explicitly clears preedit, then
+sends one modifier-free unidentified key event, never paste semantics. Direct
+writes are deferred until the outer lock proves no composition start followed;
+partial commits, omitted starts, duplicate ends, cancellation, and non-BMP text
+have ordering regressions. Focus loss, structural hide, consumed Ghostty
+bindings, and teardown clear the model and terminate TSF composition state.
+Idle stores refresh from an owned copy of exact terminal selection for bounded
+reconversion; scrollback is never represented as editable text.
 
 ## WTSF-5: Regression and parity completion
 
