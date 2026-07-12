@@ -1,0 +1,281 @@
+<!-- status: locked; execution autonomous (2026-07-12) -->
+# Tickets: Native Windows Command and Key-State Overlays
+
+Tickets are detailed and sequential. They share lifetime-sensitive App, Window,
+Surface, class-registration, and action-routing code, so parallel writing would
+create false independence. The user explicitly authorized commits and continued
+autonomous parity execution.
+
+## Execution Order
+
+`WOVERLAY-1 → WOVERLAY-2 → WOVERLAY-3 → WOVERLAY-4 → WOVERLAY-5 → WOVERLAY-6`
+
+---
+
+## WOVERLAY-1: Owned key-state model and Windows trigger labels ✅
+
+**Specs**: `epic-brief.md` Goals/Constraints, `core-flows.md` Flows 6–7,
+`tech-plan.md` Data Model and `KeyLabel`/`KeyStateModel`
+**Files**: `src/apprt/win32/{KeyLabel,KeyStateModel}.zig`,
+`src/apprt/win32.zig`, planning specs
+**Touch list**: presentation-only trigger formatting, owned stack/list state,
+accessible text composition, exports, unit tests
+**Dependencies**: none
+**Effort**: medium
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Add a Zig formatter for Windows modifier names, readable physical keys,
+   Unicode scalars, and catch-all rejection.
+2. Add an allocator-owned model for table activation stack and pending sequence.
+3. Implement activate/pop/clear and append/end exactly as shared action unions.
+4. Compose deterministic display text for table-only, sequence-only, and both.
+5. Test common/special/numpad/Unicode triggers, ownership, order, redundant
+   clears, coexistence, and deinit leak freedom.
+
+**Acceptance criteria**:
+
+- [x] Labels use `Win+Ctrl+Alt+Shift` order and human-readable key names.
+- [x] Unicode trigger labels round-trip; catch-all is safely rejected.
+- [x] Borrowed table/sequence inputs are cloned before source mutation/free.
+- [x] Empty pop/end/deactivate-all operations are idempotent.
+- [x] Tables and sequence coexist without clearing one another.
+- [x] Allocator-backed tests report no leaks.
+
+**Verification**:
+
+- `zig build test -Dtest-filter=KeyLabel`
+- `zig build test -Dtest-filter=KeyStateModel`
+- `zig fmt` on touched Zig files
+
+All three gates passed on 2026-07-12.
+
+**Rollback**: remove the two unintegrated modules and exports.
+
+---
+
+## WOVERLAY-2: Native per-surface key-state indicator
+
+**Specs**: `core-flows.md` Flows 6–8, `tech-plan.md` `KeyStateOverlay`
+**Files**: `src/apprt/win32/{KeyStateOverlay,Surface,App}.zig`,
+`src/apprt/win32.zig`
+**Touch list**: native STATIC subclass, surface chrome layout/DPI/lifetime,
+key-sequence/table action routing, focus and drag behavior
+**Dependencies**: WOVERLAY-1
+**Effort**: medium
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Create one hidden, nonactivating native STATIC per Surface host.
+2. Apply owned message font, system text/background, real window text, and
+   measured/clamped top/bottom-center layout.
+3. Subclass for `MA_NOACTIVATE`, vertical capture/drag/snap, settings, and
+   teardown without focus changes.
+4. Route targeted `.key_sequence` and `.key_table` actions into the model;
+   reject unexpected app targets.
+5. Integrate Surface init unwind, child-first deinit, layout, content-scale,
+   settings refresh, split/tab visibility, and inactive overlay ordering.
+6. Add hidden-HWND and split-local ownership tests.
+
+**Acceptance criteria**:
+
+- [ ] Indicator shows iff table or sequence state is nonempty.
+- [ ] State remains independent per split and survives inactive tab hiding.
+- [ ] Indicator never takes terminal focus or changes core focus state.
+- [ ] Vertical drag snaps between bottom-center and top-center.
+- [ ] 100%/200% DPI changes both font and geometry.
+- [ ] Partial init and repeated teardown leak no HWND/font/model/userdata.
+
+**Verification**:
+
+- `zig build test -Dtest-filter="Win32 key state"`
+- `zig build test -Dtest-filter="Win32 split"`
+- `zig build`
+
+**Rollback**: remove App routing and Surface-owned overlay; leave pure modules.
+
+---
+
+## WOVERLAY-3: Owned command-palette model
+
+**Specs**: `core-flows.md` Flows 1–4, `tech-plan.md` Data Model and
+`CommandPaletteModel`
+**Files**: `src/apprt/win32/CommandPaletteModel.zig`,
+`src/apprt/win32.zig`
+**Touch list**: deep command ownership, jump payloads, Unicode folding,
+sorting/filtering, selection, tests
+**Dependencies**: WOVERLAY-2
+**Effort**: medium
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Add arena-owned command/jump entries with cloned actions and strings.
+2. Precompute full Unicode case-folded search fields.
+3. Implement case-insensitive colon-normalized sorting with stable jump keys.
+4. Implement trimmed substring matching over title/action/description plus title
+   word initials.
+5. Maintain visible indexes and wrapped selection without mutating entries.
+6. Test config-memory independence, Unicode expansions, zero matches, sort,
+   filter, reset, wrap, and arena teardown.
+
+**Acceptance criteria**:
+
+- [ ] Model remains valid after every source command buffer is freed.
+- [ ] Unicode case-insensitive filtering and word-initial matching work.
+- [ ] Sorting puts `Foo:` before `Foo Bar:` and is deterministic for jumps.
+- [ ] Empty query exposes all entries; no-match selection is null.
+- [ ] Up/down movement wraps and never indexes an empty list.
+- [ ] Reset/deinit release all action and string memory.
+
+**Verification**:
+
+- `zig build test -Dtest-filter=CommandPaletteModel`
+- `zig fmt` on touched Zig files
+
+**Rollback**: remove the unintegrated model and export.
+
+---
+
+## WOVERLAY-4: Native Window command-palette popup
+
+**Specs**: `core-flows.md` Flows 1–3/5, `tech-plan.md` Native Interaction
+**Files**: `src/apprt/win32/{CommandPalette,App,Window,native}.zig`,
+`src/apprt/win32.zig`
+**Touch list**: popup class/ownership, native controls, ListView rows,
+keyboard/mouse filtering and dismissal, DPI/font/layout, hidden-HWND tests
+**Dependencies**: WOVERLAY-3
+**Effort**: large
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Register a palette host class and initialize ListView common controls.
+2. Add lazy Window-owned popup creation with Unicode EDIT, close BUTTON,
+   report ListView, query label, and description/empty STATIC.
+3. Add transactional partial-init unwind, subclass setup, and strict deinit.
+4. Populate native columns/items from the model using copied UTF-16 text.
+5. Handle EDIT changes, selection notifications, Enter, Escape, arrows,
+   Ctrl+P/N, Tab, close, and row activation without renderer key dispatch.
+6. Position over the invoking surface, clamp to monitor work area, apply system
+   fonts/colors, and process per-monitor DPI/settings.
+7. Dismiss on outside activation and owner hide/minimize without foreground
+   theft; restore only inside the owner foreground context.
+8. Add hidden popup hierarchy, input, filtering, activation, focus, DPI, and
+   teardown tests.
+
+**Acceptance criteria**:
+
+- [ ] Popup uses native accessible controls and real row/description text.
+- [ ] Query accepts Unicode/IME through the standard native message path.
+- [ ] Keyboard navigation wraps; Enter/mouse activate; Escape/close dismiss.
+- [ ] No-match state is explicit and Enter is a no-op.
+- [ ] Query resets and current data rebuilds on each show.
+- [ ] Outside/external focus and owner hide/minimize never reactivate Ghostty.
+- [ ] DPI/settings updates replace fonts without leaks or tiny controls.
+
+**Verification**:
+
+- `zig build test -Dtest-filter="Win32 command palette"`
+- `zig build test -Dtest-filter="Win32 native controls receive"`
+- `zig build`
+
+**Rollback**: unregister/remove the popup and Window field; retain pure model.
+
+---
+
+## WOVERLAY-5: Commands, jumps, exact targeting, and lifetime hardening
+
+**Specs**: all locked specs; especially `core-flows.md` Flows 1/3/4/8
+**Files**: `src/apprt/win32/{App,Window,Surface,CommandPalette}.zig`
+**Touch list**: support policy, config population, shortcuts, jump metadata,
+live address lookup, dispatch/focus/owner/config lifecycle, integration tests
+**Dependencies**: WOVERLAY-4
+**Effort**: large
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Add an exhaustive Win32 command-action support policy and filter dead rows.
+2. Collect current config commands, format action keys and shortcut labels, and
+   add live title/pwd jump commands across every Window/Tab/Surface.
+3. Capture the exact invoking Surface address on toggle.
+4. On selection, close first, clone regular actions into temporary ownership,
+   re-resolve the invoker/jump address, then dispatch/present with no post-call
+   access to possibly destroyed UI.
+5. Integrate owner close, tab/split removal, config replacement/reload, current
+   title/pwd, settings refresh, and focus restoration.
+6. Test unsupported filtering, custom/default/clear config, changed shortcuts,
+   cross-window jumps, stale addresses, invoker changes, and destructive close.
+
+**Acceptance criteria**:
+
+- [ ] Only currently performable Win32 actions are shown.
+- [ ] Default/custom/clear entries, descriptions, action text, and shortcuts
+      match the current config at every opening.
+- [ ] Jump rows reflect every live surface and current title/pwd.
+- [ ] Commands always target the invoking surface, not later active focus.
+- [ ] Stale invoker/jump addresses no-op without dereference.
+- [ ] Closing actions cannot cause use-after-free or post-dispatch access.
+- [ ] Normal terminal input latency/path remains unchanged.
+
+**Verification**:
+
+- All focused model/native/action/Window/Surface tests.
+- `zig build`
+- Offscreen integration smoke for exact target, jumps, and a closing action.
+
+**Rollback**: disable toggle routing and population while retaining tested UI.
+
+---
+
+## WOVERLAY-6: Regression gates and parity completion
+
+**Specs**: entire locked spec chain
+**Files**: tests, changed Win32 modules, specs, `PARITY.md`
+**Touch list**: failure-oriented coverage, formatting, shipped executable,
+full regressions, parity checklist, verification journal
+**Dependencies**: WOVERLAY-5
+**Effort**: medium
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Audit every acceptance and success criterion; add any missing regression.
+2. Run an offscreen shipped `ghostty-gui.exe` with a configured sequence/table,
+   Ctrl+Shift+P, Unicode filtering, keyboard/mouse action, split/tab independence,
+   config refresh, owner minimize/restore, jump, and clean close.
+3. Format changed Zig files and run diff/whitespace/status checks.
+4. Run focused tests, production build, compatibility build, and full suite.
+5. Check `Command palette and key-sequence overlays` in `PARITY.md` only after
+   every gate passes; do not check broader accessibility or later overlay work.
+6. Commit the completed goal under the user's explicit authorization.
+
+**Acceptance criteria**:
+
+- [ ] Failure-oriented tests cover prior unsupported/discarded behavior.
+- [ ] Offscreen smoke leaves no Ghostty process/window behind.
+- [ ] `zig fmt --check` and `git diff --check` are clean.
+- [ ] Production and runtime-none compatibility builds pass.
+- [ ] All focused tests and full `zig build test` pass.
+- [ ] Parity checklist reflects only verified completion.
+- [ ] All task changes are committed and not pushed.
+
+**Verification**:
+
+- Commands above, `git status --short`, process check, and explicit criterion
+  audit recorded under this ticket.
+
+**Rollback**: leave parity unchecked and report the first failed gate; revert to
+the earliest incomplete ticket boundary.
+
+## Quality Check
+
+- Every ticket references locked specs, exact files/touch list, dependencies,
+  detailed steps, concrete acceptance criteria, verification, and rollback.
+- Dependencies are linear and acyclic because App/Window/Surface/native class
+  ownership recurs across the feature; no unsafe parallel edits are declared.
+- The two large integration tickets isolate native popup mechanics from action
+  population/dispatch and each has its own hidden/integration verification gate.
