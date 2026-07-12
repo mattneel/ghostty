@@ -13,11 +13,14 @@ const button_id: u16 = 3000;
 const control_subclass_id: c.UINT_PTR = 1;
 
 const button_text = std.unicode.utf8ToUtf16LeStringLiteral("Read-only");
-const tooltip_text = std.unicode.utf8ToUtf16LeStringLiteral(
-    "This terminal is in read-only mode. You can still view, select, and " ++
-        "scroll through the content, but no input events will be sent to " ++
-        "the running application.",
-);
+const tooltip_text: [*:0]const u16 = tooltip: {
+    @setEvalBranchQuota(2_000);
+    break :tooltip std.unicode.utf8ToUtf16LeStringLiteral(
+        "This terminal is in read-only mode. You can still view, select, and " ++
+            "scroll through the content, but no input events will be sent to " ++
+            "the running application.",
+    );
+};
 
 pub const Callbacks = struct {
     userdata: *anyopaque,

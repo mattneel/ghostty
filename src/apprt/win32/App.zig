@@ -440,6 +440,14 @@ pub fn performAction(
             .app => return false,
             .surface => |surface| try surface.rt_surface.updateKeyTable(value),
         },
+        .readonly => switch (target) {
+            .app => return false,
+            .surface => |surface| return surface.rt_surface.setReadonly(value),
+        },
+        .show_child_exited => switch (target) {
+            .app => return false,
+            .surface => |surface| return try surface.rt_surface.showChildExited(value),
+        },
         .quit_timer => if (value == .start and self.windows.items.len == 0) {
             self.quit(false);
         },
@@ -459,7 +467,6 @@ pub fn performAction(
         .color_change,
         .command_finished,
         .progress_report,
-        .readonly,
         => {},
 
         // UI features that the native Windows runtime does not implement.
@@ -481,7 +488,6 @@ pub fn performAction(
         .undo,
         .redo,
         .check_for_updates,
-        .show_child_exited,
         .show_on_screen_keyboard,
         => {
             log.debug("Win32 runtime does not implement action={s}", .{@tagName(action)});
@@ -878,6 +884,66 @@ test "Win32 native controls receive translated characters without changing termi
     try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PACKET));
     try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PROCESSKEY));
     try testing.expect(shouldTranslateMessage(true, c.WM_CHAR, 'A'));
+}
+
+test "Win32 surface close requests queue one exact address" {
+    const testing = std.testing;
+    var message: c.MSG = undefined;
+    while (c.PeekMessageW(
+        &message,
+        null,
+        close_surface_message,
+        close_surface_message,
+        c.PM_REMOVE,
+    ) != 0) {}
+    defer while (c.PeekMessageW(
+        &message,
+        null,
+        close_surface_message,
+        close_surface_message,
+        c.PM_REMOVE,
+    ) != 0) {};
+
+    var app: App = undefined;
+    app.thread_id = c.GetCurrentThreadId();
+    var surface: Surface = undefined;
+    surface.closing = false;
+    surface.close_requested = false;
+
+    app.requestCloseSurface(&surface, false);
+    try testing.expect(surface.close_requested);
+    try testing.expect(c.PeekMessageW(
+        &message,
+        null,
+        close_surface_message,
+        close_surface_message,
+        c.PM_REMOVE,
+    ) != 0);
+    try testing.expectEqual(@as(c.HWND, null), message.hwnd);
+    try testing.expectEqual(close_surface_message, message.message);
+    try testing.expectEqual(@intFromPtr(&surface), message.wParam);
+    try testing.expectEqual(@as(c.LPARAM, 0), message.lParam);
+
+    app.requestCloseSurface(&surface, false);
+    try testing.expect(c.PeekMessageW(
+        &message,
+        null,
+        close_surface_message,
+        close_surface_message,
+        c.PM_REMOVE,
+    ) == 0);
+
+    surface.close_requested = false;
+    app.requestCloseSurface(&surface, true);
+    try testing.expect(c.PeekMessageW(
+        &message,
+        null,
+        close_surface_message,
+        close_surface_message,
+        c.PM_REMOVE,
+    ) != 0);
+    try testing.expectEqual(@intFromPtr(&surface), message.wParam);
+    try testing.expectEqual(@as(c.LPARAM, 1), message.lParam);
 }
 
 test "Win32 command palette omits unsupported runtime actions" {

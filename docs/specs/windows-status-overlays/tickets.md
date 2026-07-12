@@ -237,7 +237,7 @@ internal signature changes without affecting standalone status modules.
 
 ---
 
-## WSTATUS-5: Exact App/Surface routing, focus, and lifecycle integration
+## WSTATUS-5: Exact App/Surface routing, focus, and lifecycle integration ✅
 
 **Specs**: entire locked chain; especially `core-flows.md` Flows 1–6 and
 `tech-plan.md` Surface/App integration
@@ -272,14 +272,14 @@ host layout order, DPI/settings, parent messages, callbacks, fixtures/tests
 
 **Acceptance criteria**:
 
-- [ ] App targets return false; no action guesses the active Surface.
-- [ ] Read-only on/off UI is exact per split and core remains authoritative.
-- [ ] Badge disable restores renderer focus without PTY input or sibling toggle.
-- [ ] Runtime zero preserves core fallback; nonzero live exits return handled.
-- [ ] Close requests exact Surface with no confirmation and no UAF/double close.
-- [ ] State survives ancestor visibility changes but dies with its Surface.
-- [ ] DPI/settings/layout integrate with every existing surface chrome component.
-- [ ] Normal renderer input/wakeup latency paths are unchanged.
+- [x] App targets return false; no action guesses the active Surface.
+- [x] Read-only on/off UI is exact per split and core remains authoritative.
+- [x] Badge disable restores renderer focus without PTY input or sibling toggle.
+- [x] Runtime zero preserves core fallback; nonzero live exits return handled.
+- [x] Close requests exact Surface with no confirmation and no UAF/double close.
+- [x] State survives ancestor visibility changes but dies with its Surface.
+- [x] DPI/settings/layout integrate with every existing surface chrome component.
+- [x] Normal renderer input/wakeup latency paths are unchanged.
 
 **Verification**:
 
@@ -292,8 +292,27 @@ host layout order, DPI/settings, parent messages, callbacks, fixtures/tests
 - `zig build`
 - `zig fmt --check` on every changed Zig file and `git diff --check`
 
+All integration gates passed on 2026-07-12. The status fixture is a hidden,
+offscreen `WS_EX_TOOLWINDOW` and covers app-target rejection, exact Surface
+routing, read-only on/off state, zero-runtime fallback, installed nonzero exit
+state, combined search/read-only/key-state/child-exit layout, full renderer
+bounds, parent command/color routing, repeated Close suppression, ancestor
+hide/restore, settings refresh, and stale/closing rejection. A separate
+thread-message test verifies the exact queued Surface address, confirmation
+bit, and duplicate suppression. The broad Win32 test sweep, every focused
+input decoder test, the production build, formatting, and diff checks passed.
+
 **Rollback**: restore App unsupported/discarded cases and remove Surface-owned
 status fields while leaving the three standalone tested modules available.
+
+**Failure journal**:
+
+- Full Surface instantiation exposed the default Zig comptime branch limit in
+  the long UTF-16 tooltip literal. The literal now raises the quota only inside
+  its initializer; runtime behavior and text are unchanged.
+- The broad Win32 test sweep then instantiated the tooltip text self-test and
+  showed that the quota block inferred a pointer-to-array. Declaring the native
+  API's actual `[*:0]const u16` type restored `std.mem.span` compatibility.
 
 ---
 

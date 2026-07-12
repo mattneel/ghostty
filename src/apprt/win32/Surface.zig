@@ -17,6 +17,8 @@ const native = @import("native.zig");
 const NativeScrollbar = @import("Scrollbar.zig");
 const NativeSearchOverlay = @import("SearchOverlay.zig");
 const NativeKeyStateOverlay = @import("KeyStateOverlay.zig");
+const NativeReadonlyOverlay = @import("ReadonlyOverlay.zig");
+const NativeChildExitedOverlay = @import("ChildExitedOverlay.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -36,6 +38,8 @@ overlay_hwnd: c.HWND = null,
 scrollbar: NativeScrollbar = .{},
 search_overlay: NativeSearchOverlay = .{},
 key_state_overlay: NativeKeyStateOverlay = .{},
+readonly_overlay: NativeReadonlyOverlay = .{},
+child_exited_overlay: NativeChildExitedOverlay = .{},
 ref_count: usize = 1,
 ui_thread_id: c.DWORD,
 core_surface: CoreSurface = undefined,
@@ -86,6 +90,8 @@ pub fn init(
         .scrollbar = .{},
         .search_overlay = .{},
         .key_state_overlay = .{},
+        .readonly_overlay = .{},
+        .child_exited_overlay = .{},
         .cursor = cursor,
         .ui_thread_id = c.GetCurrentThreadId(),
     };
@@ -206,6 +212,27 @@ pub fn init(
     );
     errdefer self.key_state_overlay.deinit();
 
+    try self.readonly_overlay.init(
+        app.instance,
+        host_hwnd,
+        .{
+            .userdata = self,
+            .disable = readonlyDisable,
+        },
+    );
+    errdefer self.readonly_overlay.deinit();
+
+    try self.child_exited_overlay.init(
+        app.core_app.alloc,
+        app.instance,
+        host_hwnd,
+        .{
+            .userdata = self,
+            .close = childExitedClose,
+        },
+    );
+    errdefer self.child_exited_overlay.deinit();
+
     // CreateWindowEx starts hidden, while the renderer defaults to visible.
     // Synchronize that state before App presents the fully initialized window.
     self.layoutHost();
@@ -217,6 +244,8 @@ pub fn deinit(self: *Surface) void {
     self.closing = true;
 
     self.cancelClipboardOperations();
+    self.child_exited_overlay.deinit();
+    self.readonly_overlay.deinit();
     self.key_state_overlay.deinit();
     self.search_overlay.deinit();
     self.scrollbar.deinit();
@@ -499,14 +528,24 @@ fn layoutHost(self: *Surface) void {
     });
     const dpi = c.GetDpiForWindow(self.host_hwnd);
     self.scrollbar.layout(width, height, dpi);
+    const right_inset = self.scrollbar.gutterWidth(dpi);
+    self.child_exited_overlay.layout(width, height, dpi, right_inset);
+    const bottom_inset = self.child_exited_overlay.reservedBottomHeight(dpi);
     self.search_overlay.layout(
         width,
         height,
         dpi,
-        self.scrollbar.gutterWidth(dpi),
-        0,
+        right_inset,
+        bottom_inset,
     );
-    self.key_state_overlay.layout(width, height, dpi, 0);
+    self.readonly_overlay.layout(
+        width,
+        height,
+        dpi,
+        right_inset,
+        self.search_overlay.topRightReservedHeight(dpi),
+    );
+    self.key_state_overlay.layout(width, height, dpi, bottom_inset);
     self.layoutInactiveOverlay(0, 0, width, height, self.inactive_overlay_visible);
 }
 
@@ -593,6 +632,30 @@ pub fn updateKeyTable(self: *Surface, value: apprt.action.KeyTable) !void {
     self.layoutHost();
 }
 
+pub fn setReadonly(self: *Surface, value: apprt.action.Readonly) bool {
+    if (self.closing or self.host_hwnd == null or
+        c.IsWindow(self.host_hwnd) == 0 or
+        !self.readonly_overlay.initialized) return false;
+    self.readonly_overlay.set(value);
+    self.layoutHost();
+    return true;
+}
+
+pub fn showChildExited(
+    self: *Surface,
+    value: apprt.surface.Message.ChildExited,
+) !bool {
+    // A zero runtime is the launch-failure path. Core's terminal fallback has
+    // the attempted command and OS error, which this compact banner cannot
+    // faithfully replace.
+    if (value.runtime_ms == 0 or self.closing or self.host_hwnd == null or
+        c.IsWindow(self.host_hwnd) == 0 or
+        !self.child_exited_overlay.initialized) return false;
+    try self.child_exited_overlay.show(value);
+    self.layoutHost();
+    return true;
+}
+
 fn searchChanged(userdata: *anyopaque, text: []const u8) void {
     const self: *Surface = @ptrCast(@alignCast(userdata));
     _ = self.core_surface.performBindingAction(.{ .search = text }) catch |err| {
@@ -652,6 +715,26 @@ fn chromeFocusChanged(
 fn chromeLayoutChanged(userdata: *anyopaque) void {
     const self: *Surface = @ptrCast(@alignCast(userdata));
     self.layoutHost();
+}
+
+fn readonlyDisable(userdata: *anyopaque) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    if (!self.core_initialized or self.closing) return;
+    _ = self.window.selectSurface(self);
+    _ = self.core_surface.performBindingAction(.toggle_readonly) catch |err| {
+        log.warn("unable to disable read-only mode error={}", .{err});
+        self.focusTarget();
+        return;
+    };
+    if (!self.closing) self.focusTarget();
+}
+
+fn childExitedClose(userdata: *anyopaque) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    if (self.closing) return;
+    // Queue destruction out of the BUTTON notification stack. This must be
+    // the final operation: a later App turn may destroy `self`.
+    self.app.requestCloseSurface(self, false);
 }
 
 pub fn present(self: *Surface) void {
@@ -726,7 +809,23 @@ pub fn hostWindowProc(
             const control: usize = @bitCast(lparam);
             if (surface.scrollbar.handleScroll(wparam, control)) return 0;
         },
-        c.WM_CTLCOLORSTATIC => if (surface.key_state_overlay.handleColor(
+        c.WM_COMMAND => {
+            if (surface.readonly_overlay.handleCommand(wparam, lparam)) return 0;
+            if (surface.child_exited_overlay.handleCommand(wparam, lparam)) return 0;
+        },
+        c.WM_CTLCOLORSTATIC => {
+            if (surface.child_exited_overlay.handleColor(
+                message,
+                wparam,
+                lparam,
+            )) |result| return result;
+            if (surface.key_state_overlay.handleColor(
+                wparam,
+                lparam,
+            )) |result| return result;
+        },
+        c.WM_CTLCOLORBTN => if (surface.readonly_overlay.handleColor(
+            message,
             wparam,
             lparam,
         )) |result| return result,
@@ -1013,6 +1112,12 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
     self.key_state_overlay.updateDpi(dpi_y) catch |err| {
         log.warn("unable to update key-state font for DPI error={}", .{err});
     };
+    self.readonly_overlay.updateDpi(dpi_y) catch |err| {
+        log.warn("unable to update read-only font for DPI error={}", .{err});
+    };
+    self.child_exited_overlay.updateDpi(dpi_y) catch |err| {
+        log.warn("unable to update child-exit font for DPI error={}", .{err});
+    };
     self.layoutHost();
     const default_dpi: f32 = @floatFromInt(c.USER_DEFAULT_SCREEN_DPI);
     self.core_surface.contentScaleCallback(.{
@@ -1022,11 +1127,18 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
 }
 
 pub fn refreshSystemSettings(self: *Surface) void {
-    self.search_overlay.updateDpi(c.GetDpiForWindow(self.host_hwnd)) catch |err| {
+    const dpi = c.GetDpiForWindow(self.host_hwnd);
+    self.search_overlay.updateDpi(dpi) catch |err| {
         log.warn("unable to refresh native search font error={}", .{err});
     };
-    self.key_state_overlay.updateDpi(c.GetDpiForWindow(self.host_hwnd)) catch |err| {
+    self.key_state_overlay.updateDpi(dpi) catch |err| {
         log.warn("unable to refresh key-state font error={}", .{err});
+    };
+    self.readonly_overlay.updateDpi(dpi) catch |err| {
+        log.warn("unable to refresh read-only font error={}", .{err});
+    };
+    self.child_exited_overlay.updateDpi(dpi) catch |err| {
+        log.warn("unable to refresh child-exit font error={}", .{err});
     };
     self.layoutHost();
 }
@@ -1422,6 +1534,8 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.scrollbar = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
+    surface.readonly_overlay = .{};
+    surface.child_exited_overlay = .{};
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
@@ -1510,6 +1624,8 @@ test "Win32 surface host preserves renderer identity and child layout" {
     surface.scrollbar = .{};
     surface.search_overlay = .{};
     surface.key_state_overlay = .{};
+    surface.readonly_overlay = .{};
+    surface.child_exited_overlay = .{};
     surface.core_initialized = false;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
@@ -1590,6 +1706,326 @@ test "Win32 surface host preserves renderer identity and child layout" {
     ) != 0);
     try testing.expectEqual(@as(c.HWND, null), c.GetWindow(overlay, c.GW_HWNDPREV));
     try testing.expectEqual(overlay, c.GetWindow(renderer, c.GW_HWNDPREV));
+}
+
+test "Win32 surface status actions are exact and coordinate native chrome" {
+    const testing = std.testing;
+    const Test = struct {
+        readonly_disables: usize = 0,
+        child_closes: usize = 0,
+
+        fn readonlyDisableTest(userdata: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            self.readonly_disables += 1;
+        }
+
+        fn childExitedCloseTest(userdata: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            self.child_closes += 1;
+        }
+
+        fn search(_: *anyopaque, _: []const u8) void {}
+        fn navigate(_: *anyopaque, _: NativeSearchOverlay.Direction) void {}
+        fn end(_: *anyopaque) void {}
+        fn focusChanged(_: *anyopaque, _: bool, _: usize) void {}
+        fn layoutChanged(_: *anyopaque) void {}
+
+        fn parentWindowProc(
+            hwnd: c.HWND,
+            message: c.UINT,
+            wparam: c.WPARAM,
+            lparam: c.LPARAM,
+        ) callconv(.winapi) c.LRESULT {
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+
+        fn hostTestWindowProc(
+            hwnd: c.HWND,
+            message: c.UINT,
+            wparam: c.WPARAM,
+            lparam: c.LPARAM,
+        ) callconv(.winapi) c.LRESULT {
+            // The production WM_SHOWWINDOW path queries Window/Tab ownership,
+            // which this deliberately minimal Surface fixture does not own.
+            if (message == c.WM_SHOWWINDOW)
+                return c.DefWindowProcW(hwnd, message, wparam, lparam);
+            return hostWindowProc(hwnd, message, wparam, lparam);
+        }
+    };
+
+    var common_controls: c.INITCOMMONCONTROLSEX = .{
+        .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
+        .dwICC = c.ICC_STANDARD_CLASSES,
+    };
+    try testing.expect(c.InitCommonControlsEx(&common_controls) != 0);
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const parent_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySurfaceStatusParentTest",
+    );
+    const host_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySurfaceStatusHostTest",
+    );
+    const search_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySurfaceStatusSearchTest",
+    );
+    const parent_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = Test.parentWindowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = parent_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&parent_wc) != 0);
+    defer _ = c.UnregisterClassW(parent_class, instance);
+    const host_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = Test.hostTestWindowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = host_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&host_wc) != 0);
+    defer _ = c.UnregisterClassW(host_class, instance);
+    const search_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = NativeSearchOverlay.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = c.GetSysColorBrush(c.COLOR_WINDOW),
+        .lpszMenuName = null,
+        .lpszClassName = search_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&search_wc) != 0);
+    defer _ = c.UnregisterClassW(search_class, instance);
+
+    const parent = c.CreateWindowExW(
+        c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE,
+        parent_class,
+        null,
+        c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN,
+        -32_000,
+        -32_000,
+        440,
+        300,
+        null,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestWindowFailed;
+    defer _ = c.DestroyWindow(parent);
+
+    var surface: Surface = undefined;
+    surface.host_hwnd = null;
+    surface.hwnd = null;
+    surface.overlay_hwnd = null;
+    surface.scrollbar = .{};
+    surface.search_overlay = .{};
+    surface.key_state_overlay = .{};
+    surface.readonly_overlay = .{};
+    surface.child_exited_overlay = .{};
+    surface.core_initialized = false;
+    surface.closing = false;
+    surface.inactive_overlay_visible = false;
+
+    const host = c.CreateWindowExW(
+        0,
+        host_class,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPCHILDREN,
+        0,
+        0,
+        420,
+        260,
+        parent,
+        null,
+        instance,
+        &surface,
+    ) orelse return error.CreateTestHostFailed;
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const renderer = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE,
+        0,
+        0,
+        1,
+        1,
+        host,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestRendererFailed;
+    surface.hwnd = renderer;
+
+    var state: Test = .{};
+    try surface.search_overlay.init(
+        testing.allocator,
+        instance,
+        host,
+        search_class,
+        .{
+            .userdata = &state,
+            .search = Test.search,
+            .navigate = Test.navigate,
+            .end = Test.end,
+            .focus_changed = Test.focusChanged,
+            .layout_changed = Test.layoutChanged,
+        },
+    );
+    defer surface.search_overlay.deinit();
+    try surface.key_state_overlay.init(testing.allocator, instance, host);
+    defer surface.key_state_overlay.deinit();
+    try surface.readonly_overlay.init(instance, host, .{
+        .userdata = &state,
+        .disable = Test.readonlyDisableTest,
+    });
+    defer surface.readonly_overlay.deinit();
+    try surface.child_exited_overlay.init(testing.allocator, instance, host, .{
+        .userdata = &state,
+        .close = Test.childExitedCloseTest,
+    });
+    defer surface.child_exited_overlay.deinit();
+
+    _ = c.ShowWindow(parent, c.SW_SHOWNA);
+    surface.layoutHost();
+
+    var target_core: CoreSurface = undefined;
+    target_core.rt_surface = &surface;
+    var app: App = undefined;
+    try testing.expect(!try app.performAction(.app, .readonly, .on));
+    try testing.expect(!surface.readonly_overlay.isEnabled());
+    try testing.expect(try app.performAction(
+        .{ .surface = &target_core },
+        .readonly,
+        .on,
+    ));
+    try testing.expect(surface.readonly_overlay.isEnabled());
+    try testing.expect(c.IsWindowVisible(surface.readonly_overlay.button) != 0);
+
+    try testing.expect(!try app.performAction(.app, .show_child_exited, .{
+        .exit_code = 1,
+        .runtime_ms = 1,
+    }));
+    try testing.expect(!try app.performAction(
+        .{ .surface = &target_core },
+        .show_child_exited,
+        .{ .exit_code = 1, .runtime_ms = 0 },
+    ));
+    try testing.expect(!surface.child_exited_overlay.isVisible());
+    try testing.expect(try app.performAction(
+        .{ .surface = &target_core },
+        .show_child_exited,
+        .{ .exit_code = 7, .runtime_ms = 1250 },
+    ));
+    try testing.expect(surface.child_exited_overlay.isVisible());
+    try testing.expectEqual(
+        @as(u32, 7),
+        surface.child_exited_overlay.model.info.?.exit_code,
+    );
+
+    try surface.search_overlay.show("status");
+    try surface.key_state_overlay.keyTable(.{ .activate = "resize" });
+    surface.layoutHost();
+    var search_rect: c.RECT = undefined;
+    var readonly_rect: c.RECT = undefined;
+    var child_rect: c.RECT = undefined;
+    var key_rect: c.RECT = undefined;
+    try testing.expect(c.GetWindowRect(surface.search_overlay.hwnd, &search_rect) != 0);
+    try testing.expect(c.GetWindowRect(
+        surface.readonly_overlay.button,
+        &readonly_rect,
+    ) != 0);
+    try testing.expect(c.GetWindowRect(
+        surface.child_exited_overlay.message,
+        &child_rect,
+    ) != 0);
+    try testing.expect(c.GetWindowRect(surface.key_state_overlay.hwnd, &key_rect) != 0);
+    try testing.expect(readonly_rect.top >= search_rect.bottom);
+    try testing.expect(key_rect.bottom <= child_rect.top);
+
+    surface.search_overlay.corner = .bottom_right;
+    surface.layoutHost();
+    try testing.expect(c.GetWindowRect(surface.search_overlay.hwnd, &search_rect) != 0);
+    try testing.expect(c.GetWindowRect(
+        surface.child_exited_overlay.message,
+        &child_rect,
+    ) != 0);
+    try testing.expect(search_rect.bottom <= child_rect.top);
+
+    var renderer_rect: c.RECT = undefined;
+    try testing.expect(c.GetClientRect(renderer, &renderer_rect) != 0);
+    try testing.expectEqual(@as(c.LONG, 420), renderer_rect.right);
+    try testing.expectEqual(@as(c.LONG, 260), renderer_rect.bottom);
+
+    const dc = c.GetDC(host) orelse return error.GetTestDcFailed;
+    defer _ = c.ReleaseDC(host, dc);
+    try testing.expect(c.SendMessageW(
+        host,
+        c.WM_CTLCOLORBTN,
+        @intFromPtr(dc),
+        @bitCast(@intFromPtr(surface.readonly_overlay.button)),
+    ) != 0);
+    try testing.expect(c.SendMessageW(
+        host,
+        c.WM_CTLCOLORSTATIC,
+        @intFromPtr(dc),
+        @bitCast(@intFromPtr(surface.child_exited_overlay.message)),
+    ) != 0);
+
+    _ = c.SendMessageW(surface.readonly_overlay.button, c.BM_CLICK, 0, 0);
+    try testing.expectEqual(@as(usize, 1), state.readonly_disables);
+    _ = c.SendMessageW(surface.child_exited_overlay.close_button, c.BM_CLICK, 0, 0);
+    _ = c.SendMessageW(surface.child_exited_overlay.close_button, c.BM_CLICK, 0, 0);
+    try testing.expectEqual(@as(usize, 1), state.child_closes);
+
+    _ = c.ShowWindow(parent, c.SW_HIDE);
+    try testing.expect(c.IsWindowVisible(surface.readonly_overlay.button) == 0);
+    try testing.expect(surface.readonly_overlay.isEnabled());
+    try testing.expect(surface.child_exited_overlay.isVisible());
+    _ = c.ShowWindow(parent, c.SW_SHOWNA);
+    try testing.expect(c.IsWindowVisible(surface.readonly_overlay.button) != 0);
+
+    surface.refreshSystemSettings();
+    try testing.expect(surface.readonly_overlay.isEnabled());
+    try testing.expect(surface.child_exited_overlay.isVisible());
+
+    surface.closing = true;
+    try testing.expect(!try app.performAction(
+        .{ .surface = &target_core },
+        .readonly,
+        .off,
+    ));
+    try testing.expect(surface.readonly_overlay.isEnabled());
+    try testing.expect(!try app.performAction(
+        .{ .surface = &target_core },
+        .show_child_exited,
+        .{ .exit_code = 9, .runtime_ms = 2500 },
+    ));
+    try testing.expectEqual(
+        @as(u32, 7),
+        surface.child_exited_overlay.model.info.?.exit_code,
+    );
 }
 
 test "Win32 split Surface tree preserves stable ownership" {
