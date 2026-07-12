@@ -21,6 +21,7 @@ const NativeReadonlyOverlay = @import("ReadonlyOverlay.zig");
 const NativeChildExitedOverlay = @import("ChildExitedOverlay.zig");
 const NativeProgressOverlay = @import("ProgressOverlay.zig");
 const TitleState = @import("TitleState.zig");
+const TsfManager = @import("TsfManager.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -65,6 +66,7 @@ pressed_mouse_buttons: u8 = 0,
 renderer_recovery_started: bool = false,
 renderer_visible: bool = true,
 inactive_overlay_visible: bool = false,
+tsf_document: ?TsfManager.Document = null,
 
 const PendingClipboardRead = struct {
     request: apprt.ClipboardRequest,
@@ -257,6 +259,18 @@ pub fn init(
     // Synchronize that state before App presents the fully initialized window.
     self.layoutHost();
     self.setRendererVisible(false);
+
+    if (app.tsf.available()) {
+        self.tsf_document = TsfManager.Document.init(
+            app.core_app.alloc,
+            &app.tsf,
+            hwnd,
+            .{},
+        ) catch |err| tsf: {
+            log.warn("unable to initialize Surface text services error={}", .{err});
+            break :tsf null;
+        };
+    }
 }
 
 pub fn deinit(self: *Surface) void {
@@ -264,6 +278,8 @@ pub fn deinit(self: *Surface) void {
     self.closing = true;
 
     self.cancelClipboardOperations();
+    if (self.tsf_document) |*document| document.deinit();
+    self.tsf_document = null;
     // Pure split-tree ownership fixtures intentionally carry no live App/HWND
     // boundary. Only dereference App when native annotation can exist.
     if (self.overlay_hwnd != null or self.hwnd != null or self.host_hwnd != null) {

@@ -19,11 +19,21 @@ injected allocation failure without creating or activating any native window.
 
 ## WTSF-2: Manager and document lifecycle
 
-- [ ] Add Windows SDK/link declarations and App-owned thread manager.
-- [ ] Create one document/context/store per Surface and associate its renderer.
-- [ ] Make store lifetime COM-safe and Surface detachment idempotent.
-- [ ] Cover partial initialization, detach, and App shutdown order.
-- [ ] Pass hidden lifecycle tests and commit.
+- [x] Add Windows SDK/link declarations and App-owned thread manager.
+- [x] Create one document/context/store per Surface and associate its renderer.
+- [x] Make store lifetime COM-safe and Surface detachment idempotent.
+- [x] Cover partial initialization, detach, and App shutdown order.
+- [x] Pass hidden lifecycle tests and commit.
+
+Implemented on 2026-07-12. App activates one TSF thread manager inside its STA
+COM lifetime. Each live Surface now owns an independently refcounted ACP store,
+document manager, and pushed context associated with the renderer HWND. Teardown
+first clears composition and detaches all Surface callbacks, restores the prior
+HWND association, pops the context on its creating thread, releases document
+objects, and only then releases the owner reference. Partial initialization uses
+the same reverse-order unwind. Real COM tests activate/deactivate the manager and
+associate/repeatedly detach a hidden offscreen `WS_EX_NOACTIVATE` tool window
+while asserting that the user's foreground window never changes.
 
 ## WTSF-3: `ITextStoreACP` contract
 
