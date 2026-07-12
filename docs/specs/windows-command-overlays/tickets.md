@@ -123,7 +123,7 @@ All three gates passed on 2026-07-12 after the failure-journal fixes below.
 
 ---
 
-## WOVERLAY-3: Owned command-palette model
+## WOVERLAY-3: Owned command-palette model ✅
 
 **Specs**: `core-flows.md` Flows 1–4, `tech-plan.md` Data Model and
 `CommandPaletteModel`
@@ -148,17 +148,19 @@ sorting/filtering, selection, tests
 
 **Acceptance criteria**:
 
-- [ ] Model remains valid after every source command buffer is freed.
-- [ ] Unicode case-insensitive filtering and word-initial matching work.
-- [ ] Sorting puts `Foo:` before `Foo Bar:` and is deterministic for jumps.
-- [ ] Empty query exposes all entries; no-match selection is null.
-- [ ] Up/down movement wraps and never indexes an empty list.
-- [ ] Reset/deinit release all action and string memory.
+- [x] Model remains valid after every source command buffer is freed.
+- [x] Unicode case-insensitive filtering and word-initial matching work.
+- [x] Sorting puts `Foo:` before `Foo Bar:` and is deterministic for jumps.
+- [x] Empty query exposes all entries; no-match selection is null.
+- [x] Up/down movement wraps and never indexes an empty list.
+- [x] Reset/deinit release all action and string memory.
 
 **Verification**:
 
 - `zig build test -Dtest-filter=CommandPaletteModel`
 - `zig fmt` on touched Zig files
+
+Both gates passed on 2026-07-12.
 
 **Rollback**: remove the unintegrated model and export.
 
