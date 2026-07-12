@@ -18,6 +18,9 @@ pub const search_overlay_class_name = @import("std").unicode.utf8ToUtf16LeString
 pub const command_palette_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttyCommandPalette",
 );
+pub const title_editor_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttyTitleEditor",
+);
 pub const tab_content_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttyTabContent",
 );

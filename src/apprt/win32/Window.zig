@@ -12,6 +12,7 @@ const tab_model = @import("TabModel.zig");
 const control_font = @import("ControlFont.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
+const TitleEditor = @import("TitleEditor.zig");
 const KeyLabel = @import("KeyLabel.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
@@ -29,6 +30,7 @@ hwnd: c.HWND = null,
 tab_control: c.HWND = null,
 tab_font: control_font.Message = .{},
 command_palette: CommandPalette = .{},
+title_editor: TitleEditor = .{},
 tabs: Tabs = .{},
 closing: bool = false,
 tab_bar_visible: bool = false,
@@ -117,6 +119,16 @@ pub fn init(self: *Window, app: *App) !void {
             .activate = activateCommandPalette,
         },
     );
+    self.title_editor.init(
+        app.core_app.alloc,
+        app.instance,
+        hwnd,
+        native.title_editor_class_name,
+        .{
+            .userdata = self,
+            .commit = commitTitleEdit,
+        },
+    );
 }
 
 pub fn deinit(self: *Window) void {
@@ -124,6 +136,7 @@ pub fn deinit(self: *Window) void {
     self.closing = true;
 
     self.drag_tab = null;
+    self.title_editor.deinit();
     self.command_palette.deinit();
     if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
         _ = c.RemoveWindowSubclass(
@@ -360,6 +373,11 @@ pub fn closeTargets(
 pub fn destroySurface(self: *Window, surface: *Surface) void {
     const tab = self.findTab(surface) orelse return;
     if (tab.count() > 1) {
+        if (self.title_editor.currentTarget()) |target| switch (target) {
+            .surface => |address| if (address == @intFromPtr(surface))
+                self.title_editor.ownerHidden(),
+            .tab => {},
+        };
         surface.setRendererVisible(false);
         const successor = tab.removeSurface(surface) catch |err| {
             // The surface remains valid and registered if immutable tree
@@ -378,6 +396,12 @@ pub fn destroySurface(self: *Window, surface: *Surface) void {
 }
 
 fn destroyTab(self: *Window, tab: *Tab) void {
+    if (self.title_editor.currentTarget()) |target| switch (target) {
+        .surface => |address| if (tab.surfaceByAddress(address) != null)
+            self.title_editor.ownerHidden(),
+        .tab => |address| if (address == @intFromPtr(tab))
+            self.title_editor.ownerHidden(),
+    };
     const index = self.tabs.indexOf(tab).?;
     const previous = self.tabs.active();
     if (previous == tab) tab.setParentVisible(false);
@@ -469,6 +493,7 @@ pub fn setTabTitle(
 }
 
 pub fn refreshConfiguration(self: *Window) void {
+    self.title_editor.ownerHidden();
     self.command_palette.ownerHidden();
     self.refreshTabBarVisibility();
     self.rebuildControlItems();
@@ -491,11 +516,56 @@ pub fn present(self: *Window) void {
 
 pub fn toggleCommandPalette(self: *Window, source: *Surface) !void {
     if (self.findTab(source) == null) return error.SurfaceNotInWindow;
+    self.title_editor.ownerHidden();
     _ = self.selectSurface(source);
     var anchor: c.RECT = undefined;
     if (c.GetWindowRect(source.host_hwnd, &anchor) == 0)
         return error.GetCommandPaletteAnchorFailed;
     try self.command_palette.toggle(@intFromPtr(source), anchor);
+}
+
+pub fn promptTitle(
+    self: *Window,
+    source: *Surface,
+    kind: apprt.action.PromptTitle,
+) !bool {
+    const tab = self.findTab(source) orelse return false;
+    const target: TitleEditor.Target = switch (kind) {
+        .surface => .{ .surface = @intFromPtr(source) },
+        .tab => .{ .tab = @intFromPtr(tab) },
+    };
+    const initial = switch (kind) {
+        .surface => source.titleOverride() orelse "",
+        .tab => tab.titleOverride() orelse "",
+    };
+    var anchor: c.RECT = undefined;
+    if (c.GetWindowRect(source.host_hwnd, &anchor) == 0)
+        return error.GetTitleEditorAnchorFailed;
+    self.command_palette.ownerHidden();
+    try self.title_editor.show(target, initial, anchor);
+    return true;
+}
+
+fn commitTitleEdit(
+    userdata: *anyopaque,
+    target: TitleEditor.Target,
+    text: []const u8,
+) void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    switch (target) {
+        .surface => |address| {
+            const surface = self.surfaceByAddress(address) orelse return;
+            surface.setTitleOverride(if (text.len == 0) null else text) catch |err| {
+                log.warn("unable to set surface title override error={}", .{err});
+            };
+        },
+        .tab => |address| {
+            const tab = self.tabByAddress(address) orelse return;
+            tab.setTitleOverride(text) catch |err| {
+                log.warn("unable to set tab title override error={}", .{err});
+            };
+        },
+    }
 }
 
 fn populateCommandPalette(
@@ -825,6 +895,7 @@ fn insertControlItem(self: *Window, index: usize, tab: *Tab) !void {
 }
 
 fn updateControlItem(self: *Window, index: usize, tab: *Tab) void {
+    if (self.tab_control == null) return;
     const alloc = self.app.core_app.alloc;
     const utf16 = allocTabTitleUtf16(alloc, tab) catch |err| {
         log.warn("unable to encode native tab title error={}", .{err});
@@ -869,6 +940,7 @@ fn rebuildControlItems(self: *Window) void {
 }
 
 fn updateWindowTitle(self: *Window) void {
+    if (self.hwnd == null) return;
     const title = if (self.tabs.active()) |tab| tab.effectiveTitle() else "Ghostty";
     const utf16 = std.unicode.utf8ToUtf16LeAllocZ(
         self.app.core_app.alloc,
@@ -1056,6 +1128,7 @@ pub fn windowProc(
         },
         c.WM_SIZE => {
             if (wparam == c.SIZE_MINIMIZED) {
+                window.title_editor.ownerHidden();
                 window.command_palette.ownerHidden();
                 for (window.tabs.slice()) |tab| {
                     tab.setParentVisible(false);
@@ -1067,7 +1140,10 @@ pub fn windowProc(
             return 0;
         },
         c.WM_SHOWWINDOW => {
-            if (wparam == 0) window.command_palette.ownerHidden();
+            if (wparam == 0) {
+                window.title_editor.ownerHidden();
+                window.command_palette.ownerHidden();
+            }
             window.updateSurfaceVisibilityForParent(
                 wparam != 0 and c.IsIconic(hwnd) == 0,
             );
@@ -1123,6 +1199,7 @@ pub fn windowProc(
                 log.warn("unable to refresh tab font for settings change error={}", .{err});
             };
             for (window.tabs.slice()) |tab| tab.refreshSystemSettings();
+            window.title_editor.refreshSystemSettings();
             window.command_palette.refreshSystemSettings();
             window.layout();
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1241,6 +1318,69 @@ fn signedHighWord(value: c.LPARAM) i16 {
 fn win32Extent(value: u32) c.LONG {
     const maximum: u32 = std.math.maxInt(c.LONG) - 65_536;
     return @intCast(@min(value, maximum));
+}
+
+test "Win32 title editor commit re-resolves exact live surface and tab" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var app: App = undefined;
+    var window: Window = .{ .app = &app };
+    const surface = try alloc.create(Surface);
+    surface.* = undefined;
+    surface.app = &app;
+    surface.window = &window;
+    surface.host_hwnd = null;
+    surface.hwnd = null;
+    surface.overlay_hwnd = null;
+    surface.scrollbar = .{};
+    surface.search_overlay = .{};
+    surface.key_state_overlay = .{};
+    surface.readonly_overlay = .{};
+    surface.child_exited_overlay = .{};
+    surface.ref_count = 1;
+    surface.ui_thread_id = c.GetCurrentThreadId();
+    surface.core_initialized = false;
+    surface.closing = false;
+    surface.inactive_overlay_visible = false;
+    surface.title_state = .init(alloc);
+    surface.pending_clipboard_read = null;
+    surface.pending_clipboard_write = null;
+
+    var tree = try Surface.Tree.init(alloc, surface);
+    surface.unref(alloc);
+    var tab: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .tree = tree,
+        .active_surface = surface,
+        .initialized = true,
+    };
+    tree = .empty;
+    _ = try window.tabs.insert(alloc, 0, &tab, false);
+    defer {
+        _ = window.tabs.remove(&tab);
+        window.tabs.deinit(alloc);
+        tab.deinit();
+    }
+
+    commitTitleEdit(
+        &window,
+        .{ .surface = @intFromPtr(surface) },
+        "surface 日本語",
+    );
+    try testing.expectEqualStrings("surface 日本語", surface.titleOverride().?);
+    commitTitleEdit(&window, .{ .surface = 1 }, "stale");
+    try testing.expectEqualStrings("surface 日本語", surface.titleOverride().?);
+    commitTitleEdit(&window, .{ .surface = @intFromPtr(surface) }, "");
+    try testing.expectEqual(@as(?[:0]const u8, null), surface.titleOverride());
+
+    commitTitleEdit(&window, .{ .tab = @intFromPtr(&tab) }, "tab");
+    try testing.expectEqualStrings("tab", tab.titleOverride().?);
+    commitTitleEdit(&window, .{ .tab = 1 }, "stale");
+    try testing.expectEqualStrings("tab", tab.titleOverride().?);
+    commitTitleEdit(&window, .{ .tab = @intFromPtr(&tab) }, "");
+    try testing.expectEqual(@as(?[:0]const u8, null), tab.titleOverride());
 }
 
 test "Win32 tab container keeps stable nested split children visible" {

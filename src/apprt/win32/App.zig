@@ -15,6 +15,7 @@ const Tab = @import("Tab.zig");
 const Window = @import("Window.zig");
 const SearchOverlay = @import("SearchOverlay.zig");
 const CommandPalette = @import("CommandPalette.zig");
+const TitleEditor = @import("TitleEditor.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -34,6 +35,7 @@ tab_content_class_registered: bool = false,
 surface_host_class_registered: bool = false,
 search_overlay_class_registered: bool = false,
 command_palette_class_registered: bool = false,
+title_editor_class_registered: bool = false,
 split_overlay_class_registered: bool = false,
 surface_class_registered: bool = false,
 com_initialized: bool = false,
@@ -105,6 +107,14 @@ pub fn terminate(self: *App) void {
             log.warn("unable to unregister Win32 split overlay class error={d}", .{c.GetLastError()});
         }
         self.split_overlay_class_registered = false;
+    }
+    if (self.title_editor_class_registered) {
+        if (c.UnregisterClassW(native.title_editor_class_name, self.instance) == 0) {
+            log.warn("unable to unregister Win32 title-editor class error={d}", .{
+                c.GetLastError(),
+            });
+        }
+        self.title_editor_class_registered = false;
     }
     if (self.command_palette_class_registered) {
         if (c.UnregisterClassW(native.command_palette_class_name, self.instance) == 0) {
@@ -332,6 +342,13 @@ pub fn performAction(
                 return try surface.window.setTabTitle(surface, value.title);
             },
         },
+        .prompt_title => switch (target) {
+            .app => return false,
+            .surface => {
+                const surface = self.exactTargetSurface(target) orelse return false;
+                return try surface.window.promptTitle(surface, value);
+            },
+        },
         .mouse_shape => {
             const surface = self.targetSurface(target) orelse return false;
             surface.setMouseShape(value);
@@ -494,7 +511,6 @@ pub fn performAction(
         .show_gtk_inspector,
         .render_inspector,
         .desktop_notification,
-        .prompt_title,
         .mouse_over_link,
         .secure_input,
         .undo,
@@ -621,8 +637,6 @@ pub fn commandPaletteActionSupported(action: input.Binding.Action) bool {
         .reset_window_size,
         .inspector,
         .show_gtk_inspector,
-        .prompt_surface_title,
-        .prompt_tab_title,
         .toggle_secure_input,
         .show_on_screen_keyboard,
         .check_for_updates,
@@ -846,6 +860,28 @@ fn registerWindowClass(self: *App) !void {
         self.command_palette_class_registered = false;
     }
 
+    const title_editor_class: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = c.CS_HREDRAW | c.CS_VREDRAW,
+        .lpfnWndProc = TitleEditor.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = self.instance,
+        .hIcon = null,
+        .hCursor = arrow_cursor,
+        .hbrBackground = c.GetSysColorBrush(c.COLOR_WINDOW),
+        .lpszMenuName = null,
+        .lpszClassName = native.title_editor_class_name,
+        .hIconSm = null,
+    };
+    if (c.RegisterClassExW(&title_editor_class) == 0)
+        return error.RegisterTitleEditorClassFailed;
+    self.title_editor_class_registered = true;
+    errdefer {
+        _ = c.UnregisterClassW(native.title_editor_class_name, self.instance);
+        self.title_editor_class_registered = false;
+    }
+
     const split_overlay_class: c.WNDCLASSEXW = .{
         .cbSize = @sizeOf(c.WNDCLASSEXW),
         .style = 0,
@@ -978,10 +1014,11 @@ test "Win32 command palette omits unsupported runtime actions" {
     try testing.expect(commandPaletteActionSupported(.open_config));
     try testing.expect(commandPaletteActionSupported(.toggle_readonly));
     try testing.expect(commandPaletteActionSupported(.{ .set_tab_title = "build" }));
+    try testing.expect(commandPaletteActionSupported(.prompt_surface_title));
+    try testing.expect(commandPaletteActionSupported(.prompt_tab_title));
     try testing.expect(!commandPaletteActionSupported(.toggle_command_palette));
     try testing.expect(!commandPaletteActionSupported(.{ .goto_window = .next }));
     try testing.expect(!commandPaletteActionSupported(.{ .inspector = .toggle }));
-    try testing.expect(!commandPaletteActionSupported(.prompt_surface_title));
     try testing.expect(!commandPaletteActionSupported(.undo));
 }
 

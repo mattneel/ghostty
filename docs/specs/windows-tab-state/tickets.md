@@ -138,7 +138,7 @@ owned raw/surface/tab state and final split-tree teardown.
 
 ---
 
-## WTAB-3: Native modeless surface/tab title editor
+## WTAB-3: Native modeless surface/tab title editor ✅
 
 **Specs**: `core-flows.md` Flow 3/8, `tech-plan.md` `TitleEditor.zig`
 **Files**: `src/apprt/win32/TitleEditor.zig`, native registration/export,
@@ -166,12 +166,12 @@ commit/cancel callbacks, keyboard/focus policy, DPI/settings, teardown
 
 **Acceptance criteria**:
 
-- [ ] Editor never retains an object pointer or borrowed input text.
-- [ ] OK targets only the original exact live identity; stale target is a no-op.
-- [ ] Cancel/owner hide/teardown never mutate titles or steal foreground focus.
-- [ ] All controls expose real Unicode text and keyboard navigation.
-- [ ] Metrics/fonts scale and replace cleanly across DPI/settings changes.
-- [ ] Partial init and callback-time destruction leave no HWND/font/userdata.
+- [x] Editor never retains an object pointer or borrowed input text.
+- [x] OK targets only the original exact live identity; stale target is a no-op.
+- [x] Cancel/owner hide/teardown never mutate titles or steal foreground focus.
+- [x] All controls expose real Unicode text and keyboard navigation.
+- [x] Metrics/fonts scale and replace cleanly across DPI/settings changes.
+- [x] Partial init and callback-time destruction leave no HWND/font/userdata.
 
 **Verification**:
 
@@ -180,8 +180,31 @@ commit/cancel callbacks, keyboard/focus policy, DPI/settings, teardown
 - `zig fmt --check src/apprt/win32/TitleEditor.zig src/apprt/win32.zig`
 - `git diff --check`
 
-**Rollback**: unregister/remove the unintegrated standalone editor; retain owned
-title state and exact set actions.
+All gates passed on 2026-07-12. The Window-owned editor stores only an integer
+Surface/Tab target, presents native Unicode STATIC/EDIT/BUTTON controls, limits
+input explicitly, and passes borrowed stack text to a callback that re-resolves
+the exact live target before copying. Empty commits clear the selected
+override, whitespace is retained, and stale addresses no-op. Prompt actions are
+exact-surface only and are now available through configured command-palette
+entries.
+
+Hidden offscreen tests cover surface/tab and stale identities, Unicode, empty
+and whitespace values, OK/Enter, Cancel/Escape, owner hide, 96/192 DPI font
+replacement, invalid-class unwind, and callback-time component destruction.
+The broad hidden `Win32` sweep, command-palette regression, production build,
+formatting, and diff checks passed. No test activated a foreground window.
+
+**Rollback**: restore prompt actions to unsupported, remove the complete
+Window-owned editor field/class/callback chain, and retain owned title state and
+exact set actions.
+
+**Failure journal**:
+
+- The first exact-commit integration fixture intentionally had no native Window
+  HWND and exposed that `updateWindowTitle` lacked a null-HWND teardown guard.
+  The resulting test-only invalid allocator dereference was fixed by returning
+  before title encoding when no HWND exists, matching the existing tab-control
+  guard and hardening real teardown callbacks.
 
 ---
 
