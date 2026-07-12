@@ -118,7 +118,7 @@ exit model.
 
 ---
 
-## WSTATUS-3: Native child-exit banner and exact Close notification
+## WSTATUS-3: Native child-exit banner and exact Close notification ✅
 
 **Specs**: `core-flows.md` Flows 3–4/5–6,
 `tech-plan.md` `ChildExitedOverlay.zig`
@@ -149,12 +149,12 @@ layout, reserved inset, close callback, hidden-HWND tests
 
 **Acceptance criteria**:
 
-- [ ] Success and failure messages use exact model text in a real STATIC.
-- [ ] Failure severity is visible in text and high-contrast-safe system colors.
-- [ ] Close dispatches exactly once and survives callback-time owner teardown.
-- [ ] Reserved bottom height is zero when hidden and exact when visible.
-- [ ] Scrollbar gutter and tiny panes cannot produce negative/out-of-host rects.
-- [ ] Partial init and repeated teardown leak no native or model state.
+- [x] Success and failure messages use exact model text in a real STATIC.
+- [x] Failure severity is visible in text and high-contrast-safe system colors.
+- [x] Close dispatches exactly once and survives callback-time owner teardown.
+- [x] Reserved bottom height is zero when hidden and exact when visible.
+- [x] Scrollbar gutter and tiny panes cannot produce negative/out-of-host rects.
+- [x] Partial init and repeated teardown leak no native or model state.
 
 **Verification**:
 
@@ -163,7 +163,17 @@ layout, reserved inset, close callback, hidden-HWND tests
 - `zig fmt --check src/apprt/win32/ChildExitedOverlay.zig src/apprt/win32.zig`
 - `git diff --check`
 
+All four gates passed on 2026-07-12. Hidden native tests cover success,
+ordinary failure, NTSTATUS text, INFO/HIGHLIGHT brushes, BM_CLICK, 96/192 DPI,
+right gutter, tiny panes, callback-time destruction, and invalid-parent unwind.
+
 **Rollback**: remove the unintegrated banner/export; retain prior tested modules.
+
+**Failure journal**:
+
+- The first focused compile rejected a test-local `controls` variable because
+  it shadowed the component's `controls()` helper. Renamed it to
+  `common_controls`; no lifetime or runtime behavior changed.
 
 ---
 
