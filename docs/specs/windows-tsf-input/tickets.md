@@ -3,11 +3,19 @@
 
 ## WTSF-1: UTF-16 ACP model
 
-- [ ] Add allocator-backed buffer, selection, and composition state.
-- [ ] Implement surrogate-safe query, replace, and insert transitions.
-- [ ] Produce explicit preedit, commit, cancel, and idle outcomes.
-- [ ] Cover surrogate pairs, combining marks, ACP `-1`, and truncation.
-- [ ] Pass focused pure tests and commit.
+- [x] Add allocator-backed buffer, selection, and composition state.
+- [x] Implement surrogate-safe query, replace, and insert transitions.
+- [x] Produce explicit preedit, commit, cancel, and idle outcomes.
+- [x] Cover surrogate pairs, combining marks, ACP `-1`, and truncation.
+- [x] Pass focused pure tests and commit.
+
+Implemented on 2026-07-12. `TsfModel` owns only copied UTF-16 and ACP-local
+selection/composition ranges. Replacements allocate before mutation, reject
+malformed UTF-16 and surrogate-splitting ranges, adjust the active composition,
+and collapse selection to the accepted insertion end. Focused pure tests cover
+snapshot selection, truncating and query-only reads, insertion queries,
+replace/delete, non-BMP and combining text, commit-once, cancellation, and an
+injected allocation failure without creating or activating any native window.
 
 ## WTSF-2: Manager and document lifecycle
 
