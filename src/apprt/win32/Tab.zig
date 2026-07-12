@@ -335,6 +335,7 @@ pub fn removeSurface(self: *Tab, surface: *Surface) !*Surface {
 
     var replacement = try self.tree.remove(alloc, handle);
     self.active_surface = next_surface;
+    self.window.surfaceWillDestroy(surface);
     self.replaceTree(&replacement);
     self.layout();
     return next_surface;

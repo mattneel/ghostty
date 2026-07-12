@@ -10,6 +10,7 @@ const Surface = @import("Surface.zig");
 const Tab = @import("Tab.zig");
 const tab_model = @import("TabModel.zig");
 const control_font = @import("ControlFont.zig");
+const FocusModel = @import("FocusModel.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const TitleEditor = @import("TitleEditor.zig");
@@ -35,6 +36,7 @@ command_palette: CommandPalette = .{},
 title_editor: TitleEditor = .{},
 tab_overview: TabOverview = .{},
 tabs: Tabs = .{},
+focus_model: FocusModel = .{},
 closing: bool = false,
 tab_bar_visible: bool = false,
 drag_tab: ?*Tab = null,
@@ -151,6 +153,8 @@ pub fn deinit(self: *Window) void {
     if (self.closing) return;
     self.closing = true;
 
+    self.applyFocusTransition(self.focus_model.reconcile(false, null));
+
     self.drag_tab = null;
     self.tab_overview.deinit();
     self.title_editor.deinit();
@@ -256,6 +260,98 @@ pub fn isRendererHwnd(self: *const Window, hwnd: c.HWND) bool {
         if (tab.isRendererHwnd(hwnd)) return true;
     }
     return false;
+}
+
+fn surfaceForHwnd(self: *const Window, hwnd: c.HWND) ?*Surface {
+    if (hwnd == null or c.IsWindow(hwnd) == 0) return null;
+    for (self.tabs.slice()) |tab| {
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| {
+            if (entry.view.containsHwnd(hwnd)) return entry.view;
+        }
+    }
+    return null;
+}
+
+fn focusOwnerEligible(self: *const Window) bool {
+    if (self.hwnd == null or c.IsWindow(self.hwnd) == 0) return false;
+    return (FocusModel.OwnerState{
+        .visible = c.IsWindowVisible(self.hwnd) != 0,
+        .minimized = c.IsIconic(self.hwnd) != 0,
+        .foreground = c.GetForegroundWindow() == self.hwnd,
+        .closing = self.closing,
+    }).eligible();
+}
+
+pub fn canFocusSurface(self: *const Window, surface: *const Surface) bool {
+    if (!self.focusOwnerEligible()) return false;
+    const tab = self.findTab(surface) orelse return false;
+    return self.tabs.active() == tab and
+        tab.activeSurface() == surface and
+        tab.isSurfaceStructurallyVisible(surface);
+}
+
+/// Reconcile focus reported by any renderer or focusable native child. The
+/// caller supplies the destination of a focus loss so internal moves remain a
+/// single logical focus interval.
+pub fn nativeFocusChanged(
+    self: *Window,
+    surface: *Surface,
+    focused: bool,
+    destination: c.HWND,
+) void {
+    if (self.closing or surface.closing or self.findTab(surface) == null) return;
+
+    const native_surface = if (focused) surface else self.surfaceForHwnd(destination);
+    if (native_surface) |target| self.surfaceFocused(target);
+    const address = if (native_surface) |target| @intFromPtr(target) else null;
+    self.applyFocusTransition(self.focus_model.reconcile(
+        self.focusOwnerEligible(),
+        address,
+    ));
+}
+
+fn reconcileOwnerFocus(self: *Window, eligible: bool) void {
+    const native_surface = if (eligible) self.surfaceForHwnd(c.GetFocus()) else null;
+    self.applyFocusTransition(self.focus_model.reconcile(
+        eligible and self.focusOwnerEligible(),
+        if (native_surface) |surface| @intFromPtr(surface) else null,
+    ));
+}
+
+pub fn surfaceWillDestroy(self: *Window, surface: *Surface) void {
+    if (self.focus_model.focused() != @intFromPtr(surface)) return;
+    self.applyFocusTransition(self.focus_model.reconcile(
+        self.focusOwnerEligible(),
+        null,
+    ));
+}
+
+fn applyFocusTransition(
+    self: *Window,
+    transition: FocusModel.Transition,
+) void {
+    if (transition.blur) |address| {
+        if (self.surfaceByAddress(address)) |surface| {
+            if (surface.core_initialized and !surface.closing) {
+                surface.core_surface.focusCallback(false) catch |err|
+                    log.warn("focus callback failed error={}", .{err});
+            }
+        }
+    }
+    if (transition.focus) |address| {
+        if (self.surfaceByAddress(address)) |surface| {
+            if (surface.core_initialized and !surface.closing and
+                self.canFocusSurface(surface))
+            {
+                surface.core_surface.focusCallback(true) catch |err| {
+                    log.warn("focus callback failed error={}", .{err});
+                    return;
+                };
+                surface.app.core_app.focusSurface(&surface.core_surface);
+            }
+        }
+    }
 }
 
 pub fn tabByAddress(self: *const Window, address: usize) ?*Tab {
@@ -424,6 +520,8 @@ fn destroyTab(self: *Window, tab: *Tab) void {
     const index = self.tabs.indexOf(tab).?;
     const previous = self.tabs.active();
     if (previous == tab) tab.setParentVisible(false);
+    var surface_it = tab.tree.iterator();
+    while (surface_it.next()) |entry| self.surfaceWillDestroy(entry.view);
 
     _ = self.tabs.remove(tab);
     if (self.tab_control != null) {
@@ -867,7 +965,7 @@ pub fn surfaceHovered(self: *Window, surface: *Surface) void {
 
 pub fn focusActive(self: *Window) void {
     const surface = self.activeSurface() orelse return;
-    if (c.IsWindowVisible(self.hwnd) != 0) surface.focusTarget();
+    if (self.canFocusSurface(surface)) surface.focusTarget();
 }
 
 fn updateTabFont(self: *Window, dpi_: c.UINT) !void {
@@ -1245,6 +1343,7 @@ pub fn windowProc(
         },
         c.WM_SIZE => {
             if (wparam == c.SIZE_MINIMIZED) {
+                window.reconcileOwnerFocus(false);
                 window.tab_overview.ownerHidden();
                 window.title_editor.ownerHidden();
                 window.command_palette.ownerHidden();
@@ -1259,6 +1358,7 @@ pub fn windowProc(
         },
         c.WM_SHOWWINDOW => {
             if (wparam == 0) {
+                window.reconcileOwnerFocus(false);
                 window.tab_overview.ownerHidden();
                 window.title_editor.ownerHidden();
                 window.command_palette.ownerHidden();
@@ -1331,6 +1431,12 @@ pub fn windowProc(
         c.WM_SETFOCUS => {
             window.focusActive();
             return 0;
+        },
+        c.WM_ACTIVATE => {
+            const active = @as(u16, @truncate(wparam)) != c.WA_INACTIVE;
+            window.reconcileOwnerFocus(active);
+            if (active) window.focusActive();
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_ACTIVATEAPP => {
             window.app.core_app.focusEvent(wparam != 0);

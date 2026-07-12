@@ -519,7 +519,8 @@ pub fn requestRender(self: *Surface) void {
 }
 
 pub fn focusTarget(self: *Surface) void {
-    if (self.host_hwnd == null or c.IsWindowVisible(self.host_hwnd) == 0) return;
+    if (self.host_hwnd == null or c.IsWindowVisible(self.host_hwnd) == 0 or
+        !self.window.canFocusSurface(self)) return;
     if (self.search_overlay.focusPreferred()) return;
     if (self.hwnd != null) _ = c.SetFocus(self.hwnd);
 }
@@ -744,13 +745,11 @@ fn chromeFocusChanged(
 ) void {
     const self: *Surface = @ptrCast(@alignCast(userdata));
     if (!self.core_initialized or self.closing) return;
-    if (!focused and self.containsHwndAddress(destination)) return;
-    if (focused) self.window.surfaceFocused(self);
-    self.core_surface.focusCallback(focused) catch |err| {
-        log.warn("chrome focus callback failed error={}", .{err});
-        return;
-    };
-    if (focused) self.app.core_app.focusSurface(&self.core_surface);
+    self.window.nativeFocusChanged(
+        self,
+        focused,
+        if (destination == 0) null else @ptrFromInt(destination),
+    );
 }
 
 fn chromeLayoutChanged(userdata: *anyopaque) void {
@@ -959,15 +958,12 @@ pub fn windowProc(
             }
             if (surface.core_initialized) {
                 const focused = message == c.WM_SETFOCUS;
-                if (focused) {
-                    surface.search_overlay.surfaceFocused();
-                    surface.window.surfaceFocused(surface);
-                }
-                if (focused or !surface.containsHwndAddress(wparam)) {
-                    surface.core_surface.focusCallback(focused) catch |err|
-                        log.warn("focus callback failed error={}", .{err});
-                    if (focused) surface.app.core_app.focusSurface(&surface.core_surface);
-                }
+                if (focused) surface.search_overlay.surfaceFocused();
+                surface.window.nativeFocusChanged(
+                    surface,
+                    focused,
+                    @ptrFromInt(wparam),
+                );
             }
             return 0;
         },

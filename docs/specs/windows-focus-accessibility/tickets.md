@@ -3,11 +3,19 @@
 
 ## WFA-1: Focus model and owner gating
 
-- [ ] Add pure stable-identity transition model and exhaustive table tests.
-- [ ] Centralize Surface/native-child focus reporting through Window.
-- [ ] Gate `focusActive` against foreground, visibility, iconic, and structural state.
-- [ ] Reconcile activation, show/hide, minimize/restore, and destruction.
-- [ ] Pass focused focus/input/tab/split regressions and commit.
+- [x] Add pure stable-identity transition model and exhaustive table tests.
+- [x] Centralize Surface/native-child focus reporting through Window.
+- [x] Gate `focusActive` against foreground, visibility, iconic, and structural state.
+- [x] Reconcile activation, show/hide, minimize/restore, and destruction.
+- [x] Pass focused focus/input/tab/split regressions and commit.
+
+Implemented on 2026-07-12. `FocusModel` owns only integer Surface identities and
+emits ordered, deduplicated blur/focus transitions. Renderer, search, and
+scrollbar focus now cross one Window seam; owner activation, hide, minimize,
+Surface removal, Tab removal, and Window teardown reconcile the same state.
+`focusActive` and `Surface.focusTarget` reject non-foreground, hidden, iconic,
+inactive, or structurally occluded targets. The pure model, broad hidden Win32,
+input, split, and Tab filters passed without launching or activating Ghostty.
 
 ## WFA-2: Exact popup focus restoration
 
@@ -37,4 +45,3 @@
 - [ ] Run focused, compatibility, production, full-suite, formatting, diff, and process gates.
 - [ ] Mark specs verified and check only `Correct focus and accessibility hierarchy`.
 - [ ] Commit locally; do not push.
-
