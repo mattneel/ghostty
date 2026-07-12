@@ -65,7 +65,7 @@ state and fixed-writer failure propagation.
 
 ---
 
-## WSTATUS-2: Native read-only indicator and disable action
+## WSTATUS-2: Native read-only indicator and disable action ✅
 
 **Specs**: `core-flows.md` Flows 1–2/5–6,
 `tech-plan.md` `ReadonlyOverlay.zig`
@@ -94,13 +94,13 @@ colors, DPI/top-right layout, callback, hidden-HWND tests
 
 **Acceptance criteria**:
 
-- [ ] Read-only state shows exactly one native accessible button per Surface.
-- [ ] Repeated on/off notifications are idempotent and preserve callback state.
-- [ ] Tooltip explains permitted local behavior and blocked application input.
-- [ ] Button invocation dispatches once, never activates the owner, and permits
+- [x] Read-only state shows exactly one native accessible button per Surface.
+- [x] Repeated on/off notifications are idempotent and preserve callback state.
+- [x] Tooltip explains permitted local behavior and blocked application input.
+- [x] Button invocation dispatches once, never activates the owner, and permits
       callback-time teardown without post-callback access.
-- [ ] All metrics/font geometry scale at 100% and 200% DPI.
-- [ ] Every tooltip tool, subclass, HWND, font, and userdata path is released.
+- [x] All metrics/font geometry scale at 100% and 200% DPI.
+- [x] Every tooltip tool, subclass, HWND, font, and userdata path is released.
 
 **Verification**:
 
@@ -108,6 +108,10 @@ colors, DPI/top-right layout, callback, hidden-HWND tests
 - `zig build test -Dtest-filter="Win32 control message font"`
 - `zig fmt --check src/apprt/win32/ReadonlyOverlay.zig src/apprt/win32.zig`
 - `git diff --check`
+
+All four gates passed on 2026-07-12. Hidden native tests also cover invalid
+parent initialization unwind, undersized layout, repeated state, BM_CLICK,
+`MA_NOACTIVATE`, and callback-time component destruction.
 
 **Rollback**: remove the unintegrated native component/export; retain the pure
 exit model.
