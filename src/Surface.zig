@@ -982,6 +982,18 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             );
         },
 
+        .set_tab_title => |*v| {
+            // The ptrCast gets sliceTo to retain the sentinel type. The termio
+            // stream handler guarantees a trailing zero in this fixed buffer.
+            const slice = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(v)), 0);
+            log.debug("changing tab title \"{s}\"", .{slice});
+            _ = try self.rt_app.performAction(
+                .{ .surface = self },
+                .set_tab_title,
+                .{ .title = slice },
+            );
+        },
+
         .report_title => |style| report_title: {
             if (!self.config.title_report) {
                 log.info("report_title requested, but disabled via config", .{});

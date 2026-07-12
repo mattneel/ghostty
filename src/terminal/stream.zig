@@ -127,6 +127,9 @@ pub const Action = union(Key) {
     kitty_color_report: kitty.color.OSC,
     color_operation: ColorOperation,
     semantic_prompt: SemanticPrompt,
+    /// A frontend-owned tab title. This is intentionally distinct from the
+    /// terminal window title because it must not affect title-report queries.
+    tab_title: WindowTitle,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -226,6 +229,7 @@ pub const Action = union(Key) {
             "kitty_color_report",
             "color_operation",
             "semantic_prompt",
+            "tab_title",
         },
     );
 
@@ -2364,9 +2368,13 @@ pub fn Stream(comptime H: type) type {
                     self.handler.vt(.progress_report, v);
                 },
 
+                .conemu_change_tab_title => |v| switch (v) {
+                    .reset => self.handler.vt(.tab_title, .{ .title = "" }),
+                    .value => |title| self.handler.vt(.tab_title, .{ .title = title }),
+                },
+
                 .conemu_sleep,
                 .conemu_show_message_box,
-                .conemu_change_tab_title,
                 .conemu_wait_input,
                 .conemu_guimacro,
                 .conemu_comment,
@@ -3328,6 +3336,67 @@ test "stream: change window title with invalid utf-8" {
         s.nextSlice("\x1b]2;abc\xc0\x1b\\");
         try testing.expect(!s.handler.seen);
     }
+}
+
+test "stream: ConEmu OSC 9;3 emits tab title and reset" {
+    const H = struct {
+        buf: [32]u8 = undefined,
+        len: usize = 0,
+        calls: usize = 0,
+
+        pub fn vt(
+            self: *@This(),
+            comptime action: Action.Tag,
+            value: Action.Value(action),
+        ) void {
+            switch (action) {
+                .tab_title => {
+                    self.len = value.title.len;
+                    @memcpy(self.buf[0..self.len], value.title);
+                    self.calls += 1;
+                },
+                else => {},
+            }
+        }
+    };
+
+    var s: Stream(H) = .init(.{});
+    s.nextSlice("\x1b]9;3;foo bar\x1b\\");
+    try testing.expectEqual(@as(usize, 1), s.handler.calls);
+    try testing.expectEqualStrings("foo bar", s.handler.buf[0..s.handler.len]);
+
+    s.nextSlice("\x1b]9;3;build 日本語\x1b\\");
+    try testing.expectEqual(@as(usize, 2), s.handler.calls);
+    try testing.expectEqualStrings("build 日本語", s.handler.buf[0..s.handler.len]);
+
+    s.nextSlice("\x1b]9;3;\x1b\\");
+    try testing.expectEqual(@as(usize, 3), s.handler.calls);
+    try testing.expectEqualStrings("", s.handler.buf[0..s.handler.len]);
+}
+
+test "stream: ConEmu OSC 9;3 preserves whitespace-only title" {
+    const H = struct {
+        buf: [8]u8 = undefined,
+        len: usize = 0,
+
+        pub fn vt(
+            self: *@This(),
+            comptime action: Action.Tag,
+            value: Action.Value(action),
+        ) void {
+            switch (action) {
+                .tab_title => {
+                    self.len = value.title.len;
+                    @memcpy(self.buf[0..self.len], value.title);
+                },
+                else => {},
+            }
+        }
+    };
+
+    var s: Stream(H) = .init(.{});
+    s.nextSlice("\x1b]9;3;   \x1b\\");
+    try testing.expectEqualStrings("   ", s.handler.buf[0..s.handler.len]);
 }
 
 test "stream: insert characters" {

@@ -16,6 +16,7 @@ pub const KeyStateModel = @import("win32/KeyStateModel.zig");
 pub const KeyStateOverlay = @import("win32/KeyStateOverlay.zig");
 pub const CommandPaletteModel = @import("win32/CommandPaletteModel.zig");
 pub const CommandPalette = @import("win32/CommandPalette.zig");
+pub const TitleState = @import("win32/TitleState.zig");
 pub const ChildExitedModel = @import("win32/ChildExitedModel.zig");
 pub const ReadonlyOverlay = @import("win32/ReadonlyOverlay.zig");
 pub const ChildExitedOverlay = @import("win32/ChildExitedOverlay.zig");

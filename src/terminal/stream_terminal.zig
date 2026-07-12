@@ -308,6 +308,7 @@ pub const Handler = struct {
             // Have no terminal-modifying effect
             .show_desktop_notification,
             .progress_report,
+            .tab_title,
             .title_push,
             .title_pop,
             => {},

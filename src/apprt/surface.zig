@@ -22,6 +22,10 @@ pub const Message = union(enum) {
     /// of any length
     set_title: [256]u8,
 
+    /// Set the frontend-owned title of the tab containing this surface.
+    /// Like set_title, the buffer is copied into the app-thread mailbox.
+    set_tab_title: [256]u8,
+
     /// Report the window title back to the terminal
     report_title: ReportTitleStyle,
 

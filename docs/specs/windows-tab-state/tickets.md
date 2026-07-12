@@ -1,0 +1,390 @@
+<!-- status: locked; execution autonomous (2026-07-12) -->
+# Tickets: Native Windows Tab State and Overview
+
+Tickets are intentionally detailed because borrowed title memory, modeless
+popup identity, native control lifetime, timers, and destructive tab callbacks
+make partial implementations unsafe. Verification remains non-interactive.
+
+## Execution Order
+
+`WTAB-1 → WTAB-2 → WTAB-3 → WTAB-4 → WTAB-5 → WTAB-6 → WTAB-7`
+
+The pure/native components have separate review boundaries, but production
+Window/Surface integration remains sequential so every intermediate commit owns
+complete initialization and teardown.
+
+---
+
+## WTAB-1: Owned title state and OSC 9;3 dispatch ✅
+
+**Specs**: `epic-brief.md` title goals/definitions, `core-flows.md` Flows 1–2,
+`tech-plan.md` `TitleState.zig` and title API contract
+**Files**: `src/apprt/win32/TitleState.zig`, `src/apprt/win32.zig`,
+`src/terminal/stream.zig`, focused stream tests
+**Touch list**: raw/surface title ownership, transactional replacement,
+precedence, ConEmu tab-title dispatch/reset, module export
+**Dependencies**: none
+**Effort**: medium
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Add allocator-owned raw and optional surface-override title state with
+   transactional replace/clear/deinit and distinct raw/effective accessors.
+2. Preserve intentional whitespace and define blank override clearing exactly as
+   the locked API contract.
+3. Add allocator-failure, borrowed-buffer, precedence, replacement, and teardown
+   unit tests.
+4. Dispatch parsed `conemu_change_tab_title` as existing `.set_tab_title`,
+   preserving empty reset, and remove it from the unimplemented group.
+5. Add focused stream tests for Unicode set and empty reset.
+6. Export modules, format, run focused tests, and commit before native use.
+
+**Acceptance criteria**:
+
+- [x] No borrowed title slice survives the action/OSC callback.
+- [x] Failed replacement preserves the prior raw/override state.
+- [x] Surface override takes precedence without changing raw title reporting.
+- [x] Empty override clears; whitespace remains byte-exact.
+- [x] OSC 9;3 set/reset uses the shared action pipeline on all runtimes.
+- [x] Pure/stream tests pass without leaks.
+
+**Verification**:
+
+- `zig build test -Dtest-filter=TitleState`
+- targeted OSC 9;3/stream test filter chosen from implemented test name
+- `zig fmt --check src/apprt/win32/TitleState.zig src/terminal/stream.zig src/apprt/win32.zig`
+- `git diff --check`
+
+All focused gates passed on 2026-07-12. `TitleState` tests cover borrowed-input
+poisoning, raw/override precedence, empty and whitespace semantics,
+transactional allocator failures, replacement, idempotent clearing, and
+repeated teardown. OSC 9;3 parser/stream tests cover Unicode-capable copied
+dispatch, reset, and whitespace-only titles. The internal stream action is
+appended without renumbering existing tags, and the termio bridge copies into
+the app-thread Surface mailbox before invoking the existing apprt action.
+
+**Rollback**: remove the unintegrated model/export and restore OSC 9;3 to the
+unimplemented group.
+
+**Failure journal**:
+
+- The first focused compile rejected a test-local `raw` variable because it
+  shadowed the model's `raw()` accessor. Renaming the fixture to `raw_input`
+  satisfied the project rule; no model behavior changed.
+
+---
+
+## WTAB-2: Tab override ownership and unified title consumers
+
+**Specs**: `core-flows.md` Flows 1–2/7, `tech-plan.md` existing-file changes
+and effective-title API contract
+**Files**: `src/apprt/win32/{Surface,Tab,Window,App}.zig`, focused tab/window
+tests and reference fixtures
+**Touch list**: Surface raw/override integration, Tab override, exact action
+routing, tab/window/palette/clipboard titles, active split and lifecycle refresh
+**Dependencies**: WTAB-1
+**Effort**: medium-large
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Replace/adapt Surface `title_text` with `TitleState`; keep `getTitle()` raw and
+   add explicit effective presentation access.
+2. Add allocator-owned transactional Tab override and the locked precedence,
+   including existing zoom decoration at presentation time.
+3. Route `.set_title` and `.set_tab_title` only for exact Surface targets; reject
+   app/stale/no-containing-tab targets without mutation.
+4. Update native tab items, selected window caption, command-palette tab/split
+   rows, and copy-title-to-clipboard to use the correct unified title helper.
+5. Refresh consumers on raw/override/active-split/tab move/select/config changes.
+6. Update all fixtures and cover allocation failure, split locality, override
+   survival, clear/whitespace, raw title report, app rejection, stale targets,
+   zoom decoration, and teardown.
+
+**Acceptance criteria**:
+
+- [ ] Tab override survives active split changes and remains exact to one Tab.
+- [ ] Surface override is exact to one Surface and raw title remains reportable.
+- [ ] Every presentation consumer follows the same precedence.
+- [ ] App/stale targets return false and never fall back to selected Surface.
+- [ ] Replacement/unwind/deinit leak no title allocation.
+- [ ] Existing native tab, window title, and command-palette tests stay green.
+
+**Verification**:
+
+- `zig build test -Dtest-filter="Win32 title"`
+- `zig build test -Dtest-filter="Win32 tab"`
+- `zig build test -Dtest-filter="Win32 command palette"`
+- `zig build test -Dtest-filter="Win32 split"`
+- `zig fmt --check` on changed Zig files and `git diff --check`
+
+**Rollback**: restore prior raw title storage/consumers and unsupported
+`set_tab_title` case while retaining the standalone model/OSC tests.
+
+---
+
+## WTAB-3: Native modeless surface/tab title editor
+
+**Specs**: `core-flows.md` Flow 3/8, `tech-plan.md` `TitleEditor.zig`
+**Files**: `src/apprt/win32/TitleEditor.zig`, native registration/export,
+standalone hidden tests
+**Touch list**: popup class, Unicode label/edit/buttons, exact target value,
+commit/cancel callbacks, keyboard/focus policy, DPI/settings, teardown
+**Dependencies**: WTAB-2
+**Effort**: medium-large
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Build a Window-owned modeless native editor that stores only copied text and
+   exact integer Surface/Tab identity.
+2. Implement transactional initialization, Unicode text exchange, blank clear,
+   whitespace preservation, OK/Cancel, Enter/Escape, native tab navigation,
+   and callback-as-final lifetime rules.
+3. Apply system message font/colors and clamped 96–300% DPI layout.
+4. Implement explicit dismissal reasons for user cancel, owner hide/minimize,
+   replacement, and teardown; restore renderer focus only for safe user paths.
+5. Add hidden offscreen tests for both target kinds, Unicode, text semantics,
+   direct messages, stale target response, owner state, DPI/settings, failure
+   unwind, callback-time destruction, and repeated teardown.
+6. Export/register the standalone component and run focused gates.
+
+**Acceptance criteria**:
+
+- [ ] Editor never retains an object pointer or borrowed input text.
+- [ ] OK targets only the original exact live identity; stale target is a no-op.
+- [ ] Cancel/owner hide/teardown never mutate titles or steal foreground focus.
+- [ ] All controls expose real Unicode text and keyboard navigation.
+- [ ] Metrics/fonts scale and replace cleanly across DPI/settings changes.
+- [ ] Partial init and callback-time destruction leave no HWND/font/userdata.
+
+**Verification**:
+
+- `zig build test -Dtest-filter="Win32 title editor"`
+- `zig build test -Dtest-filter="Win32 control message font"`
+- `zig fmt --check src/apprt/win32/TitleEditor.zig src/apprt/win32.zig`
+- `git diff --check`
+
+**Rollback**: unregister/remove the unintegrated standalone editor; retain owned
+title state and exact set actions.
+
+---
+
+## WTAB-4: Progress model and native Surface progress overlay
+
+**Specs**: `core-flows.md` Flow 4/8, `tech-plan.md` progress modules/mapping
+**Files**: `src/apprt/win32/{ProgressModel,ProgressOverlay}.zig`, exports,
+standalone pure/hidden tests
+**Touch list**: transition model, clamp/retention, native progress control,
+marquee/state messages, 15-second generation timer, layout, teardown
+**Dependencies**: WTAB-3 (native component conventions locked)
+**Effort**: medium-large
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Implement the exhaustive pure progress transition model and optional overview
+   summary with no native dependencies.
+2. Add a hidden native progress child with exact message ordering for normal,
+   error, paused, determinate, and marquee states.
+3. Add an idempotent 15-second UI-thread expiry timer guarded by generation;
+   stop it before removal, replacement, or component teardown.
+4. Implement top/scrollbar-aware clamped layout without reserving renderer/grid
+   space, plus settings/DPI/native-state reapplication.
+5. Add pure transition-table tests and hidden tests for every mapping, repeated
+   reports, stale expiry, independent Surface instances, disabled/hidden state,
+   owner hide/restore, tiny panes, invalid parent, and callback-time teardown.
+6. Export the standalone modules and run focused gates.
+
+**Acceptance criteria**:
+
+- [ ] Every locked report mapping produces the expected visible/native state.
+- [ ] Values clamp to 0–100; pause without value retains prior position.
+- [ ] Remove/config disable and current-generation expiry hide and clear state.
+- [ ] Stale timer callbacks cannot hide newer state or touch destroyed hosts.
+- [ ] Renderer bounds/grid dimensions are unchanged.
+- [ ] Native controls/timers leak no handles or callbacks.
+
+**Verification**:
+
+- `zig build test -Dtest-filter=ProgressModel`
+- `zig build test -Dtest-filter="Win32 progress overlay"`
+- `zig fmt --check src/apprt/win32/ProgressModel.zig src/apprt/win32/ProgressOverlay.zig src/apprt/win32.zig`
+- `git diff --check`
+
+**Rollback**: remove standalone progress modules/export; no production routing
+has changed yet.
+
+---
+
+## WTAB-5: Pure tab overview snapshot and native popup
+
+**Specs**: `core-flows.md` Flows 5–6, `tech-plan.md` overview modules and safety
+diagram
+**Files**: `src/apprt/win32/{TabOverviewModel,TabOverview}.zig`, exports/native
+registration, pure/hidden tests
+**Touch list**: copied ordered entries, Unicode filter/selection, ListView/editor/
+buttons, exact callbacks, keyboard/focus, DPI/settings, lifecycle
+**Dependencies**: WTAB-4
+**Effort**: large
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Implement a transactional copied snapshot model with stable Tab addresses,
+   ordered filter indices, active/default selection, exact selection
+   preservation, Unicode title/location matching, and allocation-failure tests.
+2. Build the Window-owned native overview using EDIT, SysListView32, STATIC,
+   and New Tab/Close Tab/Close buttons with system text/font/colors.
+3. Populate Title/Location rows from model indices and expose active/progress
+   state textually where present.
+4. Implement query, navigation, Enter/double-click activation, Delete/Ctrl+W
+   close, Ctrl+T create, Escape dismiss, and native Tab traversal.
+5. Store/dispatch exact addresses only; callbacks that queue destructive work are
+   final, and stale address resolution refreshes/no-ops.
+6. Add hidden tests for Unicode/order/filter/selection, duplicate titles, live
+   rebuild/reorder/removal, zero matches, commands, popup exclusion hooks,
+   owner hide/minimize, 96/192 DPI, settings, init unwind, callback destruction,
+   and repeated teardown.
+
+**Acceptance criteria**:
+
+- [ ] Snapshot owns all displayed data and preserves current Window tab order.
+- [ ] Filtering never changes base order or mistakes duplicate titles.
+- [ ] Selection and callbacks are address-based, not filtered-index based.
+- [ ] Every required keyboard/mouse-equivalent command dispatches once.
+- [ ] Empty results remain accessible and New Tab/Close popup work.
+- [ ] Native resources and copied model allocations are fully released.
+
+**Verification**:
+
+- `zig build test -Dtest-filter=TabOverviewModel`
+- `zig build test -Dtest-filter="Win32 tab overview"`
+- `zig build test -Dtest-filter="Win32 control message font"`
+- `zig fmt --check src/apprt/win32/TabOverviewModel.zig src/apprt/win32/TabOverview.zig src/apprt/win32.zig`
+- `git diff --check`
+
+**Rollback**: unregister/remove unintegrated overview components while retaining
+prior title/progress work.
+
+---
+
+## WTAB-6: Exact Window/Surface integration and lifecycle
+
+**Specs**: entire locked chain, especially `core-flows.md` Flows 3–8 and
+`tech-plan.md` existing-file changes
+**Files**: `src/apprt/win32/{App,Window,Tab,Surface}.zig`, component modules,
+native exports/registration, integration fixtures/tests
+**Touch list**: fields/init/unwind/deinit, exact actions, prompt callbacks,
+progress config/timer/layout, overview snapshot/actions/refresh, popup exclusion,
+DPI/settings/owner state, queued close/focus
+**Dependencies**: WTAB-5
+**Effort**: large (one ownership boundary; do not split into invalid commits)
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Add zero-initialized Window editor/overview and Surface progress fields to
+   production and every reference fixture; initialize/unwind/deinit in strict
+   reverse ownership order.
+2. Route `.prompt_title`, `.progress_report`, and `.toggle_tab_overview` only for
+   exact Surface targets; remove all now-implemented actions from unsupported or
+   discarded buckets and update command-palette support policy.
+3. Implement exact prompt commits, safe focus restoration, mutual popup
+   exclusion, and owner hide/minimize/restore handling.
+4. Build overview snapshots from live ordered Tabs/effective titles/location/
+   progress, and implement exact select/create/queued close callbacks.
+5. Integrate per-Surface progress config gating, 15-second expiry, layout,
+   visibility, DPI/settings, and teardown with scrollbar/search/status/key chrome.
+6. Add idempotent title/overview refresh at every locked mutation seam.
+7. Add failure-oriented integration tests for app targets, split-local state,
+   stale prompt/overview identities, duplicates/reorder, progress independence,
+   config reload, timer replacement, popup exclusion, exact queued close,
+   inactive tabs/zoom, owner state, DPI/settings, init failure, and final unref.
+8. Run broad Win32/title/tab/window/split/input gates and production build.
+
+**Acceptance criteria**:
+
+- [ ] App targets return false; no action guesses active Surface/Tab.
+- [ ] Prompts, progress, and overview target exact live ownership only.
+- [ ] Command palette/editor/overview visibility and focus are mutually safe.
+- [ ] Progress remains per split and never alters renderer input/wakeup/grid paths.
+- [ ] Overview remains correct through insert/remove/move/select/title/pwd/progress.
+- [ ] Exact destructive operations dispatch once with no post-dispatch access.
+- [ ] Owner/DPI/settings/teardown paths leave no stale timer/HWND/font/model state.
+- [ ] Existing Win32 input, renderer, tab, split, and status behavior remains green.
+
+**Verification**:
+
+- focused filters for Windows title/editor/progress/overview
+- `zig build test -Dtest-filter="Win32 tab"`
+- `zig build test -Dtest-filter="Win32 split"`
+- `zig build test -Dtest-filter="Win32 input"`
+- `zig build test -Dtest-filter="Win32 command palette"`
+- `zig build`
+- `zig fmt --check` on every changed Zig file and `git diff --check`
+
+**Rollback**: restore unsupported/discarded App cases and remove complete
+Window/Surface-owned component fields together; do not leave partial init state.
+
+---
+
+## WTAB-7: Regression gates and parity completion
+
+**Specs**: entire locked spec chain
+**Files**: tests, changed modules, specs, `PARITY.md`
+**Touch list**: criterion audit, hidden native lifecycle matrix, formatting,
+builds, full regression, parity checklist, verification/failure journal
+**Dependencies**: WTAB-6
+**Effort**: medium
+**Parallel group**: none
+
+**Implementation steps**:
+
+1. Audit every brief success criterion and ticket acceptance item; add the
+   smallest missing pure/hidden regression before claiming completion.
+2. Run a fully hidden native matrix for title set/reset/prompt, raw/effective
+   consumers, progress states/expiry, overview filter/activate/new/close, split/
+   tab mutation, popup exclusion, DPI/settings, owner hide/restore, and repeated
+   teardown. Do not manipulate the foreground desktop.
+3. Run formatting/diff/status and process/window-resource audits.
+4. Run all focused tests, `zig build`, `zig build -Dapp-runtime=none`, and full
+   `zig build test`; desktop-sensitive existing tests may use bounded semantic
+   retry but may not activate or manipulate the user's windows.
+5. Check only `Tab titles, progress state and tab overview` in `PARITY.md` after
+   every gate succeeds; leave taskbar progress/accessibility items unchecked.
+6. Mark specs/tickets implemented and verified, commit locally under the user's
+   standing authorization, and do not push.
+
+**Acceptance criteria**:
+
+- [ ] Failure-oriented regressions cover borrowed memory, allocation failure,
+      stale identity, timer generation, exact destructive action, and teardown.
+- [ ] Hidden native matrix leaves no HWND/font/timer/process/model state behind.
+- [ ] No verification moves cursor, injects global input, steals focus, calls a
+      foreground-window API, or opens a visible Ghostty app window.
+- [ ] `zig fmt --check` and `git diff --check` are clean.
+- [ ] Production and runtime-none compatibility builds pass.
+- [ ] All focused tests and full `zig build test` pass.
+- [ ] Parity/spec state reflects only verified completion.
+- [ ] All task changes are committed locally and nothing is pushed.
+
+**Verification**:
+
+- Commands above plus `git status --short`, process audit, and explicit
+  success-criterion record under this ticket.
+
+**Rollback**: leave parity unchecked and report the first failed gate; revert to
+the earliest incomplete ticket boundary without disturbing completed tickets.
+
+## Quality Check
+
+- Every ticket references locked specs, exact files/touch list, dependencies,
+  implementation steps, acceptance criteria, verification, and rollback.
+- Dependencies are explicit and acyclic; native conventions are established
+  before integrated ownership fields.
+- Shared OSC dispatch, pure models, standalone controls, integration, and final
+  regression each have independent review boundaries.
+- Red-team risks appear in failure-oriented acceptance or verification cases.
+- All tests are compatible with the user actively operating the same desktop.
