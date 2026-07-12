@@ -12,6 +12,7 @@ const tab_model = @import("TabModel.zig");
 const control_font = @import("ControlFont.zig");
 const FocusModel = @import("FocusModel.zig");
 const FocusRestore = @import("FocusRestore.zig");
+const Accessibility = @import("Accessibility.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const TitleEditor = @import("TitleEditor.zig");
@@ -28,6 +29,7 @@ const tabs_subclass_id: c.UINT_PTR = 1;
 const tcn_selchange: c.UINT = @bitCast(@as(c.INT, -551));
 
 const Tabs = tab_model.Model(*Tab);
+const AccessibilityEvent = enum { none, name, reorder, selection, state };
 
 app: *App,
 hwnd: c.HWND = null,
@@ -151,6 +153,7 @@ pub fn init(self: *Window, app: *App) !void {
             .restore_focus = restorePopupFocus,
         },
     );
+    self.refreshAccessibility(.none);
 }
 
 pub fn deinit(self: *Window) void {
@@ -163,6 +166,8 @@ pub fn deinit(self: *Window) void {
     self.tab_overview.deinit();
     self.title_editor.deinit();
     self.command_palette.deinit();
+    self.app.accessibility.clear(self.tab_control);
+    self.app.accessibility.clear(self.hwnd);
     if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
         _ = c.RemoveWindowSubclass(
             self.tab_control,
@@ -233,6 +238,7 @@ pub fn newTab(
 
     self.refreshTabBarVisibility();
     self.activateChange(previous, tab, true);
+    self.refreshAccessibility(.reorder);
     return tab.activeSurface();
 }
 
@@ -293,6 +299,144 @@ pub fn canFocusSurface(self: *const Window, surface: *const Surface) bool {
     return self.tabs.active() == tab and
         tab.activeSurface() == surface and
         tab.isSurfaceStructurallyVisible(surface);
+}
+
+fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
+    if (!self.app.accessibility.available() or self.hwnd == null or
+        c.IsWindow(self.hwnd) == 0) return;
+    const alloc = self.app.core_app.alloc;
+    self.app.accessibility.setDescription(
+        alloc,
+        self.hwnd,
+        "Ghostty terminal window",
+    ) catch |err| log.warn("unable to annotate terminal window error={}", .{err});
+    self.app.accessibility.setName(
+        alloc,
+        self.tab_control,
+        "Terminal tabs",
+    ) catch |err| log.warn("unable to name terminal tabs error={}", .{err});
+    self.app.accessibility.setDescription(
+        alloc,
+        self.tab_control,
+        "Selects the active terminal tab",
+    ) catch |err| log.warn("unable to describe terminal tabs error={}", .{err});
+
+    for (self.tabs.slice(), 0..) |tab, tab_index| {
+        const tab_name = Accessibility.tabName(
+            alloc,
+            tab_index,
+            self.tabs.count(),
+            tab.effectiveTitle(),
+        ) catch |err| {
+            log.warn("unable to allocate accessible tab name error={}", .{err});
+            continue;
+        };
+        defer alloc.free(tab_name);
+        self.app.accessibility.setName(alloc, tab.hwnd, tab_name) catch |err|
+            log.warn("unable to name terminal tab error={}", .{err});
+        self.app.accessibility.setRole(tab.hwnd, c.ROLE_SYSTEM_GROUPING) catch |err|
+            log.warn("unable to set terminal tab role error={}", .{err});
+        const tab_selected = self.tabs.active() == tab;
+        self.app.accessibility.setState(
+            tab.hwnd,
+            Accessibility.tabState(tab_selected),
+        ) catch |err|
+            log.warn("unable to set terminal tab state error={}", .{err});
+
+        const pane_count = tab.count();
+        var pane_index: usize = 0;
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| : (pane_index += 1) {
+            const surface = entry.view;
+            const title = tab.effectiveTitleForSurface(surface);
+            const pane_name = Accessibility.paneName(
+                alloc,
+                pane_index,
+                pane_count,
+                title,
+            ) catch |err| {
+                log.warn("unable to allocate accessible pane name error={}", .{err});
+                continue;
+            };
+            defer alloc.free(pane_name);
+            const terminal_name = Accessibility.terminalName(alloc, title) catch |err| {
+                log.warn("unable to allocate accessible terminal name error={}", .{err});
+                continue;
+            };
+            defer alloc.free(terminal_name);
+
+            self.app.accessibility.setName(alloc, surface.host_hwnd, pane_name) catch |err|
+                log.warn("unable to name terminal pane error={}", .{err});
+            self.app.accessibility.setDescription(
+                alloc,
+                surface.host_hwnd,
+                "Contains one terminal renderer and its native controls",
+            ) catch |err| log.warn("unable to describe terminal pane error={}", .{err});
+            self.app.accessibility.setRole(
+                surface.host_hwnd,
+                c.ROLE_SYSTEM_GROUPING,
+            ) catch |err| log.warn("unable to set terminal pane role error={}", .{err});
+
+            self.app.accessibility.setName(alloc, surface.hwnd, terminal_name) catch |err|
+                log.warn("unable to name terminal content error={}", .{err});
+            self.app.accessibility.setDescription(
+                alloc,
+                surface.hwnd,
+                "Terminal content; text access is provided separately",
+            ) catch |err| log.warn("unable to describe terminal content error={}", .{err});
+            self.app.accessibility.setRole(surface.hwnd, c.ROLE_SYSTEM_PANE) catch |err|
+                log.warn("unable to set terminal content role error={}", .{err});
+
+            const structurally_visible = tab_selected and
+                tab.isSurfaceStructurallyVisible(surface);
+            const selected = tab.activeSurface() == surface;
+            const focused = self.focus_model.focused() == @intFromPtr(surface);
+            const pane_state = Accessibility.paneState(
+                selected,
+                focused,
+                structurally_visible,
+            );
+            self.app.accessibility.setState(surface.host_hwnd, pane_state) catch |err|
+                log.warn("unable to set terminal pane state error={}", .{err});
+            self.app.accessibility.setState(surface.hwnd, pane_state) catch |err|
+                log.warn("unable to set terminal content state error={}", .{err});
+
+            self.app.accessibility.setRole(
+                surface.overlay_hwnd,
+                c.ROLE_SYSTEM_CLIENT,
+            ) catch |err| log.warn("unable to set decorative overlay role error={}", .{err});
+            self.app.accessibility.setState(
+                surface.overlay_hwnd,
+                Accessibility.decorativeState(),
+            ) catch |err| log.warn("unable to hide decorative overlay from accessibility error={}", .{err});
+        }
+    }
+
+    switch (event) {
+        .none => {},
+        .name => {
+            for (self.tabs.slice()) |tab| {
+                Accessibility.notifyNameChanged(tab.hwnd);
+                var it = tab.tree.iterator();
+                while (it.next()) |entry| {
+                    Accessibility.notifyNameChanged(entry.view.host_hwnd);
+                    Accessibility.notifyNameChanged(entry.view.hwnd);
+                }
+            }
+        },
+        .reorder => Accessibility.notifyReorder(self.hwnd),
+        .selection => Accessibility.notifySelection(self.tab_control),
+        .state => {
+            for (self.tabs.slice()) |tab| {
+                Accessibility.notifyStateChanged(tab.hwnd);
+                var it = tab.tree.iterator();
+                while (it.next()) |entry| {
+                    Accessibility.notifyStateChanged(entry.view.host_hwnd);
+                    Accessibility.notifyStateChanged(entry.view.hwnd);
+                }
+            }
+        },
+    }
 }
 
 fn restorePopupFocus(
@@ -396,6 +540,7 @@ fn applyFocusTransition(
             }
         }
     }
+    if (!transition.empty()) self.refreshAccessibility(.state);
 }
 
 pub fn tabByAddress(self: *const Window, address: usize) ?*Tab {
@@ -433,6 +578,7 @@ pub fn moveSurface(self: *Window, surface: *Surface, amount: isize) bool {
     if (!self.tabs.move(tab, amount)) return false;
     self.rebuildControlItems();
     self.refreshTabOverview();
+    self.refreshAccessibility(.reorder);
     self.focusActive();
     return true;
 }
@@ -448,6 +594,7 @@ pub fn newSplit(
     tab.setParentVisible(self.tabs.active() == tab and
         c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
     self.activePaneChanged(tab, false);
+    self.refreshAccessibility(.reorder);
     if (self.tabs.active() == tab) surface.focusTarget();
     return surface;
 }
@@ -502,6 +649,7 @@ fn moveTabToIndex(self: *Window, tab: *Tab, destination: usize) bool {
     if (!self.tabs.move(tab, amount)) return false;
     self.rebuildControlItems();
     self.refreshTabOverview();
+    self.refreshAccessibility(.reorder);
     return true;
 }
 
@@ -548,6 +696,7 @@ pub fn destroySurface(self: *Window, surface: *Surface) void {
         tab.setParentVisible(self.tabs.active() == tab and
             c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
         self.activePaneChanged(tab, false);
+        self.refreshAccessibility(.reorder);
         if (self.tabs.active() == tab) successor.focusTarget();
         return;
     }
@@ -587,6 +736,7 @@ fn destroyTab(self: *Window, tab: *Tab) void {
         self.tabs.active().?,
         true,
     );
+    self.refreshAccessibility(.reorder);
 }
 
 pub fn closeTab(self: *Window, tab: *Tab, process_active: bool) void {
@@ -636,6 +786,7 @@ pub fn surfaceTitleChanged(self: *Window, surface: *Surface) void {
     self.updateControlItem(index, tab);
     if (self.tabs.active() == tab) self.updateWindowTitle();
     self.refreshTabOverview();
+    self.refreshAccessibility(.name);
 }
 
 pub fn tabTitleChanged(self: *Window, tab: *Tab) void {
@@ -643,6 +794,7 @@ pub fn tabTitleChanged(self: *Window, tab: *Tab) void {
     self.updateControlItem(index, tab);
     if (self.tabs.active() == tab) self.updateWindowTitle();
     self.refreshTabOverview();
+    self.refreshAccessibility(.name);
 }
 
 pub fn surfaceProgressChanged(self: *Window, surface: *Surface) void {
@@ -1048,6 +1200,7 @@ fn activateChange(
     );
     self.updateWindowTitle();
     self.refreshTabOverview();
+    self.refreshAccessibility(.selection);
     if (focus) self.focusActive();
 }
 
@@ -1057,6 +1210,7 @@ fn activePaneChanged(self: *Window, tab: *Tab, focus: bool) void {
     tab.layout();
     self.updateWindowTitle();
     self.refreshTabOverview();
+    self.refreshAccessibility(.selection);
     if (focus) self.focusActive();
 }
 

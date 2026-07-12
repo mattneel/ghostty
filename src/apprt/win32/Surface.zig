@@ -262,6 +262,13 @@ pub fn deinit(self: *Surface) void {
     self.closing = true;
 
     self.cancelClipboardOperations();
+    // Pure split-tree ownership fixtures intentionally carry no live App/HWND
+    // boundary. Only dereference App when native annotation can exist.
+    if (self.overlay_hwnd != null or self.hwnd != null or self.host_hwnd != null) {
+        self.app.accessibility.clear(self.overlay_hwnd);
+        self.app.accessibility.clear(self.hwnd);
+        self.app.accessibility.clear(self.host_hwnd);
+    }
     self.child_exited_overlay.deinit();
     self.readonly_overlay.deinit();
     self.key_state_overlay.deinit();

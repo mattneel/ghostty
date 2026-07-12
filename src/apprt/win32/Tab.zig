@@ -92,6 +92,7 @@ pub fn deinit(self: *Tab) void {
     self.initialized = false;
     self.parent_visible = false;
     self.cancelSplitDrag(true);
+    if (self.hwnd != null) self.window.app.accessibility.clear(self.hwnd);
 
     if (self.title_override) |title| self.title_alloc.free(title);
     self.title_override = null;

@@ -34,11 +34,21 @@ popup suites passed without activating a foreground window.
 
 ## WFA-3: Accessibility foundation and semantic hierarchy
 
-- [ ] Add SDK/link plumbing and dedicated annotation/event helpers.
-- [ ] Name Window tab/pane/terminal nodes from live effective state.
-- [ ] Exclude decorative split overlays.
-- [ ] Refresh after title/tab/split/selection/zoom mutations.
-- [ ] Add hidden accessible-object/name/lifecycle tests and commit.
+- [x] Add SDK/link plumbing and dedicated annotation/event helpers.
+- [x] Name Window tab/pane/terminal nodes from live effective state.
+- [x] Exclude decorative split overlays.
+- [x] Refresh after title/tab/split/selection/zoom mutations.
+- [x] Add hidden accessible-object/name/lifecycle tests and commit.
+
+Implemented on 2026-07-12. App owns one system `IAccPropServices` instance for
+the lifetime of its UI COM apartment and releases it after all Windows/HWNDs.
+The physical HWND graph now exposes ordered Unicode tab, terminal-pane, and
+terminal-content names, grouping/pane roles, selected/focused/offscreen state,
+and post-mutation name/reorder/selection/state events. Renderer nodes remain
+panes until the separate Text/Text2 work can truthfully expose Documents.
+Decorative split overlays are explicitly inaccessible. Pure label/state tests,
+a hidden real `AccessibleObjectFromWindow` Unicode name/role round trip,
+production link, ownership regression, and the broad hidden Win32 suite passed.
 
 ## WFA-4: Native control semantics
 
