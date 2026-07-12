@@ -13,6 +13,7 @@ const Config = configpkg.Config;
 const Surface = @import("Surface.zig");
 const Tab = @import("Tab.zig");
 const Window = @import("Window.zig");
+const SearchOverlay = @import("SearchOverlay.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -29,6 +30,8 @@ thread_id: c.DWORD,
 windows: std.ArrayListUnmanaged(*Window) = .empty,
 window_class_registered: bool = false,
 tab_content_class_registered: bool = false,
+surface_host_class_registered: bool = false,
+search_overlay_class_registered: bool = false,
 split_overlay_class_registered: bool = false,
 surface_class_registered: bool = false,
 com_initialized: bool = false,
@@ -100,6 +103,18 @@ pub fn terminate(self: *App) void {
             log.warn("unable to unregister Win32 split overlay class error={d}", .{c.GetLastError()});
         }
         self.split_overlay_class_registered = false;
+    }
+    if (self.search_overlay_class_registered) {
+        if (c.UnregisterClassW(native.search_overlay_class_name, self.instance) == 0) {
+            log.warn("unable to unregister Win32 search overlay class error={d}", .{c.GetLastError()});
+        }
+        self.search_overlay_class_registered = false;
+    }
+    if (self.surface_host_class_registered) {
+        if (c.UnregisterClassW(native.surface_host_class_name, self.instance) == 0) {
+            log.warn("unable to unregister Win32 surface host class error={d}", .{c.GetLastError()});
+        }
+        self.surface_host_class_registered = false;
     }
     if (self.tab_content_class_registered) {
         if (c.UnregisterClassW(native.tab_content_class_name, self.instance) == 0) {
@@ -179,15 +194,15 @@ fn dispatchMessage(self: *App, msg: *const c.MSG) void {
         return;
     }
 
-    // Surface handles key translation with ToUnicodeEx so physical and
-    // textual data reach the core in one event. Calling TranslateMessage
-    // for key-down would generate a duplicate WM_CHAR stream.
-    const key_down = msg.message == c.WM_KEYDOWN or
-        msg.message == c.WM_SYSKEYDOWN;
-    if (!key_down or
-        msg.wParam == c.VK_PACKET or
-        msg.wParam == c.VK_PROCESSKEY)
-    {
+    // Renderer surfaces handle key translation with ToUnicodeEx so physical
+    // and textual data reach core in one event; translating their key-downs
+    // would generate duplicate WM_CHAR input. Native controls still require
+    // the standard TranslateMessage path for EDIT/IME behavior.
+    if (shouldTranslateMessage(
+        self.isRendererHwnd(msg.hwnd),
+        msg.message,
+        msg.wParam,
+    )) {
         _ = c.TranslateMessage(msg);
     }
     _ = c.DispatchMessageW(msg);
@@ -340,10 +355,15 @@ pub fn performAction(
         .open_url => try self.openExternal(value.url),
         .reload_config => try self.reloadConfig(target, value),
         .config_change => {
-            const replacement = try value.config.clone(self.core_app.alloc);
-            self.config.deinit();
-            self.config = replacement;
-            for (self.windows.items) |window| window.refreshConfiguration();
+            switch (target) {
+                .app => {
+                    const replacement = try value.config.clone(self.core_app.alloc);
+                    self.config.deinit();
+                    self.config = replacement;
+                    for (self.windows.items) |window| window.refreshConfiguration();
+                },
+                .surface => |surface| surface.rt_surface.refreshConfiguration(value.config),
+            }
         },
         .renderer_health => {
             const surface = self.targetSurface(target) orelse return false;
@@ -378,6 +398,26 @@ pub fn performAction(
             }
         },
         .ring_bell => _ = c.MessageBeep(c.MB_OK),
+        .scrollbar => {
+            const surface = self.targetSurface(target) orelse return false;
+            surface.updateScrollbar(value);
+        },
+        .start_search => {
+            const surface = self.targetSurface(target) orelse return false;
+            try surface.startSearch(value.needle);
+        },
+        .end_search => {
+            const surface = self.targetSurface(target) orelse return false;
+            surface.endSearch();
+        },
+        .search_total => {
+            const surface = self.targetSurface(target) orelse return false;
+            surface.setSearchTotal(value.total);
+        },
+        .search_selected => {
+            const surface = self.targetSurface(target) orelse return false;
+            surface.setSearchSelected(value.selected);
+        },
         .quit_timer => if (value == .start and self.windows.items.len == 0) {
             self.quit(false);
         },
@@ -392,7 +432,6 @@ pub fn performAction(
 
         // Notifications that require no additional Win32 state.
         .cell_size,
-        .scrollbar,
         .selection_changed,
         .pwd,
         .color_change,
@@ -400,8 +439,6 @@ pub fn performAction(
         .progress_report,
         .key_sequence,
         .key_table,
-        .search_total,
-        .search_selected,
         .readonly,
         => {},
 
@@ -427,8 +464,6 @@ pub fn performAction(
         .check_for_updates,
         .show_child_exited,
         .show_on_screen_keyboard,
-        .start_search,
-        .end_search,
         => {
             log.debug("Win32 runtime does not implement action={s}", .{@tagName(action)});
             return false;
@@ -517,6 +552,24 @@ fn surfaceByAddress(self: *const App, address: usize) ?*Surface {
         if (window.surfaceByAddress(address)) |surface| return surface;
     }
     return null;
+}
+
+fn isRendererHwnd(self: *const App, hwnd: c.HWND) bool {
+    if (hwnd == null) return false;
+    for (self.windows.items) |window| {
+        if (window.isRendererHwnd(hwnd)) return true;
+    }
+    return false;
+}
+
+fn shouldTranslateMessage(
+    renderer_target: bool,
+    message: c.UINT,
+    wparam: c.WPARAM,
+) bool {
+    const key_down = message == c.WM_KEYDOWN or message == c.WM_SYSKEYDOWN;
+    return !key_down or !renderer_target or
+        wparam == c.VK_PACKET or wparam == c.VK_PROCESSKEY;
 }
 
 fn tabByAddress(self: *const App, address: usize) ?*Tab {
@@ -646,6 +699,50 @@ fn registerWindowClass(self: *App) !void {
         self.tab_content_class_registered = false;
     }
 
+    const surface_host_class: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = c.CS_HREDRAW | c.CS_VREDRAW,
+        .lpfnWndProc = Surface.hostWindowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = self.instance,
+        .hIcon = null,
+        .hCursor = text_cursor,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = native.surface_host_class_name,
+        .hIconSm = null,
+    };
+    if (c.RegisterClassExW(&surface_host_class) == 0)
+        return error.RegisterSurfaceHostClassFailed;
+    self.surface_host_class_registered = true;
+    errdefer {
+        _ = c.UnregisterClassW(native.surface_host_class_name, self.instance);
+        self.surface_host_class_registered = false;
+    }
+
+    const search_overlay_class: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = c.CS_HREDRAW | c.CS_VREDRAW,
+        .lpfnWndProc = SearchOverlay.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = self.instance,
+        .hIcon = null,
+        .hCursor = arrow_cursor,
+        .hbrBackground = c.GetSysColorBrush(c.COLOR_WINDOW),
+        .lpszMenuName = null,
+        .lpszClassName = native.search_overlay_class_name,
+        .hIconSm = null,
+    };
+    if (c.RegisterClassExW(&search_overlay_class) == 0)
+        return error.RegisterSearchOverlayClassFailed;
+    self.search_overlay_class_registered = true;
+    errdefer {
+        _ = c.UnregisterClassW(native.search_overlay_class_name, self.instance);
+        self.search_overlay_class_registered = false;
+    }
+
     const split_overlay_class: c.WNDCLASSEXW = .{
         .cbSize = @sizeOf(c.WNDCLASSEXW),
         .style = 0,
@@ -698,4 +795,15 @@ fn logConfigDiagnostics(alloc: Allocator, config: *const Config) void {
         diagnostic.format(&buffer.writer) catch continue;
         log.warn("configuration error: {s}", .{buffer.written()});
     }
+}
+
+test "Win32 native controls receive translated characters without changing terminal input" {
+    const testing = std.testing;
+    try testing.expect(!shouldTranslateMessage(true, c.WM_KEYDOWN, 'A'));
+    try testing.expect(!shouldTranslateMessage(true, c.WM_SYSKEYDOWN, c.VK_MENU));
+    try testing.expect(shouldTranslateMessage(false, c.WM_KEYDOWN, 'A'));
+    try testing.expect(shouldTranslateMessage(false, c.WM_SYSKEYDOWN, c.VK_MENU));
+    try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PACKET));
+    try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PROCESSKEY));
+    try testing.expect(shouldTranslateMessage(true, c.WM_CHAR, 'A'));
 }

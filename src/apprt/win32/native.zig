@@ -9,6 +9,12 @@ pub const window_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
 pub const surface_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttySurface",
 );
+pub const surface_host_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttySurfaceHost",
+);
+pub const search_overlay_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttySearchOverlay",
+);
 pub const tab_content_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttyTabContent",
 );
@@ -43,6 +49,7 @@ pub const cursor_help: u16 = 32651;
 // therefore cannot express the macro value. Keep the SDK function ABI but
 // relax only this parameter to the byte-aligned representation Windows uses.
 const ResourceName = *align(1) const u16;
+const UnalignedHwnd = *align(1) c.struct_HWND__;
 
 extern "user32" fn LoadCursorW(
     instance: c.HINSTANCE,
@@ -54,9 +61,20 @@ extern "user32" fn LoadIconW(
     name: ResourceName,
 ) callconv(.winapi) c.HICON;
 
-pub inline fn insertAfter(value: isize) c.HWND {
-    return @ptrFromInt(@as(usize, @bitCast(value)));
-}
+extern "user32" fn IsChild(
+    parent: c.HWND,
+    child: UnalignedHwnd,
+) callconv(.winapi) c.BOOL;
+
+extern "user32" fn SetWindowPos(
+    hwnd: c.HWND,
+    insert_after: UnalignedHwnd,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    flags: c.UINT,
+) callconv(.winapi) c.BOOL;
 
 inline fn intResource(id: u16) ResourceName {
     return @ptrFromInt(@as(usize, id));
@@ -74,4 +92,81 @@ pub inline fn colorRef(color: anytype) c.COLORREF {
     return @as(c.COLORREF, color.r) |
         (@as(c.COLORREF, color.g) << 8) |
         (@as(c.COLORREF, color.b) << 16);
+}
+
+/// HWND values carried through WPARAM/LPARAM are opaque integers and Windows
+/// does not promise the alignment implied by the translated SDK pointer type.
+pub inline fn isChildAddress(parent: c.HWND, child: usize) bool {
+    if (parent == null or child == 0) return false;
+    return IsChild(parent, @ptrFromInt(child)) != 0;
+}
+
+pub inline fn setWindowPosAfter(
+    hwnd: c.HWND,
+    insert_after: isize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: c.UINT,
+) c.BOOL {
+    return SetWindowPos(
+        hwnd,
+        @ptrFromInt(@as(usize, @bitCast(insert_after))),
+        x,
+        y,
+        width,
+        height,
+        flags,
+    );
+}
+
+test "Win32 special insert-after handles do not require pointer alignment" {
+    const testing = @import("std").testing;
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const static_class = @import("std").unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const hwnd = c.CreateWindowExW(
+        c.WS_EX_TOOLWINDOW,
+        static_class,
+        null,
+        c.WS_OVERLAPPEDWINDOW,
+        -32_000,
+        -32_000,
+        100,
+        100,
+        null,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestWindowFailed;
+    defer _ = c.DestroyWindow(hwnd);
+
+    try testing.expect(setWindowPosAfter(
+        hwnd,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+    ) != 0);
+    var ex_style: c.DWORD = @truncate(@as(usize, @bitCast(
+        c.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE),
+    )));
+    try testing.expect(ex_style & c.WS_EX_TOPMOST != 0);
+
+    try testing.expect(setWindowPosAfter(
+        hwnd,
+        -2,
+        0,
+        0,
+        0,
+        0,
+        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+    ) != 0);
+    ex_style = @truncate(@as(usize, @bitCast(
+        c.GetWindowLongPtrW(hwnd, c.GWL_EXSTYLE),
+    )));
+    try testing.expect(ex_style & c.WS_EX_TOPMOST == 0);
 }

@@ -336,7 +336,7 @@ pub const Action = union(Key) {
     /// The total number of matches found by the search.
     search_total: SearchTotal,
 
-    /// The currently selected search match index (1-based).
+    /// The currently selected search match index (zero-based).
     search_selected: SearchSelected,
 
     /// The readonly state of the surface has changed.

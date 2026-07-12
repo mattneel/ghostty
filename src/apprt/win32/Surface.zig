@@ -8,11 +8,14 @@ const datastruct = @import("../../datastruct/main.zig");
 const inputpkg = @import("../../input.zig");
 const internal_os = @import("../../os/main.zig");
 const terminal = @import("../../terminal/main.zig");
+const configpkg = @import("../../config.zig");
 const CoreSurface = @import("../../Surface.zig");
 const App = @import("App.zig");
 const Window = @import("Window.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
+const NativeScrollbar = @import("Scrollbar.zig");
+const NativeSearchOverlay = @import("SearchOverlay.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -26,8 +29,11 @@ pub const Tree = datastruct.SplitTree(Surface);
 
 app: *App,
 window: *Window,
+host_hwnd: c.HWND,
 hwnd: c.HWND,
 overlay_hwnd: c.HWND = null,
+scrollbar: NativeScrollbar = .{},
+search_overlay: NativeSearchOverlay = .{},
 ref_count: usize = 1,
 ui_thread_id: c.DWORD,
 core_surface: CoreSurface = undefined,
@@ -48,6 +54,7 @@ tracking_mouse_leave: bool = false,
 pressed_mouse_buttons: u8 = 0,
 renderer_recovery_started: bool = false,
 renderer_visible: bool = true,
+inactive_overlay_visible: bool = false,
 
 const PendingClipboardRead = struct {
     request: apprt.ClipboardRequest,
@@ -71,11 +78,35 @@ pub fn init(
     self.* = .{
         .app = app,
         .window = window,
+        .host_hwnd = null,
         .hwnd = null,
         .overlay_hwnd = null,
+        .scrollbar = .{},
+        .search_overlay = .{},
         .cursor = cursor,
         .ui_thread_id = c.GetCurrentThreadId(),
     };
+
+    const host_hwnd = c.CreateWindowExW(
+        0,
+        native.surface_host_class_name,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+        0,
+        0,
+        960,
+        640,
+        parent_hwnd,
+        null,
+        app.instance,
+        self,
+    ) orelse return error.CreateSurfaceHostFailed;
+    self.host_hwnd = host_hwnd;
+    errdefer {
+        _ = c.SetWindowLongPtrW(host_hwnd, c.GWLP_USERDATA, 0);
+        _ = c.DestroyWindow(host_hwnd);
+        self.host_hwnd = null;
+    }
 
     const hwnd = c.CreateWindowExW(
         0,
@@ -86,7 +117,7 @@ pub fn init(
         0,
         960,
         640,
-        parent_hwnd,
+        host_hwnd,
         null,
         app.instance,
         self,
@@ -106,7 +137,7 @@ pub fn init(
         0,
         0,
         0,
-        parent_hwnd,
+        host_hwnd,
         null,
         app.instance,
         self,
@@ -137,8 +168,36 @@ pub fn init(
         self.core_initialized = false;
     }
 
+    try self.scrollbar.init(
+        app.instance,
+        host_hwnd,
+        config.scrollbar == .system,
+        .{
+            .userdata = self,
+            .scroll_to_row = scrollbarScrollToRow,
+            .focus_changed = chromeFocusChanged,
+        },
+    );
+    errdefer self.scrollbar.deinit();
+
+    try self.search_overlay.init(
+        app.core_app.alloc,
+        app.instance,
+        host_hwnd,
+        native.search_overlay_class_name,
+        .{
+            .userdata = self,
+            .search = searchChanged,
+            .navigate = searchNavigate,
+            .end = searchEnd,
+            .focus_changed = chromeFocusChanged,
+        },
+    );
+    errdefer self.search_overlay.deinit();
+
     // CreateWindowEx starts hidden, while the renderer defaults to visible.
     // Synchronize that state before App presents the fully initialized window.
+    self.layoutHost();
     self.setRendererVisible(false);
 }
 
@@ -147,6 +206,8 @@ pub fn deinit(self: *Surface) void {
     self.closing = true;
 
     self.cancelClipboardOperations();
+    self.search_overlay.deinit();
+    self.scrollbar.deinit();
 
     if (self.core_initialized) {
         self.app.core_app.deleteSurface(self);
@@ -176,6 +237,14 @@ pub fn deinit(self: *Surface) void {
         }
     }
     self.hwnd = null;
+
+    if (self.host_hwnd != null and c.IsWindow(self.host_hwnd) != 0) {
+        _ = c.SetWindowLongPtrW(self.host_hwnd, c.GWLP_USERDATA, 0);
+        if (c.DestroyWindow(self.host_hwnd) == 0) {
+            log.warn("unable to destroy surface host error={d}", .{c.GetLastError()});
+        }
+    }
+    self.host_hwnd = null;
 }
 
 /// Add one split-tree/creator reference. Surface ownership is confined to the
@@ -382,14 +451,60 @@ pub fn requestRender(self: *Surface) void {
     if (self.hwnd != null) _ = c.InvalidateRect(self.hwnd, null, 0);
 }
 
+pub fn focusTarget(self: *Surface) void {
+    if (self.host_hwnd == null or c.IsWindowVisible(self.host_hwnd) == 0) return;
+    if (self.search_overlay.focusPreferred()) return;
+    if (self.hwnd != null) _ = c.SetFocus(self.hwnd);
+}
+
+pub fn containsHwnd(self: *const Surface, hwnd: c.HWND) bool {
+    if (hwnd == null or self.host_hwnd == null) return false;
+    return hwnd == self.host_hwnd or c.IsChild(self.host_hwnd, hwnd) != 0;
+}
+
+pub fn containsHwndAddress(self: *const Surface, hwnd: usize) bool {
+    if (hwnd == 0 or self.host_hwnd == null) return false;
+    return hwnd == @intFromPtr(self.host_hwnd) or
+        native.isChildAddress(self.host_hwnd, hwnd);
+}
+
+fn layoutHost(self: *Surface) void {
+    if (self.host_hwnd == null or self.hwnd == null) return;
+    var rect: c.RECT = undefined;
+    if (c.GetClientRect(self.host_hwnd, &rect) == 0) return;
+    const width = @max(0, rect.right - rect.left);
+    const height = @max(0, rect.bottom - rect.top);
+    if (c.SetWindowPos(
+        self.hwnd,
+        null,
+        0,
+        0,
+        width,
+        height,
+        c.SWP_NOACTIVATE | c.SWP_NOZORDER | c.SWP_SHOWWINDOW,
+    ) == 0) log.warn("unable to lay out renderer in surface host error={d}", .{
+        c.GetLastError(),
+    });
+    const dpi = c.GetDpiForWindow(self.host_hwnd);
+    self.scrollbar.layout(width, height, dpi);
+    self.search_overlay.layout(
+        width,
+        height,
+        dpi,
+        self.scrollbar.gutterWidth(dpi),
+    );
+    self.layoutInactiveOverlay(0, 0, width, height, self.inactive_overlay_visible);
+}
+
 pub fn layoutInactiveOverlay(
     self: *Surface,
-    x: i32,
-    y: i32,
+    _: i32,
+    _: i32,
     width: i32,
     height: i32,
     visible: bool,
 ) void {
+    self.inactive_overlay_visible = visible;
     if (self.overlay_hwnd == null) return;
     const opacity = std.math.clamp(
         self.app.config.@"unfocused-split-opacity",
@@ -414,14 +529,97 @@ pub fn layoutInactiveOverlay(
     if (c.SetWindowPos(
         self.overlay_hwnd,
         c.HWND_TOP,
-        x,
-        y,
+        0,
+        0,
         width,
         height,
         c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
     ) == 0) log.warn("unable to position split overlay error={d}", .{
         c.GetLastError(),
     });
+}
+
+pub fn updateScrollbar(self: *Surface, value: terminal.Scrollbar) void {
+    self.scrollbar.setState(value);
+    self.layoutHost();
+}
+
+pub fn refreshConfiguration(self: *Surface, config: *const configpkg.Config) void {
+    self.scrollbar.setEnabled(config.scrollbar == .system);
+    self.layoutHost();
+}
+
+pub fn startSearch(self: *Surface, needle: []const u8) !void {
+    try self.search_overlay.show(needle);
+    self.layoutHost();
+}
+
+pub fn endSearch(self: *Surface) void {
+    self.search_overlay.hide();
+}
+
+pub fn setSearchTotal(self: *Surface, total: ?usize) void {
+    self.search_overlay.setTotal(total);
+}
+
+pub fn setSearchSelected(self: *Surface, selected: ?usize) void {
+    self.search_overlay.setSelected(selected);
+}
+
+fn searchChanged(userdata: *anyopaque, text: []const u8) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    _ = self.core_surface.performBindingAction(.{ .search = text }) catch |err| {
+        log.warn("unable to update native search query error={}", .{err});
+        return;
+    };
+}
+
+fn searchNavigate(userdata: *anyopaque, direction: NativeSearchOverlay.Direction) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    _ = self.core_surface.performBindingAction(.{
+        .navigate_search = switch (direction) {
+            .next => .next,
+            .previous => .previous,
+        },
+    }) catch |err| {
+        log.warn("unable to navigate native search error={}", .{err});
+        return;
+    };
+}
+
+fn searchEnd(userdata: *anyopaque) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    _ = self.core_surface.performBindingAction(.end_search) catch |err| {
+        log.warn("unable to end native search error={}", .{err});
+        self.search_overlay.hide();
+        self.focusTarget();
+        return;
+    };
+}
+
+fn scrollbarScrollToRow(userdata: *anyopaque, row: usize) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    chromeFocusChanged(userdata, true, 0);
+    _ = self.core_surface.performBindingAction(.{ .scroll_to_row = row }) catch |err| {
+        log.warn("unable to scroll from native scrollbar error={}", .{err});
+        return;
+    };
+}
+
+fn chromeFocusChanged(
+    userdata: *anyopaque,
+    focused: bool,
+    destination: usize,
+) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    if (!self.core_initialized or self.closing) return;
+    if (!focused and self.containsHwndAddress(destination)) return;
+    if (focused) self.window.surfaceFocused(self);
+    self.core_surface.focusCallback(focused) catch |err| {
+        log.warn("chrome focus callback failed error={}", .{err});
+        return;
+    };
+    if (focused) self.app.core_app.focusSurface(&self.core_surface);
 }
 
 pub fn present(self: *Surface) void {
@@ -447,6 +645,63 @@ pub fn setFloating(self: *Surface, floating: bool) void {
 
 pub fn isFloating(self: *const Surface) bool {
     return self.window.isFloating();
+}
+
+pub fn hostWindowProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+) callconv(.winapi) c.LRESULT {
+    const self: ?*Surface = if (message == c.WM_NCCREATE) create: {
+        const create_struct: *const c.CREATESTRUCTW = @ptrFromInt(
+            @as(usize, @bitCast(lparam)),
+        );
+        const parameter = create_struct.lpCreateParams orelse return 0;
+        const ptr: *Surface = @ptrCast(@alignCast(parameter));
+        c.SetLastError(c.ERROR_SUCCESS);
+        if (c.SetWindowLongPtrW(
+            hwnd,
+            c.GWLP_USERDATA,
+            @bitCast(@intFromPtr(ptr)),
+        ) == 0 and c.GetLastError() != c.ERROR_SUCCESS) return 0;
+        ptr.host_hwnd = hwnd;
+        break :create ptr;
+    } else existing: {
+        const value = c.GetWindowLongPtrW(hwnd, c.GWLP_USERDATA);
+        if (value == 0) break :existing null;
+        break :existing @ptrFromInt(@as(usize, @bitCast(value)));
+    };
+
+    const surface = self orelse return c.DefWindowProcW(hwnd, message, wparam, lparam);
+    switch (message) {
+        c.WM_ERASEBKGND => return 1,
+        c.WM_SIZE => {
+            surface.layoutHost();
+            return 0;
+        },
+        c.WM_SHOWWINDOW => {
+            surface.setRendererVisible(
+                wparam != 0 and surface.window.isSurfaceEffectivelyVisible(surface),
+            );
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_SETFOCUS => {
+            surface.focusTarget();
+            return 0;
+        },
+        c.WM_VSCROLL => {
+            const control: usize = @bitCast(lparam);
+            if (surface.scrollbar.handleScroll(wparam, control)) return 0;
+        },
+        c.WM_NCDESTROY => {
+            _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
+            surface.host_hwnd = null;
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        else => {},
+    }
+    return c.DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 pub fn windowProc(
@@ -522,10 +777,15 @@ pub fn windowProc(
             }
             if (surface.core_initialized) {
                 const focused = message == c.WM_SETFOCUS;
-                if (focused) surface.window.surfaceFocused(surface);
-                surface.core_surface.focusCallback(focused) catch |err|
-                    log.warn("focus callback failed error={}", .{err});
-                if (focused) surface.app.core_app.focusSurface(&surface.core_surface);
+                if (focused) {
+                    surface.search_overlay.surfaceFocused();
+                    surface.window.surfaceFocused(surface);
+                }
+                if (focused or !surface.containsHwndAddress(wparam)) {
+                    surface.core_surface.focusCallback(focused) catch |err|
+                        log.warn("focus callback failed error={}", .{err});
+                    if (focused) surface.app.core_app.focusSurface(&surface.core_surface);
+                }
             }
             return 0;
         },
@@ -711,11 +971,22 @@ pub fn setRendererVisible(self: *Surface, visible: bool) void {
 
 pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
     if (!self.core_initialized or dpi_x == 0 or dpi_y == 0) return;
+    self.search_overlay.updateDpi(dpi_y) catch |err| {
+        log.warn("unable to update native search font for DPI error={}", .{err});
+    };
+    self.layoutHost();
     const default_dpi: f32 = @floatFromInt(c.USER_DEFAULT_SCREEN_DPI);
     self.core_surface.contentScaleCallback(.{
         .x = @as(f32, @floatFromInt(dpi_x)) / default_dpi,
         .y = @as(f32, @floatFromInt(dpi_y)) / default_dpi,
     }) catch |err| log.warn("DPI callback failed error={}", .{err});
+}
+
+pub fn refreshSystemSettings(self: *Surface) void {
+    self.search_overlay.updateDpi(c.GetDpiForWindow(self.host_hwnd)) catch |err| {
+        log.warn("unable to refresh native search font error={}", .{err});
+    };
+    self.layoutHost();
 }
 
 pub fn minimumSize(self: *const Surface) ?apprt.SurfaceSize {
@@ -1103,16 +1374,178 @@ fn signedHighWord(value: c.LPARAM) i16 {
 fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     const surface = try alloc.create(Surface);
     surface.* = undefined;
+    surface.host_hwnd = null;
     surface.hwnd = null;
     surface.overlay_hwnd = null;
+    surface.scrollbar = .{};
+    surface.search_overlay = .{};
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
     surface.closing = false;
+    surface.inactive_overlay_visible = false;
     surface.title_text = null;
     surface.pending_clipboard_read = null;
     surface.pending_clipboard_write = null;
     return surface;
+}
+
+test "Win32 surface host preserves renderer identity and child layout" {
+    const testing = std.testing;
+    const TestWindow = struct {
+        fn windowProc(
+            hwnd: c.HWND,
+            message: c.UINT,
+            wparam: c.WPARAM,
+            lparam: c.LPARAM,
+        ) callconv(.winapi) c.LRESULT {
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+    };
+
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const parent_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySurfaceHostParentTest",
+    );
+    const host_class = std.unicode.utf8ToUtf16LeStringLiteral(
+        "GhosttySurfaceHostTest",
+    );
+    const parent_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = TestWindow.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = parent_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&parent_wc) != 0);
+    defer _ = c.UnregisterClassW(parent_class, instance);
+    const host_wc: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = 0,
+        .lpfnWndProc = hostWindowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = instance,
+        .hIcon = null,
+        .hCursor = null,
+        .hbrBackground = null,
+        .lpszMenuName = null,
+        .lpszClassName = host_class,
+        .hIconSm = null,
+    };
+    try testing.expect(c.RegisterClassExW(&host_wc) != 0);
+    defer _ = c.UnregisterClassW(host_class, instance);
+
+    const parent = c.CreateWindowExW(
+        c.WS_EX_TOOLWINDOW,
+        parent_class,
+        null,
+        c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN,
+        -32_000,
+        -32_000,
+        400,
+        300,
+        null,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestWindowFailed;
+    defer _ = c.DestroyWindow(parent);
+
+    var surface: Surface = undefined;
+    surface.host_hwnd = null;
+    surface.hwnd = null;
+    surface.overlay_hwnd = null;
+    surface.scrollbar = .{};
+    surface.search_overlay = .{};
+    surface.core_initialized = false;
+    surface.closing = false;
+    surface.inactive_overlay_visible = false;
+    const host = c.CreateWindowExW(
+        0,
+        host_class,
+        null,
+        c.WS_CHILD | c.WS_CLIPCHILDREN,
+        0,
+        0,
+        320,
+        200,
+        parent,
+        null,
+        instance,
+        &surface,
+    ) orelse return error.CreateTestHostFailed;
+    defer _ = c.DestroyWindow(host);
+
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const renderer = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD,
+        0,
+        0,
+        1,
+        1,
+        host,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestRendererFailed;
+    surface.hwnd = renderer;
+    try testing.expect(c.SetWindowPos(
+        host,
+        null,
+        0,
+        0,
+        321,
+        201,
+        c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+    ) != 0);
+
+    const overlay = c.CreateWindowExW(
+        0,
+        static_class,
+        null,
+        c.WS_CHILD,
+        0,
+        0,
+        321,
+        201,
+        host,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestOverlayFailed;
+    surface.overlay_hwnd = overlay;
+
+    var renderer_rect: c.RECT = undefined;
+    try testing.expect(c.GetClientRect(renderer, &renderer_rect) != 0);
+    try testing.expectEqual(@as(c.LONG, 321), renderer_rect.right);
+    try testing.expectEqual(@as(c.LONG, 201), renderer_rect.bottom);
+    try testing.expectEqual(host, c.GetParent(renderer));
+    try testing.expectEqual(host, c.GetParent(overlay));
+    try testing.expect(surface.containsHwnd(renderer));
+    try testing.expect(surface.containsHwnd(overlay));
+    try testing.expect(c.SetWindowPos(
+        overlay,
+        null,
+        0,
+        0,
+        0,
+        0,
+        c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
+    ) != 0);
+    try testing.expectEqual(@as(c.HWND, null), c.GetWindow(overlay, c.GW_HWNDPREV));
+    try testing.expectEqual(overlay, c.GetWindow(renderer, c.GW_HWNDPREV));
 }
 
 test "Win32 split Surface tree preserves stable ownership" {

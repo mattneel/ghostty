@@ -67,9 +67,9 @@ This is the largest piece.
 
 
 The native runtime now owns a real `Window -> Tab -> SplitTree(Surface)`
-hierarchy. Each pane remains an independent child HWND with its own D3D11 swap
-chain, while the remaining dispatcher gaps are higher-level UI and platform
-integration features.
+hierarchy. Each pane owns a stable child host HWND containing its independent
+D3D11 renderer HWND and native per-surface chrome, while the remaining
+dispatcher gaps are higher-level UI and platform integration features.
 
 
 
@@ -89,7 +89,11 @@ App
 
         └── Split tree
 
-            └── Surface child HWNDs
+            └── Surface host HWNDs
+
+                ├── D3D11 renderer child HWND
+
+                └── Native per-surface chrome
 
 ```
 
@@ -113,7 +117,12 @@ Each terminal surface can retain its own D3D11 swap chain. That preserves the re
   implemented and covered by pure, ownership, hidden-HWND, and full regression
   tests.
 
-- [ ] Search UI and scrollbars
+- [x] Search UI and scrollbars: every split now has an independent native,
+  DPI-aware search overlay and system scrollbar. Search preserves Unicode
+  queries, supports seeded/debounced search and keyboard or button navigation,
+  tracks asynchronous match counts, and remembers a draggable corner. The
+  scrollbar follows terminal history without changing the renderer's grid and
+  safely maps histories larger than the Win32 integer range.
 
 - [ ] Command palette and key-sequence overlays
 

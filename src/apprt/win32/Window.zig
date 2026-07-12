@@ -9,6 +9,7 @@ const App = @import("App.zig");
 const Surface = @import("Surface.zig");
 const Tab = @import("Tab.zig");
 const tab_model = @import("TabModel.zig");
+const control_font = @import("ControlFont.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -23,6 +24,7 @@ const Tabs = tab_model.Model(*Tab);
 app: *App,
 hwnd: c.HWND = null,
 tab_control: c.HWND = null,
+tab_font: control_font.Message = .{},
 tabs: Tabs = .{},
 closing: bool = false,
 tab_bar_visible: bool = false,
@@ -88,6 +90,11 @@ pub fn init(self: *Window, app: *App) !void {
         self.tab_control = null;
     }
 
+    self.updateTabFont(c.GetDpiForWindow(hwnd)) catch |err| {
+        log.warn("unable to create DPI-aware tab font error={}", .{err});
+    };
+    errdefer self.destroyTabFont();
+
     if (c.SetWindowSubclass(
         tab_control,
         tabControlProc,
@@ -121,6 +128,7 @@ pub fn deinit(self: *Window) void {
         _ = c.DestroyWindow(self.tab_control);
     }
     self.tab_control = null;
+    self.destroyTabFont();
 
     if (self.hwnd != null and c.IsWindow(self.hwnd) != 0) {
         _ = c.SetWindowLongPtrW(self.hwnd, c.GWLP_USERDATA, 0);
@@ -196,6 +204,13 @@ pub fn surfaceByAddress(self: *const Window, address: usize) ?*Surface {
     return null;
 }
 
+pub fn isRendererHwnd(self: *const Window, hwnd: c.HWND) bool {
+    for (self.tabs.slice()) |tab| {
+        if (tab.isRendererHwnd(hwnd)) return true;
+    }
+    return false;
+}
+
 pub fn tabByAddress(self: *const Window, address: usize) ?*Tab {
     for (self.tabs.slice()) |tab| {
         if (@intFromPtr(tab) == address) return tab;
@@ -245,7 +260,7 @@ pub fn newSplit(
     tab.setParentVisible(self.tabs.active() == tab and
         c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
     self.activePaneChanged(tab, false);
-    if (self.tabs.active() == tab) _ = c.SetFocus(surface.hwnd);
+    if (self.tabs.active() == tab) surface.focusTarget();
     return surface;
 }
 
@@ -339,7 +354,7 @@ pub fn destroySurface(self: *Window, surface: *Surface) void {
         tab.setParentVisible(self.tabs.active() == tab and
             c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
         self.activePaneChanged(tab, false);
-        if (self.tabs.active() == tab) _ = c.SetFocus(successor.hwnd);
+        if (self.tabs.active() == tab) successor.focusTarget();
         return;
     }
     self.destroyTab(tab);
@@ -461,9 +476,9 @@ pub fn toggleVisibility(self: *Window) void {
 }
 
 pub fn setFloating(self: *Window, floating: bool) void {
-    if (c.SetWindowPos(
+    if (native.setWindowPosAfter(
         self.hwnd,
-        native.insertAfter(if (floating) -1 else -2),
+        if (floating) -1 else -2,
         0,
         0,
         0,
@@ -541,9 +556,17 @@ pub fn surfaceHovered(self: *Window, surface: *Surface) void {
 
 pub fn focusActive(self: *Window) void {
     const surface = self.activeSurface() orelse return;
-    if (surface.hwnd != null and c.IsWindowVisible(self.hwnd) != 0) {
-        _ = c.SetFocus(surface.hwnd);
-    }
+    if (c.IsWindowVisible(self.hwnd) != 0) surface.focusTarget();
+}
+
+fn updateTabFont(self: *Window, dpi_: c.UINT) !void {
+    const dpi = control_font.normalizeDpi(dpi_);
+    try self.tab_font.update(dpi, &.{self.tab_control});
+    applyTabPadding(self.tab_control, dpi);
+}
+
+fn destroyTabFont(self: *Window) void {
+    self.tab_font.deinit();
 }
 
 fn activateChange(
@@ -959,11 +982,22 @@ pub fn windowProc(
             });
             const dpi_x: u16 = @truncate(wparam);
             const dpi_y: u16 = @truncate(wparam >> 16);
+            window.updateTabFont(dpi_y) catch |err| {
+                log.warn("unable to update tab font for DPI error={}", .{err});
+            };
             for (window.tabs.slice()) |tab| {
                 tab.notifyContentScale(dpi_x, dpi_y);
             }
             window.layout();
             return 0;
+        },
+        c.WM_SETTINGCHANGE => {
+            window.updateTabFont(c.GetDpiForWindow(hwnd)) catch |err| {
+                log.warn("unable to refresh tab font for settings change error={}", .{err});
+            };
+            for (window.tabs.slice()) |tab| tab.refreshSystemSettings();
+            window.layout();
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_GETMINMAXINFO => {
             window.applySizeLimits(@ptrFromInt(@as(usize, @bitCast(lparam))));
@@ -1045,6 +1079,21 @@ fn tabIndexAtPoint(self: *Window, lparam: c.LPARAM) ?usize {
     );
     if (result < 0) return null;
     return @intCast(result);
+}
+
+fn applyTabPadding(tab_control: c.HWND, dpi: c.UINT) void {
+    const padding_x: u16 = @intCast(@max(1, c.MulDiv(
+        6,
+        @intCast(dpi),
+        c.USER_DEFAULT_SCREEN_DPI,
+    )));
+    const padding_y: u16 = @intCast(@max(1, c.MulDiv(
+        3,
+        @intCast(dpi),
+        c.USER_DEFAULT_SCREEN_DPI,
+    )));
+    const padding: u32 = @as(u32, padding_x) | (@as(u32, padding_y) << 16);
+    _ = c.SendMessageW(tab_control, c.TCM_SETPADDING, 0, @intCast(padding));
 }
 
 fn ptrLParam(pointer: anytype) c.LPARAM {
@@ -1145,6 +1194,7 @@ test "Win32 tab container keeps stable nested split children visible" {
         instance,
         null,
     ) orelse return error.CreateTestTabControlFailed;
+
     const first_host = c.CreateWindowExW(
         0,
         static_class,
@@ -1240,6 +1290,28 @@ test "Win32 tab container keeps stable nested split children visible" {
         1,
         ptrLParam(&second_item),
     ) >= 0);
+
+    var default_content: c.RECT = .{ .left = 0, .top = 0, .right = 640, .bottom = 480 };
+    _ = c.SendMessageW(control, c.TCM_ADJUSTRECT, 0, ptrLParam(&default_content));
+    var scaled_tab_font: control_font.Message = .{};
+    defer scaled_tab_font.deinit();
+    try scaled_tab_font.update(192, &.{control});
+    applyTabPadding(control, 192);
+    try testing.expectEqual(
+        @as(c.LRESULT, @bitCast(@intFromPtr(scaled_tab_font.handle))),
+        c.SendMessageW(control, c.WM_GETFONT, 0, 0),
+    );
+    var scaled_content: c.RECT = .{ .left = 0, .top = 0, .right = 640, .bottom = 480 };
+    _ = c.SendMessageW(control, c.TCM_ADJUSTRECT, 0, ptrLParam(&scaled_content));
+    try testing.expect(scaled_content.top > default_content.top);
+    var first_item_rect: c.RECT = undefined;
+    try testing.expect(c.SendMessageW(
+        control,
+        c.TCM_GETITEMRECT,
+        0,
+        ptrLParam(&first_item_rect),
+    ) != 0);
+    try testing.expect(first_item_rect.right > first_item_rect.left);
 
     _ = c.ShowWindow(first_host, c.SW_SHOW);
     _ = c.ShowWindow(second_host, c.SW_HIDE);

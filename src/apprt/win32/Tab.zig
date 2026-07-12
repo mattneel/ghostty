@@ -144,6 +144,14 @@ pub fn surfaceByAddress(self: *const Tab, address: usize) ?*Surface {
     return null;
 }
 
+pub fn isRendererHwnd(self: *const Tab, hwnd: c.HWND) bool {
+    var it = self.tree.iterator();
+    while (it.next()) |entry| {
+        if (entry.view.hwnd == hwnd) return true;
+    }
+    return false;
+}
+
 pub fn setActiveSurface(self: *Tab, surface: *Surface) bool {
     if (!self.contains(surface) or self.active_surface == surface) return false;
     self.active_surface = surface;
@@ -311,6 +319,11 @@ pub fn notifyContentScale(self: *Tab, dpi_x: u16, dpi_y: u16) void {
     while (it.next()) |entry| entry.view.notifyContentScale(dpi_x, dpi_y);
 }
 
+pub fn refreshSystemSettings(self: *Tab) void {
+    var it = self.tree.iterator();
+    while (it.next()) |entry| entry.view.refreshSystemSettings();
+}
+
 pub fn setParentVisible(self: *Tab, visible: bool) void {
     self.parent_visible = visible;
     self.applyLayout();
@@ -378,7 +391,7 @@ fn applyLayout(self: *Tab) void {
         if (!visible or !host_visible) {
             entry.view.setRendererVisible(false);
             entry.view.layoutInactiveOverlay(0, 0, 0, 0, false);
-            _ = c.ShowWindow(entry.view.hwnd, c.SW_HIDE);
+            _ = c.ShowWindow(entry.view.host_hwnd, c.SW_HIDE);
         }
     }
 
@@ -388,7 +401,7 @@ fn applyLayout(self: *Tab) void {
         var flags: c.UINT = c.SWP_NOACTIVATE;
         if (host_visible) flags |= c.SWP_SHOWWINDOW;
         if (c.SetWindowPos(
-            surface.hwnd,
+            surface.host_hwnd,
             c.HWND_TOP,
             leaf.rect.x,
             leaf.rect.y,
@@ -430,7 +443,7 @@ fn hideAllSurfaces(self: *Tab) void {
     while (it.next()) |entry| {
         entry.view.setRendererVisible(false);
         entry.view.layoutInactiveOverlay(0, 0, 0, 0, false);
-        _ = c.ShowWindow(entry.view.hwnd, c.SW_HIDE);
+        _ = c.ShowWindow(entry.view.host_hwnd, c.SW_HIDE);
     }
 }
 
@@ -639,12 +652,16 @@ fn signedHighWord(value: c.LPARAM) i16 {
 fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     const surface = try alloc.create(Surface);
     surface.* = undefined;
+    surface.host_hwnd = null;
     surface.hwnd = null;
     surface.overlay_hwnd = null;
+    surface.scrollbar = .{};
+    surface.search_overlay = .{};
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
     surface.closing = false;
+    surface.inactive_overlay_visible = false;
     surface.title_text = null;
     surface.pending_clipboard_read = null;
     surface.pending_clipboard_write = null;
