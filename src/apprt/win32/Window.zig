@@ -12,6 +12,7 @@ const tab_model = @import("TabModel.zig");
 const control_font = @import("ControlFont.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
+const KeyLabel = @import("KeyLabel.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -472,16 +473,96 @@ pub fn present(self: *Window) void {
     self.focusActive();
 }
 
+pub fn toggleCommandPalette(self: *Window, source: *Surface) !void {
+    if (self.findTab(source) == null) return error.SurfaceNotInWindow;
+    _ = self.selectSurface(source);
+    var anchor: c.RECT = undefined;
+    if (c.GetWindowRect(source.host_hwnd, &anchor) == 0)
+        return error.GetCommandPaletteAnchorFailed;
+    try self.command_palette.toggle(@intFromPtr(source), anchor);
+}
+
 fn populateCommandPalette(
-    _: *anyopaque,
-    _: *CommandPalette,
-) anyerror!void {}
+    userdata: *anyopaque,
+    palette: *CommandPalette,
+) anyerror!void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    const alloc = self.app.core_app.alloc;
+
+    for (self.app.config.@"command-palette-entry".value.items) |command| {
+        if (!App.commandPaletteActionSupported(command.action)) continue;
+
+        var shortcut: std.Io.Writer.Allocating = .init(alloc);
+        defer shortcut.deinit();
+        if (self.app.config.keybind.set.getTrigger(command.action)) |trigger| {
+            if (!try KeyLabel.format(&shortcut.writer, trigger)) {
+                shortcut.clearRetainingCapacity();
+            }
+        }
+        try palette.addCommand(command, shortcut.written());
+    }
+
+    for (self.app.windows.items) |window| {
+        for (window.tabs.slice()) |tab| {
+            var iterator = tab.tree.iterator();
+            while (iterator.next()) |entry| {
+                const surface = entry.view;
+                const title = if (surface.getTitle()) |title_|
+                    (if (title_.len > 0) title_ else "Untitled")
+                else
+                    "Untitled";
+                const jump_title = try std.fmt.allocPrint(
+                    alloc,
+                    "Focus: {s}",
+                    .{title},
+                );
+                defer alloc.free(jump_title);
+                const pwd = try surface.core().pwd(alloc);
+                defer if (pwd) |value| alloc.free(value);
+                const description = if (pwd) |value|
+                    (if (std.mem.indexOf(u8, title, value) == null) value else "")
+                else
+                    "";
+                try palette.addJump(
+                    jump_title,
+                    description,
+                    @intFromPtr(surface),
+                );
+            }
+        }
+    }
+}
 
 fn activateCommandPalette(
-    _: *anyopaque,
-    _: usize,
-    _: *const CommandPaletteModel.Payload,
-) void {}
+    userdata: *anyopaque,
+    invoking_surface: usize,
+    payload: *const CommandPaletteModel.Payload,
+) void {
+    const self: *Window = @ptrCast(@alignCast(userdata));
+    const app = self.app;
+    const alloc = app.core_app.alloc;
+    switch (payload.*) {
+        .jump => |address| {
+            const destination = app.surfaceByAddress(address) orelse return;
+            destination.present();
+        },
+        .command => |borrowed| {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const action = borrowed.clone(arena.allocator()) catch |err| {
+                log.warn("unable to clone command-palette action error={}", .{err});
+                return;
+            };
+            const surface = app.surfaceByAddress(invoking_surface) orelse return;
+            _ = surface.core().performBindingAction(action) catch |err| {
+                log.warn("unable to perform command-palette action error={}", .{err});
+                return;
+            };
+            // The action may synchronously close Surface/Tab/Window ownership.
+            // Do not access self, app, or surface after this point.
+        },
+    }
+}
 
 pub fn toggleMaximize(self: *Window) void {
     _ = c.ShowWindow(self.hwnd, if (c.IsZoomed(self.hwnd) != 0)

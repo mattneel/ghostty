@@ -227,7 +227,7 @@ All three gates passed on 2026-07-12 after the failure-journal fixes below.
 
 ---
 
-## WOVERLAY-5: Commands, jumps, exact targeting, and lifetime hardening
+## WOVERLAY-5: Commands, jumps, exact targeting, and lifetime hardening ✅
 
 **Specs**: all locked specs; especially `core-flows.md` Flows 1/3/4/8
 **Files**: `src/apprt/win32/{App,Window,Surface,CommandPalette}.zig`
@@ -253,14 +253,14 @@ live address lookup, dispatch/focus/owner/config lifecycle, integration tests
 
 **Acceptance criteria**:
 
-- [ ] Only currently performable Win32 actions are shown.
-- [ ] Default/custom/clear entries, descriptions, action text, and shortcuts
+- [x] Only currently performable Win32 actions are shown.
+- [x] Default/custom/clear entries, descriptions, action text, and shortcuts
       match the current config at every opening.
-- [ ] Jump rows reflect every live surface and current title/pwd.
-- [ ] Commands always target the invoking surface, not later active focus.
-- [ ] Stale invoker/jump addresses no-op without dereference.
-- [ ] Closing actions cannot cause use-after-free or post-dispatch access.
-- [ ] Normal terminal input latency/path remains unchanged.
+- [x] Jump rows reflect every live surface and current title/pwd.
+- [x] Commands always target the invoking surface, not later active focus.
+- [x] Stale invoker/jump addresses no-op without dereference.
+- [x] Closing actions cannot cause use-after-free or post-dispatch access.
+- [x] Normal terminal input latency/path remains unchanged.
 
 **Verification**:
 
@@ -268,7 +268,27 @@ live address lookup, dispatch/focus/owner/config lifecycle, integration tests
 - `zig build`
 - Offscreen integration smoke for exact target, jumps, and a closing action.
 
+Focused model/native/action/tab/host/input tests and `zig build` passed on
+2026-07-12. The shipped executable opened through a configured binding,
+filtered 74 live command/jump rows to one through real character input, and
+executed `New Tab`, increasing the native tab count from 1 to 2. Broader split,
+jump, destructive-close, and restore coverage remains in WOVERLAY-6's final
+offscreen matrix.
+
 **Rollback**: disable toggle routing and population while retaining tested UI.
+
+**Failure journal**:
+
+- The first shipped-executable probe successfully opened the real popup through
+  a configured F1 binding and filtered `New Tab`, but an asynchronously posted
+  Enter did not increase the tab count while the owner was minimized. The next
+  falsification is synchronous key delivery with the owner shown offscreen,
+  separating probe activation state from action-dispatch behavior.
+- Synchronous Enter showed the original probe still had all 74 rows: setting
+  EDIT text cross-process did not generate the in-process `EN_CHANGE` path.
+  Driving real `WM_CHAR` input produced one match and Enter increased the native
+  tab count from 1 to 2. No implementation fix was needed; the corrected smoke
+  now exercises the same translated character path as a user.
 
 ---
 

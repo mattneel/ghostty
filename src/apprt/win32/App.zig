@@ -349,6 +349,10 @@ pub fn performAction(
         .toggle_visibility => {
             for (self.windows.items) |window| window.toggleVisibility();
         },
+        .toggle_command_palette => {
+            const surface = self.targetSurface(target) orelse return false;
+            try surface.window.toggleCommandPalette(surface);
+        },
         .float_window => {
             const surface = self.targetSurface(target) orelse return false;
             surface.setFloating(switch (value) {
@@ -463,7 +467,6 @@ pub fn performAction(
         .toggle_tab_overview,
         .toggle_window_decorations,
         .toggle_quick_terminal,
-        .toggle_command_palette,
         .toggle_background_opacity,
         .goto_window,
         .reset_window_size,
@@ -563,11 +566,41 @@ fn targetSurface(self: *App, target: apprt.Target) ?*Surface {
     };
 }
 
-fn surfaceByAddress(self: *const App, address: usize) ?*Surface {
+pub fn surfaceByAddress(self: *const App, address: usize) ?*Surface {
     for (self.windows.items) |window| {
         if (window.surfaceByAddress(address)) |surface| return surface;
     }
     return null;
+}
+
+/// Whether a binding action is meaningful in the current native Windows
+/// runtime. Command-palette population uses this to avoid advertising actions
+/// that the apprt would reject.
+pub fn commandPaletteActionSupported(action: input.Binding.Action) bool {
+    return switch (action) {
+        .ignore,
+        .unbind,
+        .toggle_command_palette,
+        .toggle_tab_overview,
+        .toggle_window_decorations,
+        .toggle_quick_terminal,
+        .toggle_background_opacity,
+        .goto_window,
+        .reset_window_size,
+        .inspector,
+        .show_gtk_inspector,
+        .prompt_surface_title,
+        .prompt_tab_title,
+        .set_tab_title,
+        .toggle_secure_input,
+        .show_on_screen_keyboard,
+        .check_for_updates,
+        .undo,
+        .redo,
+        => false,
+
+        else => true,
+    };
 }
 
 fn isRendererHwnd(self: *const App, hwnd: c.HWND) bool {
@@ -845,4 +878,17 @@ test "Win32 native controls receive translated characters without changing termi
     try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PACKET));
     try testing.expect(shouldTranslateMessage(true, c.WM_KEYDOWN, c.VK_PROCESSKEY));
     try testing.expect(shouldTranslateMessage(true, c.WM_CHAR, 'A'));
+}
+
+test "Win32 command palette omits unsupported runtime actions" {
+    const testing = std.testing;
+    try testing.expect(commandPaletteActionSupported(.new_tab));
+    try testing.expect(commandPaletteActionSupported(.{ .new_split = .right }));
+    try testing.expect(commandPaletteActionSupported(.open_config));
+    try testing.expect(commandPaletteActionSupported(.toggle_readonly));
+    try testing.expect(!commandPaletteActionSupported(.toggle_command_palette));
+    try testing.expect(!commandPaletteActionSupported(.{ .goto_window = .next }));
+    try testing.expect(!commandPaletteActionSupported(.{ .inspector = .toggle }));
+    try testing.expect(!commandPaletteActionSupported(.prompt_surface_title));
+    try testing.expect(!commandPaletteActionSupported(.undo));
 }

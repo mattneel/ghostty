@@ -873,6 +873,8 @@ test "Win32 command palette owns native controls, filters, and activates" {
         activations: usize = 0,
         invocation: usize = 0,
         action: ?input.Binding.Action.Key = null,
+        palette: ?*CommandPalette = null,
+        destroy_on_activate: bool = false,
 
         fn populate(userdata: *anyopaque, palette: *CommandPalette) anyerror!void {
             _ = userdata;
@@ -901,6 +903,7 @@ test "Win32 command palette owns native controls, filters, and activates" {
                 .command => |action| action,
                 .jump => null,
             };
+            if (self.destroy_on_activate) self.palette.?.deinit();
         }
 
         fn ownerProc(
@@ -982,6 +985,7 @@ test "Win32 command palette owns native controls, filters, and activates" {
         .populate = Test.populate,
         .activate = Test.activate,
     });
+    state.palette = &palette;
     defer palette.deinit();
     try palette.showWithMode(99, .{
         .left = -32_000,
@@ -1076,4 +1080,15 @@ test "Win32 command palette owns native controls, filters, and activates" {
     _ = c.SendMessageW(palette.hwnd, c.WM_ACTIVATE, c.WA_INACTIVE, 0);
     try testing.expect(!palette.isVisible());
     try testing.expectEqual(@as(usize, 2), state.activations);
+
+    try palette.showWithMode(103, .{
+        .left = -32_000,
+        .top = -32_000,
+        .right = -31_200,
+        .bottom = -31_400,
+    }, .offscreen_no_activate);
+    state.destroy_on_activate = true;
+    _ = c.SendMessageW(palette.query, c.WM_KEYDOWN, c.VK_RETURN, 0);
+    try testing.expect(!palette.initialized);
+    try testing.expectEqual(@as(usize, 3), state.activations);
 }
