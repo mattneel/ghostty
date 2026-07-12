@@ -194,6 +194,7 @@ pub fn init(
             .navigate = searchNavigate,
             .end = searchEnd,
             .focus_changed = chromeFocusChanged,
+            .layout_changed = chromeLayoutChanged,
         },
     );
     errdefer self.search_overlay.deinit();
@@ -503,8 +504,9 @@ fn layoutHost(self: *Surface) void {
         height,
         dpi,
         self.scrollbar.gutterWidth(dpi),
+        0,
     );
-    self.key_state_overlay.layout(width, height, dpi);
+    self.key_state_overlay.layout(width, height, dpi, 0);
     self.layoutInactiveOverlay(0, 0, width, height, self.inactive_overlay_visible);
 }
 
@@ -645,6 +647,11 @@ fn chromeFocusChanged(
         return;
     };
     if (focused) self.app.core_app.focusSurface(&self.core_surface);
+}
+
+fn chromeLayoutChanged(userdata: *anyopaque) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    self.layoutHost();
 }
 
 pub fn present(self: *Surface) void {

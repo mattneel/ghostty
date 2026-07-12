@@ -27,6 +27,7 @@ pub const Callbacks = struct {
     navigate: *const fn (*anyopaque, Direction) void,
     end: *const fn (*anyopaque) void,
     focus_changed: *const fn (*anyopaque, bool, usize) void,
+    layout_changed: *const fn (*anyopaque) void,
 };
 
 const Drag = struct {
@@ -69,6 +70,7 @@ model: SearchModel = .{},
 corner: Corner = .top_right,
 dpi: c.UINT = c.USER_DEFAULT_SCREEN_DPI,
 right_inset: i32 = 0,
+bottom_inset: i32 = 0,
 preferred_focus: bool = false,
 setting_text: bool = false,
 drag: ?Drag = null,
@@ -229,10 +231,12 @@ pub fn layout(
     parent_height: i32,
     dpi_: c.UINT,
     right_inset: i32,
+    bottom_inset: i32,
 ) void {
     if (self.hwnd == null) return;
     self.dpi = control_font.normalizeDpi(dpi_);
     self.right_inset = @max(0, right_inset);
+    self.bottom_inset = @max(0, bottom_inset);
     if (parent_width <= 0 or parent_height <= 0) {
         _ = c.ShowWindow(self.hwnd, c.SW_HIDE);
         return;
@@ -240,7 +244,10 @@ pub fn layout(
 
     const m = metrics(self.dpi);
     const available_width = @max(0, parent_width - m.margin * 2 - self.right_inset);
-    const available_height = @max(0, parent_height - m.margin * 2);
+    const available_height = @max(
+        0,
+        parent_height - m.margin * 2 - self.bottom_inset,
+    );
     const width = @min(m.width(), available_width);
     const height = @min(m.height(), available_height);
     if (width <= 0 or height <= 0) {
@@ -261,7 +268,7 @@ pub fn layout(
     else
         m.margin;
     const y = if (bottom)
-        @max(m.margin, parent_height - m.margin - height)
+        @max(m.margin, parent_height - self.bottom_inset - m.margin - height)
     else
         m.margin;
     var flags: c.UINT = c.SWP_NOACTIVATE;
@@ -285,6 +292,15 @@ pub fn surfaceFocused(self: *SearchOverlay) void {
 
 pub fn isActive(self: *const SearchOverlay) bool {
     return self.model.active;
+}
+
+pub fn topRightReservedHeight(
+    self: *const SearchOverlay,
+    dpi_: c.UINT,
+) i32 {
+    if (!self.model.active or self.corner != .top_right) return 0;
+    const m = metrics(control_font.normalizeDpi(dpi_));
+    return m.margin + m.height();
 }
 
 pub fn windowProc(
@@ -401,6 +417,7 @@ fn layoutFromParent(self: *SearchOverlay) void {
         @max(0, rect.bottom - rect.top),
         c.GetDpiForWindow(self.parent),
         self.right_inset,
+        self.bottom_inset,
     );
 }
 
@@ -588,6 +605,7 @@ fn finishDrag(self: *SearchOverlay, release_capture: bool) void {
     if (c.ScreenToClient(self.parent, &center) == 0) return;
     const right = center.x >= @divTrunc(parent_rect.right - parent_rect.left, 2);
     const bottom = center.y >= @divTrunc(parent_rect.bottom - parent_rect.top, 2);
+    const previous_corner = self.corner;
     self.corner = if (bottom)
         (if (right) .bottom_right else .bottom_left)
     else if (right)
@@ -595,6 +613,9 @@ fn finishDrag(self: *SearchOverlay, release_capture: bool) void {
     else
         .top_left;
     self.layoutFromParent();
+    if (self.corner != previous_corner) {
+        self.callbacks.layout_changed(self.callbacks.userdata);
+    }
 }
 
 fn clearControl(self: *SearchOverlay, hwnd: c.HWND) void {
@@ -705,6 +726,7 @@ test "Win32 search overlay owns Unicode controls, debounce, keys, and DPI" {
         next_count: usize = 0,
         previous_count: usize = 0,
         end_count: usize = 0,
+        layout_count: usize = 0,
 
         fn search(userdata: *anyopaque, query: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(userdata));
@@ -727,6 +749,11 @@ test "Win32 search overlay owns Unicode controls, debounce, keys, and DPI" {
         }
 
         fn focusChanged(_: *anyopaque, _: bool, _: usize) void {}
+
+        fn layoutChanged(userdata: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            self.layout_count += 1;
+        }
 
         fn windowProc(
             hwnd: c.HWND,
@@ -823,6 +850,7 @@ test "Win32 search overlay owns Unicode controls, debounce, keys, and DPI" {
         .navigate = Test.navigate,
         .end = Test.end,
         .focus_changed = Test.focusChanged,
+        .layout_changed = Test.layoutChanged,
     });
     defer overlay.deinit();
     try testing.expectEqual(parent, c.GetParent(overlay.hwnd));
@@ -908,12 +936,38 @@ test "Win32 search overlay owns Unicode controls, debounce, keys, and DPI" {
     try overlay.updateDpi(192);
     const scaled_logfont = try control_font.logFont(overlay.font.handle);
     try testing.expect(@abs(scaled_logfont.lfHeight) > @abs(normal_logfont.lfHeight));
-    overlay.layout(640, 480, 192, 40);
+    overlay.layout(640, 480, 192, 40, 80);
     var overlay_rect: c.RECT = undefined;
     try testing.expect(c.GetWindowRect(overlay.hwnd, &overlay_rect) != 0);
     var bottom_right: c.POINT = .{ .x = overlay_rect.right, .y = overlay_rect.bottom };
     try testing.expect(c.ScreenToClient(parent, &bottom_right) != 0);
     try testing.expect(bottom_right.x <= 640 - 40);
+    try testing.expect(overlay.topRightReservedHeight(192) > 0);
+
+    overlay.corner = .bottom_right;
+    overlay.layout(640, 480, 96, 40, 80);
+    try testing.expectEqual(@as(i32, 0), overlay.topRightReservedHeight(96));
+    try testing.expect(c.GetWindowRect(overlay.hwnd, &overlay_rect) != 0);
+    bottom_right = .{ .x = overlay_rect.right, .y = overlay_rect.bottom };
+    try testing.expect(c.ScreenToClient(parent, &bottom_right) != 0);
+    try testing.expect(bottom_right.y <= 480 - 80);
+
+    try testing.expect(c.SetWindowPos(
+        overlay.hwnd,
+        null,
+        0,
+        300,
+        0,
+        0,
+        c.SWP_NOSIZE | c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+    ) != 0);
+    overlay.drag = .{
+        .pointer = .{ .x = 0, .y = 0 },
+        .origin = .{ .x = 0, .y = 300 },
+    };
+    overlay.finishDrag(false);
+    try testing.expectEqual(Corner.bottom_left, overlay.corner);
+    try testing.expectEqual(@as(usize, 1), state.layout_count);
 
     _ = c.SendMessageW(overlay.edit, c.WM_KEYDOWN, c.VK_ESCAPE, 0);
     try testing.expectEqual(@as(usize, 1), state.end_count);

@@ -34,6 +34,7 @@ font: control_font.Message = .{},
 model: KeyStateModel = .{},
 position: Position = .bottom,
 dpi: c.UINT = c.USER_DEFAULT_SCREEN_DPI,
+bottom_inset: i32 = 0,
 text_width: i32 = 0,
 text_height: i32 = 0,
 drag: ?Drag = null,
@@ -142,9 +143,11 @@ pub fn layout(
     parent_width: i32,
     parent_height: i32,
     dpi_: c.UINT,
+    bottom_inset: i32,
 ) void {
     if (self.hwnd == null) return;
     self.dpi = control_font.normalizeDpi(dpi_);
+    self.bottom_inset = @max(0, bottom_inset);
     if (!self.model.hasState() or parent_width <= 0 or parent_height <= 0) {
         _ = c.ShowWindow(self.hwnd, c.SW_HIDE);
         return;
@@ -152,7 +155,14 @@ pub fn layout(
 
     const m = metrics(self.dpi);
     const available_width = @max(0, parent_width - m.margin * 2);
-    const available_height = @max(0, parent_height - m.margin * 2);
+    const reserved_bottom = switch (self.position) {
+        .top => 0,
+        .bottom => self.bottom_inset,
+    };
+    const available_height = @max(
+        0,
+        parent_height - m.margin * 2 - reserved_bottom,
+    );
     const width = @min(
         available_width,
         @max(1, self.text_width + m.horizontal_padding * 2),
@@ -169,7 +179,10 @@ pub fn layout(
     const x = @max(0, @divTrunc(parent_width - width, 2));
     const y = switch (self.position) {
         .top => m.margin,
-        .bottom => @max(m.margin, parent_height - m.margin - height),
+        .bottom => @max(
+            m.margin,
+            parent_height - reserved_bottom - m.margin - height,
+        ),
     };
     if (c.SetWindowPos(
         self.hwnd,
@@ -245,6 +258,7 @@ fn layoutFromParent(self: *KeyStateOverlay) void {
         @max(0, rect.right - rect.left),
         @max(0, rect.bottom - rect.top),
         self.dpi,
+        self.bottom_inset,
     );
 }
 
@@ -399,6 +413,27 @@ test "Win32 key state indicator owns native text, DPI, and visibility" {
         "Key table: resize  |  Key sequence: Ctrl+W …",
         utf8,
     );
+
+    overlay.layout(640, 400, 96, 80);
+    var indicator_rect: c.RECT = undefined;
+    try testing.expect(c.GetWindowRect(indicator, &indicator_rect) != 0);
+    var bottom: c.POINT = .{
+        .x = indicator_rect.right,
+        .y = indicator_rect.bottom,
+    };
+    try testing.expect(c.ScreenToClient(parent, &bottom) != 0);
+    try testing.expect(bottom.y <= 400 - 80);
+
+    overlay.position = .top;
+    overlay.layout(640, 400, 96, 80);
+    try testing.expect(c.GetWindowRect(indicator, &indicator_rect) != 0);
+    var top: c.POINT = .{
+        .x = indicator_rect.left,
+        .y = indicator_rect.top,
+    };
+    try testing.expect(c.ScreenToClient(parent, &top) != 0);
+    try testing.expectEqual(metrics(96).margin, top.y);
+    overlay.position = .bottom;
 
     try overlay.updateDpi(96);
     const normal = try control_font.logFont(overlay.font.handle);

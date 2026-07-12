@@ -177,14 +177,15 @@ right gutter, tiny panes, callback-time destruction, and invalid-parent unwind.
 
 ---
 
-## WSTATUS-4: Coordinate status with search and key-state layout
+## WSTATUS-4: Coordinate status with search and key-state layout ✅
 
 **Specs**: `core-flows.md` Flow 6 and coexistence edge cases,
 `tech-plan.md` Existing overlay interface extensions
-**Files**: `src/apprt/win32/{SearchOverlay,KeyStateOverlay}.zig`,
+**Files**: `src/apprt/win32/{SearchOverlay,KeyStateOverlay,Surface}.zig`,
 related hidden tests, ticket verification journal
 **Touch list**: search bottom inset, top-right reservation, drag relayout callback,
-key-state bottom inset, zero-inset compatibility, small-pane/DPI tests
+key-state bottom inset, production relayout callback, zero-inset compatibility,
+small-pane/DPI tests
 **Dependencies**: WSTATUS-3
 **Effort**: medium
 **Parallel group**: none
@@ -205,12 +206,12 @@ key-state bottom inset, zero-inset compatibility, small-pane/DPI tests
 
 **Acceptance criteria**:
 
-- [ ] Zero insets preserve all existing search/key-state behavior.
-- [ ] Bottom search and bottom key-state controls clear a visible banner inset.
-- [ ] Top-right search reports sufficient space for the read-only button.
-- [ ] Search drag completion requests one Surface relayout without recursion.
-- [ ] Insets clamp safely for panes smaller than the overlay metrics.
-- [ ] Existing Unicode search, drag, focus, and key-state tests remain green.
+- [x] Zero insets preserve all existing search/key-state behavior.
+- [x] Bottom search and bottom key-state controls clear a visible banner inset.
+- [x] Top-right search reports sufficient space for the read-only button.
+- [x] Search drag completion requests one Surface relayout without recursion.
+- [x] Insets clamp safely for panes smaller than the overlay metrics.
+- [x] Existing Unicode search, drag, focus, and key-state tests remain green.
 
 **Verification**:
 
@@ -220,8 +221,19 @@ key-state bottom inset, zero-inset compatibility, small-pane/DPI tests
 - `zig fmt --check src/apprt/win32/SearchOverlay.zig src/apprt/win32/KeyStateOverlay.zig`
 - `git diff --check`
 
+All five gates passed on 2026-07-12. The hidden search test verifies right and
+bottom reservations plus exactly one callback when a drag changes corners; the
+key-state test verifies bottom-only reservation and top-position independence.
+
 **Rollback**: pass zero insets/remove reservation callbacks and revert both
 internal signature changes without affecting standalone status modules.
+
+**Failure journal**:
+
+- The first search geometry run expected a synthetic drag moved to `x = 0` to
+  snap bottom-right. The native snap correctly classified its center as
+  bottom-left; changed only the fixture expectation. Bottom-inset geometry had
+  already passed.
 
 ---
 
