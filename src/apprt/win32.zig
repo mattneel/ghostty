@@ -11,6 +11,7 @@ pub const ControlFont = @import("win32/ControlFont.zig");
 pub const FocusModel = @import("win32/FocusModel.zig");
 pub const FocusRestore = @import("win32/FocusRestore.zig");
 pub const TsfModel = @import("win32/TsfModel.zig");
+pub const TsfManager = @import("win32/TsfManager.zig");
 pub const ScrollbarModel = @import("win32/ScrollbarModel.zig");
 pub const Scrollbar = @import("win32/Scrollbar.zig");
 pub const SearchModel = @import("win32/SearchModel.zig");

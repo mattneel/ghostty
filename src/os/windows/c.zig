@@ -13,6 +13,8 @@ pub const c = @cImport({
     @cInclude("commctrl.h");
     @cInclude("shellapi.h");
     @cInclude("oleacc.h");
+    @cInclude("msctf.h");
+    @cInclude("textstor.h");
     @cInclude("d3d11.h");
     @cInclude("dxgi1_3.h");
     @cInclude("d3dcompiler.h");
@@ -25,6 +27,8 @@ test {
     _ = c.InitCommonControlsEx;
     _ = c.SetWindowSubclass;
     _ = c.AccessibleObjectFromWindow;
+    _ = c.ITfThreadMgr;
+    _ = c.ITextStoreACP;
     _ = c.D3D11CreateDevice;
     _ = c.D3DCompile;
 }
