@@ -1,4 +1,4 @@
-<!-- status: locked for implementation (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Technical Plan: Native Windows Focus and Accessibility Hierarchy
 
 ## Modules
@@ -40,4 +40,3 @@
 - In-process event-hook tests only if deterministic and noninterfering.
 - Targeted Win32/focus/accessibility/input/tab/split tests, `zig build`,
   `zig build -Dapp-runtime=none`, then full `zig build test`.
-

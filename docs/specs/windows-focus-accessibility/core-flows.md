@@ -1,4 +1,4 @@
-<!-- status: locked for implementation (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Core Flows: Native Windows Focus and Accessibility Hierarchy
 
 ## Native focus transition
@@ -60,4 +60,3 @@
 | Active Surface destroyed | Blur old identity; successor focuses only if owner is eligible. |
 | Title/split order changes | Refresh semantic names, then send event. |
 | Decorative overlay queried | Not a control/content element. |
-

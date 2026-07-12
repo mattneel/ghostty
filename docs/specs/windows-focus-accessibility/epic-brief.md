@@ -1,4 +1,4 @@
-<!-- status: locked for implementation (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 <!-- epic-slug: windows-focus-accessibility -->
 # Epic Brief: Native Windows Focus and Accessibility Hierarchy
 
@@ -61,4 +61,3 @@ contract, leaving the otherwise useful native-control tree unnamed and noisy.
 - Teardown clears annotations and focus state without COM/HWND lifetime leaks.
 - Focused tests, compatibility build, production build, and full suite pass
   before the parity item is checked.
-

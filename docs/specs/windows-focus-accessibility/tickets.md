@@ -1,4 +1,4 @@
-<!-- status: implementation in progress (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tickets: Native Windows Focus and Accessibility Hierarchy
 
 ## WFA-1: Focus model and owner gating
@@ -69,7 +69,21 @@ ordinary terminal Tab traversal and `TCS_FOCUSNEVER` remain unchanged.
 
 ## WFA-5: Regression and parity completion
 
-- [ ] Audit every success criterion and non-goal boundary.
-- [ ] Run focused, compatibility, production, full-suite, formatting, diff, and process gates.
-- [ ] Mark specs verified and check only `Correct focus and accessibility hierarchy`.
-- [ ] Commit locally; do not push.
+- [x] Audit every success criterion and non-goal boundary.
+- [x] Run focused, compatibility, production, full-suite, formatting, diff, and process gates.
+- [x] Mark specs verified and check only `Correct focus and accessibility hierarchy`.
+- [x] Commit locally; do not push.
+
+Completed on 2026-07-12. The pure focus/restore models, real accessibility
+property-service/`IAccessible` tests, lazy popup labels, status controls, broad
+hidden Win32 suite, input, split, and Tab filters passed. `zig build`,
+`zig build -Dapp-runtime=none`, and the complete `zig build test` repository
+suite passed; the final full run completed in 314.3 seconds while the machine
+was in normal use. Formatting, diff, worktree, and process audits were clean.
+
+Verification used only pure tests and offscreen `WS_EX_TOOLWINDOW` fixtures;
+where native visibility semantics were required they used `SW_SHOWNA`. No test
+called a foreground-window API, activated Ghostty, moved the cursor, injected
+input, or left a Ghostty process running. UIA Text/Text2, TSF, caret/selection/
+live-output events, accessible split actions, manual screen-reader testing, and
+high-contrast theming remain explicitly unchecked in their own parity items.
