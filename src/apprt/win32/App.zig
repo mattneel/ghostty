@@ -14,6 +14,7 @@ const Surface = @import("Surface.zig");
 const Tab = @import("Tab.zig");
 const Window = @import("Window.zig");
 const SearchOverlay = @import("SearchOverlay.zig");
+const CommandPalette = @import("CommandPalette.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -32,6 +33,7 @@ window_class_registered: bool = false,
 tab_content_class_registered: bool = false,
 surface_host_class_registered: bool = false,
 search_overlay_class_registered: bool = false,
+command_palette_class_registered: bool = false,
 split_overlay_class_registered: bool = false,
 surface_class_registered: bool = false,
 com_initialized: bool = false,
@@ -103,6 +105,14 @@ pub fn terminate(self: *App) void {
             log.warn("unable to unregister Win32 split overlay class error={d}", .{c.GetLastError()});
         }
         self.split_overlay_class_registered = false;
+    }
+    if (self.command_palette_class_registered) {
+        if (c.UnregisterClassW(native.command_palette_class_name, self.instance) == 0) {
+            log.warn("unable to unregister Win32 command-palette class error={d}", .{
+                c.GetLastError(),
+            });
+        }
+        self.command_palette_class_registered = false;
     }
     if (self.search_overlay_class_registered) {
         if (c.UnregisterClassW(native.search_overlay_class_name, self.instance) == 0) {
@@ -650,7 +660,8 @@ fn openExternal(self: *const App, target: []const u8) !void {
 fn registerWindowClass(self: *App) !void {
     var controls: c.INITCOMMONCONTROLSEX = .{
         .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
-        .dwICC = c.ICC_TAB_CLASSES,
+        .dwICC = c.ICC_TAB_CLASSES | c.ICC_STANDARD_CLASSES |
+            c.ICC_LISTVIEW_CLASSES,
     };
     if (c.InitCommonControlsEx(&controls) == 0)
         return error.InitCommonControlsFailed;
@@ -747,6 +758,28 @@ fn registerWindowClass(self: *App) !void {
     errdefer {
         _ = c.UnregisterClassW(native.search_overlay_class_name, self.instance);
         self.search_overlay_class_registered = false;
+    }
+
+    const command_palette_class: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = c.CS_HREDRAW | c.CS_VREDRAW,
+        .lpfnWndProc = CommandPalette.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = self.instance,
+        .hIcon = null,
+        .hCursor = arrow_cursor,
+        .hbrBackground = c.GetSysColorBrush(c.COLOR_WINDOW),
+        .lpszMenuName = null,
+        .lpszClassName = native.command_palette_class_name,
+        .hIconSm = null,
+    };
+    if (c.RegisterClassExW(&command_palette_class) == 0)
+        return error.RegisterCommandPaletteClassFailed;
+    self.command_palette_class_registered = true;
+    errdefer {
+        _ = c.UnregisterClassW(native.command_palette_class_name, self.instance);
+        self.command_palette_class_registered = false;
     }
 
     const split_overlay_class: c.WNDCLASSEXW = .{

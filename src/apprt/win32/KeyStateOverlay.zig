@@ -8,6 +8,7 @@ const c = @import("../../os/windows/c.zig").c;
 const control_font = @import("ControlFont.zig");
 const KeyLabel = @import("KeyLabel.zig");
 const KeyStateModel = @import("KeyStateModel.zig");
+const native = @import("native.zig");
 
 const log = std.log.scoped(.win32);
 const subclass_id: c.UINT_PTR = 1;
@@ -190,9 +191,8 @@ pub fn handleColor(
 ) ?c.LRESULT {
     if (self.hwnd == null or @as(usize, @bitCast(lparam)) != @intFromPtr(self.hwnd))
         return null;
-    const dc: c.HDC = @ptrFromInt(wparam);
-    _ = c.SetTextColor(dc, c.GetSysColor(c.COLOR_INFOTEXT));
-    _ = c.SetBkColor(dc, c.GetSysColor(c.COLOR_INFOBK));
+    _ = native.setTextColorAddress(wparam, c.GetSysColor(c.COLOR_INFOTEXT));
+    _ = native.setBkColorAddress(wparam, c.GetSysColor(c.COLOR_INFOBK));
     const brush = c.GetSysColorBrush(c.COLOR_INFOBK) orelse return null;
     return @bitCast(@intFromPtr(brush));
 }

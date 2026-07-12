@@ -10,6 +10,8 @@ const Surface = @import("Surface.zig");
 const Tab = @import("Tab.zig");
 const tab_model = @import("TabModel.zig");
 const control_font = @import("ControlFont.zig");
+const CommandPalette = @import("CommandPalette.zig");
+const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -25,6 +27,7 @@ app: *App,
 hwnd: c.HWND = null,
 tab_control: c.HWND = null,
 tab_font: control_font.Message = .{},
+command_palette: CommandPalette = .{},
 tabs: Tabs = .{},
 closing: bool = false,
 tab_bar_visible: bool = false,
@@ -101,6 +104,18 @@ pub fn init(self: *Window, app: *App) !void {
         tabs_subclass_id,
         @intFromPtr(self),
     ) == 0) return error.SetWindowSubclassFailed;
+
+    self.command_palette.init(
+        app.core_app.alloc,
+        app.instance,
+        hwnd,
+        native.command_palette_class_name,
+        .{
+            .userdata = self,
+            .populate = populateCommandPalette,
+            .activate = activateCommandPalette,
+        },
+    );
 }
 
 pub fn deinit(self: *Window) void {
@@ -108,6 +123,7 @@ pub fn deinit(self: *Window) void {
     self.closing = true;
 
     self.drag_tab = null;
+    self.command_palette.deinit();
     if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
         _ = c.RemoveWindowSubclass(
             self.tab_control,
@@ -436,6 +452,7 @@ pub fn surfaceTitleChanged(self: *Window, surface: *Surface) void {
 }
 
 pub fn refreshConfiguration(self: *Window) void {
+    self.command_palette.ownerHidden();
     self.refreshTabBarVisibility();
     self.rebuildControlItems();
     for (self.tabs.slice()) |tab| tab.layout();
@@ -454,6 +471,17 @@ pub fn present(self: *Window) void {
     _ = c.SetForegroundWindow(self.hwnd);
     self.focusActive();
 }
+
+fn populateCommandPalette(
+    _: *anyopaque,
+    _: *CommandPalette,
+) anyerror!void {}
+
+fn activateCommandPalette(
+    _: *anyopaque,
+    _: usize,
+    _: *const CommandPaletteModel.Payload,
+) void {}
 
 pub fn toggleMaximize(self: *Window) void {
     _ = c.ShowWindow(self.hwnd, if (c.IsZoomed(self.hwnd) != 0)
@@ -931,6 +959,7 @@ pub fn windowProc(
         },
         c.WM_SIZE => {
             if (wparam == c.SIZE_MINIMIZED) {
+                window.command_palette.ownerHidden();
                 for (window.tabs.slice()) |tab| {
                     tab.setParentVisible(false);
                 }
@@ -941,6 +970,7 @@ pub fn windowProc(
             return 0;
         },
         c.WM_SHOWWINDOW => {
+            if (wparam == 0) window.command_palette.ownerHidden();
             window.updateSurfaceVisibilityForParent(
                 wparam != 0 and c.IsIconic(hwnd) == 0,
             );
@@ -996,6 +1026,7 @@ pub fn windowProc(
                 log.warn("unable to refresh tab font for settings change error={}", .{err});
             };
             for (window.tabs.slice()) |tab| tab.refreshSystemSettings();
+            window.command_palette.refreshSystemSettings();
             window.layout();
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },

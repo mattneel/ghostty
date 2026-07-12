@@ -15,6 +15,9 @@ pub const surface_host_class_name = @import("std").unicode.utf8ToUtf16LeStringLi
 pub const search_overlay_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttySearchOverlay",
 );
+pub const command_palette_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttyCommandPalette",
+);
 pub const tab_content_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttyTabContent",
 );
@@ -23,6 +26,9 @@ pub const split_overlay_class_name = @import("std").unicode.utf8ToUtf16LeStringL
 );
 pub const tab_control_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "SysTabControl32",
+);
+pub const list_view_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "SysListView32",
 );
 pub const default_window_title = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "Ghostty",
@@ -50,6 +56,7 @@ pub const cursor_help: u16 = 32651;
 // relax only this parameter to the byte-aligned representation Windows uses.
 const ResourceName = *align(1) const u16;
 const UnalignedHwnd = *align(1) c.struct_HWND__;
+const UnalignedHdc = *align(1) c.struct_HDC__;
 
 extern "user32" fn LoadCursorW(
     instance: c.HINSTANCE,
@@ -75,6 +82,16 @@ extern "user32" fn SetWindowPos(
     height: c_int,
     flags: c.UINT,
 ) callconv(.winapi) c.BOOL;
+
+extern "gdi32" fn SetTextColor(
+    dc: UnalignedHdc,
+    color: c.COLORREF,
+) callconv(.winapi) c.COLORREF;
+
+extern "gdi32" fn SetBkColor(
+    dc: UnalignedHdc,
+    color: c.COLORREF,
+) callconv(.winapi) c.COLORREF;
 
 inline fn intResource(id: u16) ResourceName {
     return @ptrFromInt(@as(usize, id));
@@ -119,6 +136,16 @@ pub inline fn setWindowPosAfter(
         height,
         flags,
     );
+}
+
+/// GDI handles carried through WPARAM are opaque integers and may not satisfy
+/// the alignment inferred by translated pointer declarations.
+pub inline fn setTextColorAddress(dc: usize, color: c.COLORREF) c.COLORREF {
+    return SetTextColor(@ptrFromInt(dc), color);
+}
+
+pub inline fn setBkColorAddress(dc: usize, color: c.COLORREF) c.COLORREF {
+    return SetBkColor(@ptrFromInt(dc), color);
 }
 
 test "Win32 special insert-after handles do not require pointer alignment" {

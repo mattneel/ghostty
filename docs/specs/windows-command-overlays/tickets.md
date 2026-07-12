@@ -166,7 +166,7 @@ Both gates passed on 2026-07-12.
 
 ---
 
-## WOVERLAY-4: Native Window command-palette popup
+## WOVERLAY-4: Native Window command-palette popup ✅
 
 **Specs**: `core-flows.md` Flows 1–3/5, `tech-plan.md` Native Interaction
 **Files**: `src/apprt/win32/{CommandPalette,App,Window,native}.zig`,
@@ -195,13 +195,13 @@ keyboard/mouse filtering and dismissal, DPI/font/layout, hidden-HWND tests
 
 **Acceptance criteria**:
 
-- [ ] Popup uses native accessible controls and real row/description text.
-- [ ] Query accepts Unicode/IME through the standard native message path.
-- [ ] Keyboard navigation wraps; Enter/mouse activate; Escape/close dismiss.
-- [ ] No-match state is explicit and Enter is a no-op.
-- [ ] Query resets and current data rebuilds on each show.
-- [ ] Outside/external focus and owner hide/minimize never reactivate Ghostty.
-- [ ] DPI/settings updates replace fonts without leaks or tiny controls.
+- [x] Popup uses native accessible controls and real row/description text.
+- [x] Query accepts Unicode/IME through the standard native message path.
+- [x] Keyboard navigation wraps; Enter/mouse activate; Escape/close dismiss.
+- [x] No-match state is explicit and Enter is a no-op.
+- [x] Query resets and current data rebuilds on each show.
+- [x] Outside/external focus and owner hide/minimize never reactivate Ghostty.
+- [x] DPI/settings updates replace fonts without leaks or tiny controls.
 
 **Verification**:
 
@@ -209,7 +209,21 @@ keyboard/mouse filtering and dismissal, DPI/font/layout, hidden-HWND tests
 - `zig build test -Dtest-filter="Win32 native controls receive"`
 - `zig build`
 
+All three gates passed on 2026-07-12 after the failure-journal fixes below.
+
 **Rollback**: unregister/remove the popup and Window field; retain pure model.
+
+**Failure journal**:
+
+- The first focused compile rejected a local `controls` array because Zig does
+  not allow it to shadow the control-list helper declaration. Renamed the local
+  to `focus_controls`; behavior and focus ordering are unchanged.
+- Filtering caused a real `WM_CTLCOLORSTATIC` callback whose HDC handle had
+  opaque low bits that violated the translated pointer alignment. Added the
+  same narrow alignment-safe ABI adapter pattern already used for HWND
+  sentinels, and applied it to both palette and key-state system-color paths.
+- The shared HDC adapter follow-up initially omitted the `native.zig` import in
+  `KeyStateOverlay.zig`. Added the direct import; no behavior changed.
 
 ---
 
