@@ -68,6 +68,7 @@ pending_text_change: ?c.TS_TEXTCHANGE = null,
 pending_selection_change: bool = false,
 pending_preedit: bool = false,
 pending_commit: ?[]u16 = null,
+last_text_rect: ?c.RECT = null,
 detached: bool = false,
 
 pub fn create(
@@ -131,6 +132,7 @@ pub fn detach(self: *TsfTextStore) void {
     self.cancelComposition();
     self.callbacks = .{};
     self.hwnd = null;
+    self.last_text_rect = null;
     self.detached = true;
 }
 
@@ -139,6 +141,9 @@ pub fn notifyLayoutChanged(self: *TsfTextStore) void {
     if (self.lock_flags != 0) return;
     const sink = self.sink orelse return;
     if (self.sink_mask & c.TS_AS_LAYOUT_CHANGE == 0) return;
+    const next = self.textRect();
+    if (optionalRectEqual(self.last_text_rect, next)) return;
+    self.last_text_rect = next;
     _ = call(sink, "OnLayoutChange", .{ c.TS_LC_CHANGE, view_cookie });
 }
 
@@ -165,20 +170,10 @@ fn hasWriteLock(self: *const TsfTextStore) bool {
     return self.lock_flags & c.TS_LF_READWRITE == c.TS_LF_READWRITE;
 }
 
-fn queueTextChange(self: *TsfTextStore, change: TsfModel.TextChange) void {
-    const value: c.TS_TEXTCHANGE = .{
-        .acpStart = @intCast(change.start),
-        .acpOldEnd = @intCast(change.old_end),
-        .acpNewEnd = @intCast(change.new_end),
-    };
-    if (self.pending_text_change) |*pending| {
-        pending.acpStart = @min(pending.acpStart, value.acpStart);
-        pending.acpOldEnd = @max(pending.acpOldEnd, value.acpOldEnd);
-        pending.acpNewEnd = value.acpNewEnd;
-    } else {
-        self.pending_text_change = value;
-    }
-    self.pending_selection_change = true;
+fn queueMutationPublication(self: *TsfTextStore) void {
+    // TSF initiated this change and already knows its exact result from the
+    // method outputs. Echoing it through OnTextChange/OnSelectionChange is
+    // explicitly forbidden; only publish composition state to Ghostty core.
     if (self.model.compositionRange() != null) self.pending_preedit = true;
 }
 
@@ -190,6 +185,7 @@ fn flushAfterLock(self: *TsfTextStore) void {
         if (self.callbacks.preedit) |callback| {
             callback(self.callbacks.userdata, self.model.compositionText());
         }
+        self.notifyLayoutChanged();
     }
     if (self.pending_commit) |committed| {
         self.pending_commit = null;
@@ -436,7 +432,6 @@ fn textSetSelection(
         selection[0].acpEnd,
         if (selection[0].style.ase == c.TS_AE_START) .start else .end,
     ) catch |err| return modelHresult(err);
-    self.pending_selection_change = true;
     return c.S_OK;
 }
 
@@ -460,14 +455,26 @@ fn textGetText(
     next[0] = start;
     const self = fromText(this);
     if (!self.hasReadLock()) return c.TS_E_NOLOCK;
-    var empty: [0]u16 = .{};
-    const output = if (plain_capacity == 0) empty[0..] else plain[0..plain_capacity];
-    const result = self.model.getText(start, end, output) catch |err|
+    const range_ = self.model.validateRange(start, end) catch |err|
         return modelHresult(err);
-    plain_count[0] = result.copied;
-    next[0] = @intCast(result.next);
-    if (result.copied > 0 and run_capacity > 0) {
-        runs[0] = .{ .uCount = result.copied, .type = c.TS_RT_PLAIN };
+    const plain_units: u32 = @min(range_.len(), @as(u32, @intCast(plain_capacity)));
+    if (plain_units > 0) {
+        @memcpy(plain[0..plain_units], self.model.slice()[range_.start..][0..plain_units]);
+    }
+    plain_count[0] = plain_units;
+
+    // Plain and run buffers are independently optional. If both are present,
+    // describe the returned plain span; if only runs were requested, one run
+    // can describe the complete requested range.
+    const referenced: u32 = if (plain_capacity > 0)
+        plain_units
+    else if (run_capacity > 0)
+        range_.len()
+    else
+        0;
+    next[0] = @intCast(range_.start + referenced);
+    if (referenced > 0 and run_capacity > 0) {
+        runs[0] = .{ .uCount = referenced, .type = c.TS_RT_PLAIN };
         run_count[0] = 1;
     }
     return c.S_OK;
@@ -489,7 +496,7 @@ fn textSetText(
     const change = self.model.replace(start, end, replacement) catch |err|
         return modelHresult(err);
     output[0] = textChange(change);
-    self.queueTextChange(change);
+    self.queueMutationPublication();
     return c.S_OK;
 }
 
@@ -545,7 +552,13 @@ fn textInsertTextAtSelection(
     output_end: [*c]c.LONG,
     output_change: [*c]c.TS_TEXTCHANGE,
 ) callconv(.c) c.HRESULT {
-    if (output_start == null or output_end == null or output_change == null or
+    const no_query = flags & c.TS_IAS_NOQUERY != 0;
+    const query_only = flags & c.TS_IAS_QUERYONLY != 0;
+    const allowed_flags: c.DWORD = c.TS_IAS_NOQUERY | c.TS_IAS_QUERYONLY;
+    if ((no_query and query_only) or
+        flags & ~allowed_flags != 0 or
+        (!no_query and (output_start == null or output_end == null)) or
+        (!query_only and output_change == null) or
         (count > 0 and value == null)) return c.E_INVALIDARG;
     const self = fromText(this);
     if (!self.hasWriteLock()) return c.TS_E_NOLOCK;
@@ -555,9 +568,11 @@ fn textInsertTextAtSelection(
         @intCast(selection.end),
         count,
     ) catch |err| return modelHresult(err);
-    output_start[0] = @intCast(query.start);
-    output_end[0] = @intCast(query.end);
-    output_change[0] = .{
+    // The model leaves the insertion point after inserted text, so both ACP
+    // outputs describe that predicted/resulting collapsed selection.
+    if (output_start != null) output_start[0] = @intCast(query.end);
+    if (output_end != null) output_end[0] = @intCast(query.end);
+    if (output_change != null) output_change[0] = .{
         .acpStart = @intCast(query.start),
         .acpOldEnd = @intCast(selection.end),
         .acpNewEnd = @intCast(query.end),
@@ -570,8 +585,8 @@ fn textInsertTextAtSelection(
         @intCast(selection.end),
         replacement,
     ) catch |err| return modelHresult(err);
-    output_change[0] = textChange(change);
-    self.queueTextChange(change);
+    if (output_change != null) output_change[0] = textChange(change);
+    self.queueMutationPublication();
     return c.S_OK;
 }
 
@@ -691,6 +706,7 @@ fn textGetTextExt(
     if (!self.hasReadLock()) return c.TS_E_NOLOCK;
     _ = self.model.getText(start, end, &.{}) catch |err| return modelHresult(err);
     rect[0] = self.textRect() orelse return c.TS_E_NOLAYOUT;
+    self.last_text_rect = rect[0];
     clipped[0] = c.FALSE;
     return c.S_OK;
 }
@@ -842,6 +858,13 @@ fn guidEqual(a: [*c]const c.GUID, b: *const c.GUID) bool {
     return std.mem.eql(u8, std.mem.asBytes(&a[0]), std.mem.asBytes(b));
 }
 
+fn optionalRectEqual(a: ?c.RECT, b: ?c.RECT) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return left.left == right.left and left.top == right.top and
+        left.right == right.right and left.bottom == right.bottom;
+}
+
 fn textChange(change: TsfModel.TextChange) c.TS_TEXTCHANGE {
     return .{
         .acpStart = @intCast(change.start),
@@ -910,6 +933,188 @@ const composition_vtable: c.ITfContextOwnerCompositionSinkVtbl = .{
     .OnEndComposition = compositionEnd,
 };
 
+const TestSink = struct {
+    interface: c.ITextStoreACPSink = .{ .lpVtbl = @constCast(&test_sink_vtable) },
+    refs: c.ULONG = 1,
+    store: *TsfTextStore,
+    grants: [4]c.DWORD = .{0} ** 4,
+    grant_count: usize = 0,
+    depth: usize = 0,
+    max_depth: usize = 0,
+    nested_flags: c.DWORD = 0,
+    nested_result: c.HRESULT = c.S_OK,
+    operation: enum { none, replace_selection } = .none,
+    operation_result: c.HRESULT = c.S_OK,
+    query_start: c.LONG = -1,
+    query_end: c.LONG = -1,
+    change: c.TS_TEXTCHANGE = .{ .acpStart = 0, .acpOldEnd = 0, .acpNewEnd = 0 },
+    text_changes: usize = 0,
+    selection_changes: usize = 0,
+    layout_changes: usize = 0,
+
+    fn init(store: *TsfTextStore) TestSink {
+        return .{ .store = store };
+    }
+
+    fn fromInterface(this: [*c]c.ITextStoreACPSink) *TestSink {
+        const interface_: *c.ITextStoreACPSink = @ptrCast(this);
+        return @fieldParentPtr("interface", interface_);
+    }
+
+    fn queryInterface(
+        this: [*c]c.ITextStoreACPSink,
+        iid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (iid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!guidEqual(iid, &iid_unknown) and
+            !guidEqual(iid, &iid_text_store_acp_sink)) return c.E_NOINTERFACE;
+        const self = fromInterface(this);
+        output[0] = &self.interface;
+        _ = TestSink.addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(this: [*c]c.ITextStoreACPSink) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        self.refs += 1;
+        return self.refs;
+    }
+
+    fn release(this: [*c]c.ITextStoreACPSink) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        std.debug.assert(self.refs > 0);
+        self.refs -= 1;
+        return self.refs;
+    }
+
+    fn onTextChange(
+        this: [*c]c.ITextStoreACPSink,
+        _: c.DWORD,
+        change: [*c]const c.TS_TEXTCHANGE,
+    ) callconv(.c) c.HRESULT {
+        const self = fromInterface(this);
+        self.text_changes += 1;
+        if (change != null) self.change = change[0];
+        return c.S_OK;
+    }
+
+    fn onSelectionChange(this: [*c]c.ITextStoreACPSink) callconv(.c) c.HRESULT {
+        fromInterface(this).selection_changes += 1;
+        return c.S_OK;
+    }
+
+    fn onLayoutChange(
+        this: [*c]c.ITextStoreACPSink,
+        _: c.TsLayoutCode,
+        _: c.TsViewCookie,
+    ) callconv(.c) c.HRESULT {
+        fromInterface(this).layout_changes += 1;
+        return c.S_OK;
+    }
+
+    fn onStatusChange(_: [*c]c.ITextStoreACPSink, _: c.DWORD) callconv(.c) c.HRESULT {
+        return c.S_OK;
+    }
+
+    fn onAttrsChange(
+        _: [*c]c.ITextStoreACPSink,
+        _: c.LONG,
+        _: c.LONG,
+        _: c.ULONG,
+        _: [*c]const c.TS_ATTRID,
+    ) callconv(.c) c.HRESULT {
+        return c.S_OK;
+    }
+
+    fn onLockGranted(
+        this: [*c]c.ITextStoreACPSink,
+        flags: c.DWORD,
+    ) callconv(.c) c.HRESULT {
+        const self = fromInterface(this);
+        self.depth += 1;
+        defer self.depth -= 1;
+        self.max_depth = @max(self.max_depth, self.depth);
+        if (self.grant_count < self.grants.len) {
+            self.grants[self.grant_count] = flags;
+            self.grant_count += 1;
+        }
+
+        if (self.nested_flags != 0 and self.grant_count == 1) {
+            self.nested_result = c.E_UNEXPECTED;
+            _ = textRequestLock(
+                self.store.textStore(),
+                self.nested_flags,
+                &self.nested_result,
+            );
+        }
+        if (self.operation == .replace_selection and
+            flags & c.TS_LF_READWRITE == c.TS_LF_READWRITE)
+        {
+            const replacement = [_]u16{ 'X', 'Y' };
+            self.operation_result = textInsertTextAtSelection(
+                self.store.textStore(),
+                c.TS_IAS_QUERYONLY,
+                &replacement,
+                replacement.len,
+                &self.query_start,
+                &self.query_end,
+                &self.change,
+            );
+            if (self.operation_result >= 0) {
+                self.operation_result = textInsertTextAtSelection(
+                    self.store.textStore(),
+                    0,
+                    &replacement,
+                    replacement.len,
+                    &self.query_start,
+                    &self.query_end,
+                    &self.change,
+                );
+            }
+        }
+        return c.S_OK;
+    }
+
+    fn onStartEditTransaction(_: [*c]c.ITextStoreACPSink) callconv(.c) c.HRESULT {
+        return c.S_OK;
+    }
+
+    fn onEndEditTransaction(_: [*c]c.ITextStoreACPSink) callconv(.c) c.HRESULT {
+        return c.S_OK;
+    }
+};
+
+const test_sink_vtable: c.ITextStoreACPSinkVtbl = .{
+    .QueryInterface = TestSink.queryInterface,
+    .AddRef = TestSink.addRef,
+    .Release = TestSink.release,
+    .OnTextChange = TestSink.onTextChange,
+    .OnSelectionChange = TestSink.onSelectionChange,
+    .OnLayoutChange = TestSink.onLayoutChange,
+    .OnStatusChange = TestSink.onStatusChange,
+    .OnAttrsChange = TestSink.onAttrsChange,
+    .OnLockGranted = TestSink.onLockGranted,
+    .OnStartEditTransaction = TestSink.onStartEditTransaction,
+    .OnEndEditTransaction = TestSink.onEndEditTransaction,
+};
+
+fn adviseTestSink(store: *TsfTextStore, sink: *TestSink, mask: c.DWORD) !void {
+    const result = textAdviseSink(
+        store.textStore(),
+        &iid_text_store_acp_sink,
+        @ptrCast(&sink.interface),
+        mask,
+    );
+    if (result < 0) return error.AdviseTestSinkFailed;
+}
+
+fn unadviseTestSink(store: *TsfTextStore, sink: *TestSink) !void {
+    const result = textUnadviseSink(store.textStore(), @ptrCast(&sink.interface));
+    if (result < 0) return error.UnadviseTestSinkFailed;
+}
+
 test "Win32 TSF text store exposes both COM interfaces" {
     const testing = std.testing;
     const store = try TsfTextStore.create(testing.allocator, null, .{});
@@ -949,4 +1154,255 @@ test "Win32 TSF text store rejects document access without a lock" {
         c.TS_E_NOLOCK,
         textGetSelection(store.textStore(), 0, 1, &selection, &fetched),
     );
+}
+
+test "Win32 TSF text store queues reentrant asynchronous lock upgrade" {
+    const testing = std.testing;
+    const store = try TsfTextStore.create(testing.allocator, null, .{});
+    defer store.release();
+    var sink = TestSink.init(store);
+    try adviseTestSink(store, &sink, c.TS_AS_ALL_SINKS);
+    defer unadviseTestSink(store, &sink) catch {};
+    try testing.expectEqual(@as(c.ULONG, 3), sink.refs);
+
+    sink.nested_flags = c.TS_LF_READWRITE;
+    var result: c.HRESULT = c.E_UNEXPECTED;
+    try testing.expectEqual(
+        c.S_OK,
+        textRequestLock(store.textStore(), c.TS_LF_READ, &result),
+    );
+    try testing.expectEqual(c.S_OK, result);
+    try testing.expectEqual(c.TS_S_ASYNC, sink.nested_result);
+    try testing.expectEqual(@as(usize, 2), sink.grant_count);
+    try testing.expectEqual(@as(c.DWORD, c.TS_LF_READ), sink.grants[0]);
+    try testing.expectEqual(@as(c.DWORD, c.TS_LF_READWRITE), sink.grants[1]);
+    try testing.expectEqual(@as(usize, 1), sink.max_depth);
+
+    try unadviseTestSink(store, &sink);
+    try testing.expectEqual(@as(c.ULONG, 1), sink.refs);
+}
+
+test "Win32 TSF text store rejects reentrant synchronous lock" {
+    const testing = std.testing;
+    const store = try TsfTextStore.create(testing.allocator, null, .{});
+    defer store.release();
+    var sink = TestSink.init(store);
+    try adviseTestSink(store, &sink, c.TS_AS_ALL_SINKS);
+    defer unadviseTestSink(store, &sink) catch {};
+
+    sink.nested_flags = c.TS_LF_SYNC | c.TS_LF_READWRITE;
+    var result: c.HRESULT = c.E_UNEXPECTED;
+    try testing.expectEqual(
+        c.S_OK,
+        textRequestLock(store.textStore(), c.TS_LF_READ, &result),
+    );
+    try testing.expectEqual(c.TS_E_SYNCHRONOUS, sink.nested_result);
+    try testing.expectEqual(@as(usize, 1), sink.grant_count);
+    try testing.expectEqual(@as(usize, 1), sink.max_depth);
+}
+
+test "Win32 TSF text insertion reports exact change after lock" {
+    const testing = std.testing;
+    const store = try TsfTextStore.create(testing.allocator, null, .{});
+    defer store.release();
+    try store.setSnapshot(&.{ 'a', 'b' });
+    var sink = TestSink.init(store);
+    try adviseTestSink(store, &sink, c.TS_AS_TEXT_CHANGE | c.TS_AS_SEL_CHANGE);
+    defer unadviseTestSink(store, &sink) catch {};
+
+    sink.operation = .replace_selection;
+    var result: c.HRESULT = c.E_UNEXPECTED;
+    try testing.expectEqual(
+        c.S_OK,
+        textRequestLock(store.textStore(), c.TS_LF_READWRITE, &result),
+    );
+    try testing.expectEqual(c.S_OK, result);
+    try testing.expectEqual(c.S_OK, sink.operation_result);
+    try testing.expectEqual(@as(c.LONG, 2), sink.query_start);
+    try testing.expectEqual(@as(c.LONG, 2), sink.query_end);
+    try testing.expectEqualSlices(u16, &.{ 'X', 'Y' }, store.model.slice());
+    try testing.expectEqual(@as(usize, 0), sink.text_changes);
+    try testing.expectEqual(@as(usize, 0), sink.selection_changes);
+    try testing.expectEqual(@as(c.LONG, 0), sink.change.acpStart);
+    try testing.expectEqual(@as(c.LONG, 2), sink.change.acpOldEnd);
+    try testing.expectEqual(@as(c.LONG, 2), sink.change.acpNewEnd);
+}
+
+test "Win32 TSF layout notification is geometry edge triggered" {
+    const testing = std.testing;
+    const Geometry = struct {
+        rect: c.RECT,
+
+        fn read(userdata: ?*anyopaque) ?c.RECT {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            return self.rect;
+        }
+    };
+    var geometry: Geometry = .{ .rect = .{
+        .left = 10,
+        .top = 20,
+        .right = 30,
+        .bottom = 40,
+    } };
+    const store = try TsfTextStore.create(testing.allocator, null, .{
+        .userdata = &geometry,
+        .text_rect = Geometry.read,
+    });
+    defer store.release();
+    var sink = TestSink.init(store);
+    try adviseTestSink(store, &sink, c.TS_AS_LAYOUT_CHANGE);
+    defer unadviseTestSink(store, &sink) catch {};
+
+    store.notifyLayoutChanged();
+    store.notifyLayoutChanged();
+    try testing.expectEqual(@as(usize, 1), sink.layout_changes);
+    geometry.rect.right = 31;
+    store.notifyLayoutChanged();
+    try testing.expectEqual(@as(usize, 2), sink.layout_changes);
+
+    store.lock_flags = c.TS_LF_READ;
+    var extent: c.RECT = undefined;
+    var clipped: c.BOOL = c.TRUE;
+    try testing.expectEqual(c.S_OK, textGetTextExt(
+        store.textStore(),
+        view_cookie,
+        0,
+        0,
+        &extent,
+        &clipped,
+    ));
+    try testing.expectEqual(geometry.rect, extent);
+    try testing.expectEqual(c.FALSE, clipped);
+    store.lock_flags = 0;
+}
+
+test "Win32 TSF text store honors independent query buffers and insert flags" {
+    const testing = std.testing;
+    const store = try TsfTextStore.create(testing.allocator, null, .{});
+    defer store.release();
+    try store.setSnapshot(&.{ 'a', 'b', 'c' });
+
+    store.lock_flags = c.TS_LF_READ;
+    var plain_count: c.ULONG = 99;
+    var run: c.TS_RUNINFO = undefined;
+    var run_count: c.ULONG = 0;
+    var next: c.LONG = -1;
+    try testing.expectEqual(c.S_OK, textGetText(
+        store.textStore(),
+        0,
+        -1,
+        null,
+        0,
+        &plain_count,
+        &run,
+        1,
+        &run_count,
+        &next,
+    ));
+    try testing.expectEqual(@as(c.ULONG, 0), plain_count);
+    try testing.expectEqual(@as(c.ULONG, 1), run_count);
+    try testing.expectEqual(@as(c.ULONG, 3), run.uCount);
+    try testing.expectEqual(@as(c.LONG, 3), next);
+
+    store.lock_flags = c.TS_LF_READWRITE;
+    const replacement = [_]u16{'Z'};
+    var change: c.TS_TEXTCHANGE = undefined;
+    try testing.expectEqual(c.S_OK, textInsertTextAtSelection(
+        store.textStore(),
+        c.TS_IAS_NOQUERY,
+        &replacement,
+        replacement.len,
+        null,
+        null,
+        &change,
+    ));
+    try testing.expectEqualSlices(u16, &.{'Z'}, store.model.slice());
+
+    var predicted_start: c.LONG = -1;
+    var predicted_end: c.LONG = -1;
+    try testing.expectEqual(c.S_OK, textInsertTextAtSelection(
+        store.textStore(),
+        c.TS_IAS_QUERYONLY,
+        &replacement,
+        replacement.len,
+        &predicted_start,
+        &predicted_end,
+        null,
+    ));
+    try testing.expectEqual(@as(c.LONG, 2), predicted_start);
+    try testing.expectEqual(@as(c.LONG, 2), predicted_end);
+    try testing.expectEqualSlices(u16, &.{'Z'}, store.model.slice());
+    store.lock_flags = 0;
+}
+
+test "Win32 TSF sink identity updates masks for application changes" {
+    const testing = std.testing;
+    const store = try TsfTextStore.create(testing.allocator, null, .{});
+    defer store.release();
+    var sink = TestSink.init(store);
+    try adviseTestSink(store, &sink, c.TS_AS_TEXT_CHANGE);
+    defer unadviseTestSink(store, &sink) catch {};
+
+    try store.setSnapshot(&.{'a'});
+    try testing.expectEqual(@as(usize, 1), sink.text_changes);
+    try testing.expectEqual(@as(usize, 0), sink.selection_changes);
+    try testing.expectEqual(@as(c.ULONG, 3), sink.refs);
+
+    // Advising the same COM identity updates the mask without retaining a
+    // second connection or leaking the temporary QI references.
+    try adviseTestSink(store, &sink, c.TS_AS_TEXT_CHANGE | c.TS_AS_SEL_CHANGE);
+    try testing.expectEqual(@as(c.ULONG, 3), sink.refs);
+    try store.setSnapshot(&.{ 'b', 'c' });
+    try testing.expectEqual(@as(usize, 2), sink.text_changes);
+    try testing.expectEqual(@as(usize, 1), sink.selection_changes);
+    try testing.expectEqual(@as(c.LONG, 1), sink.change.acpOldEnd);
+    try testing.expectEqual(@as(c.LONG, 2), sink.change.acpNewEnd);
+}
+
+test "Win32 TSF screen extent uses hidden nonactivating renderer window" {
+    const testing = std.testing;
+    const foreground_before = c.GetForegroundWindow();
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const hwnd = c.CreateWindowExW(
+        c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE,
+        static_class,
+        null,
+        c.WS_POPUP,
+        -32_000,
+        -32_000,
+        100,
+        50,
+        null,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestWindowFailed;
+    defer _ = c.DestroyWindow(hwnd);
+    _ = c.ShowWindow(hwnd, c.SW_SHOWNA);
+
+    const store = try TsfTextStore.create(testing.allocator, hwnd, .{});
+    defer store.release();
+    var result_hwnd: c.HWND = null;
+    try testing.expectEqual(
+        c.S_OK,
+        textGetWnd(store.textStore(), view_cookie, &result_hwnd),
+    );
+    try testing.expectEqual(hwnd, result_hwnd);
+    var screen: c.RECT = undefined;
+    try testing.expectEqual(
+        c.S_OK,
+        textGetScreenExt(store.textStore(), view_cookie, &screen),
+    );
+    try testing.expect(screen.right > screen.left);
+    try testing.expect(screen.bottom > screen.top);
+    try testing.expectEqual(foreground_before, c.GetForegroundWindow());
+
+    _ = c.ShowWindow(hwnd, c.SW_HIDE);
+    try testing.expectEqual(
+        c.TS_E_NOLAYOUT,
+        textGetScreenExt(store.textStore(), view_cookie, &screen),
+    );
+    try testing.expectEqual(foreground_before, c.GetForegroundWindow());
 }

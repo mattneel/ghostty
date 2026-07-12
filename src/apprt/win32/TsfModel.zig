@@ -149,6 +149,10 @@ pub fn getText(
     };
 }
 
+pub fn validateRange(self: *const TsfModel, start: i32, end: i32) Error!Range {
+    return self.resolveRange(start, end);
+}
+
 /// Replace a UTF-16 ACP range transactionally. The selection collapses after
 /// the inserted text, matching `InsertTextAtSelection` behavior.
 pub fn replace(

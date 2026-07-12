@@ -35,8 +35,9 @@
   query-only calls, and reports the next ACP exactly.
 - `QueryInsert`/insert APIs return the actual accepted range and do not mutate on
   validation failure.
-- Sink notifications respect `dwMask` and occur after mutation outside model
-  internals.
+- Application-originated snapshot/layout notifications respect `dwMask` and
+  occur after mutation. TSF-originated insert/set calls are not echoed back to
+  the sink; their method outputs already report the exact result.
 
 ## Input invariants
 

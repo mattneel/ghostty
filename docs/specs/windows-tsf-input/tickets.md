@@ -37,11 +37,23 @@ while asserting that the user's foreground window never changes.
 
 ## WTSF-3: `ITextStoreACP` contract
 
-- [ ] Implement advise/unadvise and documented lock scheduling.
-- [ ] Implement status, query, text, selection, insertion, and notification APIs.
-- [ ] Implement window/screen/caret geometry and coalesced layout changes.
-- [ ] Return documented HRESULTs for unsupported/unlocked/detached operations.
-- [ ] Pass pure contract and hidden COM tests and commit.
+- [x] Implement advise/unadvise and documented lock scheduling.
+- [x] Implement status, query, text, selection, insertion, and notification APIs.
+- [x] Implement window/screen/caret geometry and coalesced layout changes.
+- [x] Return documented HRESULTs for unsupported/unlocked/detached operations.
+- [x] Pass pure contract and hidden COM tests and commit.
+
+Implemented on 2026-07-12. The refcounted store implements every
+`ITextStoreACP` slot and one identity-correct advised sink. Read and write calls
+enforce document locks; a reentrant synchronous request is rejected and the
+required asynchronous read-to-write upgrade is granted after the first callback
+unwinds without nesting. Text, runs, selection, query-only/no-query insertion,
+attributes, embedded-object rejection, and application-originated notification
+masks follow the SDK contract. TSF-originated mutations are not incorrectly
+echoed to its sink. Candidate and renderer extents use physical screen pixels;
+layout events are edge-triggered by geometry. Pure fake-sink tests and an
+offscreen `SW_SHOWNA`/`WS_EX_NOACTIVATE` extent test pass without changing the
+foreground window.
 
 ## WTSF-4: Composition and reconversion integration
 

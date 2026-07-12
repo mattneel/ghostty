@@ -22,6 +22,7 @@ const NativeChildExitedOverlay = @import("ChildExitedOverlay.zig");
 const NativeProgressOverlay = @import("ProgressOverlay.zig");
 const TitleState = @import("TitleState.zig");
 const TsfManager = @import("TsfManager.zig");
+const TsfTextStore = @import("TsfTextStore.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -265,7 +266,10 @@ pub fn init(
             app.core_app.alloc,
             &app.tsf,
             hwnd,
-            .{},
+            .{
+                .userdata = self,
+                .text_rect = tsfTextRect,
+            },
         ) catch |err| tsf: {
             log.warn("unable to initialize Surface text services error={}", .{err});
             break :tsf null;
@@ -553,6 +557,7 @@ pub fn setMouseVisibility(self: *Surface, visible: bool) void {
 }
 
 pub fn requestRender(self: *Surface) void {
+    if (self.tsfStore()) |store| store.notifyLayoutChanged();
     if (self.hwnd != null) _ = c.InvalidateRect(self.hwnd, null, 0);
 }
 
@@ -1175,6 +1180,7 @@ pub fn notifySize(self: *Surface) void {
     };
     self.core_surface.sizeCallback(size) catch |err|
         log.warn("size callback failed error={}", .{err});
+    if (self.tsfStore()) |store| store.notifyLayoutChanged();
 }
 
 pub fn setRendererVisible(self: *Surface, visible: bool) void {
@@ -1183,6 +1189,7 @@ pub fn setRendererVisible(self: *Surface, visible: bool) void {
     self.renderer_visible = visible;
     self.core_surface.occlusionCallback(visible) catch |err|
         log.warn("occlusion callback failed error={}", .{err});
+    if (self.tsfStore()) |store| store.notifyLayoutChanged();
 }
 
 pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
@@ -1206,6 +1213,64 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
         .x = @as(f32, @floatFromInt(dpi_x)) / default_dpi,
         .y = @as(f32, @floatFromInt(dpi_y)) / default_dpi,
     }) catch |err| log.warn("DPI callback failed error={}", .{err});
+    if (self.tsfStore()) |store| store.notifyLayoutChanged();
+}
+
+fn tsfStore(self: *Surface) ?*TsfTextStore {
+    if (self.tsf_document) |*document| return document.textStore();
+    return null;
+}
+
+fn tsfTextRect(userdata: ?*anyopaque) ?c.RECT {
+    const self: *Surface = @ptrCast(@alignCast(userdata orelse return null));
+    if (self.closing or !self.core_initialized or !self.renderer_visible or
+        self.hwnd == null or c.IsWindow(self.hwnd) == 0 or
+        c.IsWindowVisible(self.hwnd) == 0 or c.IsIconic(self.window.hwnd) != 0)
+    {
+        return null;
+    }
+
+    const dpi = c.GetDpiForWindow(self.hwnd);
+    if (dpi == 0) return null;
+    var rect = imeClientRect(self.core_surface.imePoint(), dpi) orelse return null;
+    var top_left: c.POINT = .{ .x = rect.left, .y = rect.top };
+    var bottom_right: c.POINT = .{ .x = rect.right, .y = rect.bottom };
+    if (c.ClientToScreen(self.hwnd, &top_left) == 0 or
+        c.ClientToScreen(self.hwnd, &bottom_right) == 0) return null;
+    rect = .{
+        .left = top_left.x,
+        .top = top_left.y,
+        .right = bottom_right.x,
+        .bottom = bottom_right.y,
+    };
+    return rect;
+}
+
+fn imeClientRect(point: apprt.IMEPos, dpi: c.UINT) ?c.RECT {
+    if (dpi == 0) return null;
+    const scale = @as(f64, @floatFromInt(dpi)) /
+        @as(f64, @floatFromInt(c.USER_DEFAULT_SCREEN_DPI));
+    const left = roundedLong(point.x * scale) orelse return null;
+    const bottom = roundedLong(point.y * scale) orelse return null;
+    const height = roundedLong(point.height * scale) orelse return null;
+
+    // `imePoint` x/y/height are frontend-logical values. Its width is still in
+    // renderer pixels for historical macOS reasons, so do not scale it twice.
+    const width = roundedLong(point.width) orelse return null;
+    return .{
+        .left = left,
+        .top = bottom - @max(1, height),
+        .right = left + @max(1, width),
+        .bottom = bottom,
+    };
+}
+
+fn roundedLong(value: f64) ?c.LONG {
+    if (!std.math.isFinite(value)) return null;
+    const rounded = @round(value);
+    if (rounded < @as(f64, @floatFromInt(std.math.minInt(c.LONG))) or
+        rounded > @as(f64, @floatFromInt(std.math.maxInt(c.LONG)))) return null;
+    return @intFromFloat(rounded);
 }
 
 pub fn refreshSystemSettings(self: *Surface) void {
@@ -2360,4 +2425,27 @@ test "signed mouse coordinates" {
         @as(u16, @bitCast(@as(i16, -2)));
     try testing.expectEqual(@as(i16, -2), signedLowWord(@bitCast(value)));
     try testing.expectEqual(@as(i16, -4), signedHighWord(@bitCast(value)));
+}
+
+test "Win32 TSF IME client rectangle scales logical axes only" {
+    const testing = std.testing;
+    const point: apprt.IMEPos = .{
+        .x = 10,
+        .y = 20,
+        .width = 8,
+        .height = 4,
+    };
+    try testing.expectEqual(
+        c.RECT{ .left = 10, .top = 16, .right = 18, .bottom = 20 },
+        imeClientRect(point, 96).?,
+    );
+    try testing.expectEqual(
+        c.RECT{ .left = 15, .top = 24, .right = 23, .bottom = 30 },
+        imeClientRect(point, 144).?,
+    );
+    try testing.expectEqual(
+        c.RECT{ .left = 20, .top = 32, .right = 28, .bottom = 40 },
+        imeClientRect(point, 192).?,
+    );
+    try testing.expect(imeClientRect(point, 0) == null);
 }
