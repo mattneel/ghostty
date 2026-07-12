@@ -1,4 +1,4 @@
-<!-- status: specified (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Core Flows: Native Windows TSF Text Input
 
 ## App and Surface lifecycle

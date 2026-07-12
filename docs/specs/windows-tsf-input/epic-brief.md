@@ -1,4 +1,4 @@
-<!-- status: specified (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 <!-- epic-slug: windows-tsf-input -->
 # Epic Brief: Native Windows TSF Text Input
 

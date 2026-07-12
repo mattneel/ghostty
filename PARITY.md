@@ -147,7 +147,9 @@ transparency work a stable native hierarchy to extend.
 
 
 
-The current Win32 message loop handles final character input but has no TSF composition/preedit integration and no UI Automation provider.
+The Win32 runtime now has per-Surface TSF composition, preedit, candidate
+geometry, and selection-based reconversion. UI Automation text providers and
+manual assistive-technology/IME certification remain outstanding.
 
 
 
@@ -155,7 +157,7 @@ Required:
 
 
 
-- [ ] TSF text-store integration for IMEs, marked text, candidate positioning and reconversion.
+- [x] TSF text-store integration for IMEs, marked text, candidate positioning and reconversion.
 
 - [ ] UI Automation `Text`/`Text2` providers.
 

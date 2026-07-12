@@ -1,4 +1,4 @@
-<!-- status: specified (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tickets: Native Windows TSF Text Input
 
 ## WTSF-1: UTF-16 ACP model
@@ -79,7 +79,26 @@ reconversion; scrollback is never represented as editable text.
 
 ## WTSF-5: Regression and parity completion
 
-- [ ] Audit every success criterion and non-goal boundary.
-- [ ] Run focused, compatibility, production, full-suite, formatting, diff, and process gates.
-- [ ] Mark specs verified and check only the TSF composition parity item.
-- [ ] Commit locally; do not push.
+- [x] Audit every success criterion and non-goal boundary.
+- [x] Run focused, compatibility, production, full-suite, formatting, diff, and process gates.
+- [x] Mark specs verified and check only the TSF composition parity item.
+- [x] Commit locally; do not push.
+
+Completed on 2026-07-12. Pure model tests cover ACP ranges, malformed and
+non-BMP UTF-16, combining text, transactional allocation failure, partial and
+final commits, cancellation, and query buffer/flag behavior. Fake COM-sink tests
+cover identity/refcounts, masks, read/write enforcement, synchronous rejection,
+deferred asynchronous upgrade, mutation publication, and layout coalescing.
+Real STA tests activate the system thread manager, push/associate/pop a Surface
+document, exercise composition-service teardown, and query screen extents from
+an offscreen nonactivating tool window without changing the foreground window.
+
+The focused TSF and broad Win32 suites, native production build,
+`-Dapp-runtime=none` compatibility build, and complete repository test suite
+passed. The final compatibility-plus-full-suite command exited zero in 255.6
+seconds while the machine was in normal use. Formatting, diff, worktree, and
+process audits were clean. Only the TSF composition/preedit/candidate/reconversion
+parity item is checked; UIA Text/Text2, accessibility events, accessible
+tab/split actions, and manual Microsoft IME/screen-reader certification remain
+explicitly separate and unchecked. No test launched Ghostty, activated a test
+window, moved the cursor, or injected desktop input.
