@@ -21,6 +21,9 @@ pub const command_palette_class_name = @import("std").unicode.utf8ToUtf16LeStrin
 pub const title_editor_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttyTitleEditor",
 );
+pub const tab_overview_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttyTabOverview",
+);
 pub const tab_content_class_name = @import("std").unicode.utf8ToUtf16LeStringLiteral(
     "GhosttyTabContent",
 );
@@ -199,6 +202,10 @@ test "Win32 special insert-after handles do not require pointer alignment" {
         null,
     ) orelse return error.CreateTestWindowFailed;
     defer _ = c.DestroyWindow(hwnd);
+    // SetWindowPos is allowed to defer z-band state for a never-shown HWND.
+    // Keep the fixture offscreen and nonactivating, but make it a real visible
+    // z-order participant before asserting TOPMOST/NOTOPMOST semantics.
+    _ = c.ShowWindow(hwnd, c.SW_SHOWNA);
 
     try Test.expectTopmost(hwnd, true);
     try Test.expectTopmost(hwnd, false);

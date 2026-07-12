@@ -269,7 +269,7 @@ has changed yet.
 
 ---
 
-## WTAB-5: Pure tab overview snapshot and native popup
+## WTAB-5: Pure tab overview snapshot and native popup ✅
 
 **Specs**: `core-flows.md` Flows 5–6, `tech-plan.md` overview modules and safety
 diagram
@@ -301,12 +301,12 @@ buttons, exact callbacks, keyboard/focus, DPI/settings, lifecycle
 
 **Acceptance criteria**:
 
-- [ ] Snapshot owns all displayed data and preserves current Window tab order.
-- [ ] Filtering never changes base order or mistakes duplicate titles.
-- [ ] Selection and callbacks are address-based, not filtered-index based.
-- [ ] Every required keyboard/mouse-equivalent command dispatches once.
-- [ ] Empty results remain accessible and New Tab/Close popup work.
-- [ ] Native resources and copied model allocations are fully released.
+- [x] Snapshot owns all displayed data and preserves current Window tab order.
+- [x] Filtering never changes base order or mistakes duplicate titles.
+- [x] Selection and callbacks are address-based, not filtered-index based.
+- [x] Every required keyboard/mouse-equivalent command dispatches once.
+- [x] Empty results remain accessible and New Tab/Close popup work.
+- [x] Native resources and copied model allocations are fully released.
 
 **Verification**:
 
@@ -315,6 +315,26 @@ buttons, exact callbacks, keyboard/focus, DPI/settings, lifecycle
 - `zig build test -Dtest-filter="Win32 control message font"`
 - `zig fmt --check src/apprt/win32/TabOverviewModel.zig src/apprt/win32/TabOverview.zig src/apprt/win32.zig`
 - `git diff --check`
+
+All gates passed on 2026-07-12. `TabOverviewModel` copies every exact address,
+title, location, detail, order, and active flag; Unicode-casefolds title and
+location; filters without sorting; preserves exact selection; and falls back to
+the active/first visible entry. The Window-ready popup uses native Unicode
+EDIT/ListView/STATIC/BUTTON controls with Title/Location columns and explicit
+active/status text.
+
+Hidden tests cover Unicode and location filtering, duplicate titles, stable
+order, selection wrapping, empty results, allocation/population failure,
+transactional live refresh and removal, arrows/Delete/Escape/Enter, double-click
+activation, New Tab context, exact close identity, duplicate-close suppression,
+owner hide, 96/192 DPI, invalid-class unwind, and callback-time teardown. The
+broad hidden `Win32` sweep, production build, formatting, and diff checks passed.
+
+The first broad sweep exposed an older order-dependent native test: USER32 can
+defer the topmost style of a never-shown HWND even when `SetWindowPos` succeeds.
+Its fixture now enters the z-order with offscreen `SW_SHOWNA` before asserting
+the same TOPMOST/NOTOPMOST semantics. The focused probe and repeated broad sweep
+then passed without activating or displaying anything on the user's desktop.
 
 **Rollback**: unregister/remove unintegrated overview components while retaining
 prior title/progress work.

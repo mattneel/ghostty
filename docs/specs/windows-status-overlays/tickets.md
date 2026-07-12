@@ -378,7 +378,10 @@ commits.
   the desktop; the same assertion passed immediately in isolation. The test
   now repeats the identical topmost/not-topmost transition and style assertion
   for a bounded 10 ms, preserving semantics while tolerating interactive
-  window-manager races. Its focused test and the subsequent full suite passed.
+  window-manager races. A later broad Win32 run proved USER32 may also defer the
+  z-band style of a never-shown HWND; the fixture now uses `SW_SHOWNA` while
+  remaining offscreen before the same semantic assertion. Focused, broad, and
+  subsequent full-suite runs passed without desktop activation.
 
 ## Quality Check
 

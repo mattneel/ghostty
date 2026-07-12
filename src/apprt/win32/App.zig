@@ -16,6 +16,7 @@ const Window = @import("Window.zig");
 const SearchOverlay = @import("SearchOverlay.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const TitleEditor = @import("TitleEditor.zig");
+const TabOverview = @import("TabOverview.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -36,6 +37,7 @@ surface_host_class_registered: bool = false,
 search_overlay_class_registered: bool = false,
 command_palette_class_registered: bool = false,
 title_editor_class_registered: bool = false,
+tab_overview_class_registered: bool = false,
 split_overlay_class_registered: bool = false,
 surface_class_registered: bool = false,
 com_initialized: bool = false,
@@ -107,6 +109,14 @@ pub fn terminate(self: *App) void {
             log.warn("unable to unregister Win32 split overlay class error={d}", .{c.GetLastError()});
         }
         self.split_overlay_class_registered = false;
+    }
+    if (self.tab_overview_class_registered) {
+        if (c.UnregisterClassW(native.tab_overview_class_name, self.instance) == 0) {
+            log.warn("unable to unregister Win32 tab-overview class error={d}", .{
+                c.GetLastError(),
+            });
+        }
+        self.tab_overview_class_registered = false;
     }
     if (self.title_editor_class_registered) {
         if (c.UnregisterClassW(native.title_editor_class_name, self.instance) == 0) {
@@ -880,6 +890,28 @@ fn registerWindowClass(self: *App) !void {
     errdefer {
         _ = c.UnregisterClassW(native.title_editor_class_name, self.instance);
         self.title_editor_class_registered = false;
+    }
+
+    const tab_overview_class: c.WNDCLASSEXW = .{
+        .cbSize = @sizeOf(c.WNDCLASSEXW),
+        .style = c.CS_HREDRAW | c.CS_VREDRAW,
+        .lpfnWndProc = TabOverview.windowProc,
+        .cbClsExtra = 0,
+        .cbWndExtra = 0,
+        .hInstance = self.instance,
+        .hIcon = null,
+        .hCursor = arrow_cursor,
+        .hbrBackground = c.GetSysColorBrush(c.COLOR_WINDOW),
+        .lpszMenuName = null,
+        .lpszClassName = native.tab_overview_class_name,
+        .hIconSm = null,
+    };
+    if (c.RegisterClassExW(&tab_overview_class) == 0)
+        return error.RegisterTabOverviewClassFailed;
+    self.tab_overview_class_registered = true;
+    errdefer {
+        _ = c.UnregisterClassW(native.tab_overview_class_name, self.instance);
+        self.tab_overview_class_registered = false;
     }
 
     const split_overlay_class: c.WNDCLASSEXW = .{
