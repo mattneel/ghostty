@@ -9,6 +9,8 @@ contracts. Execution is autonomous under the user's standing direction.
 
 ## WUIAE-1: Typed atomic dirty reasons and one-wake handoff
 
+**Status**: implemented and verified (2026-07-12)
+
 **Specs**: epic brief Goals/Locked Decisions; tech plan Data Model, Threading
 
 **Touch list**: `src/AccessibilityEvent.zig`, `src/renderer/State.zig`,
@@ -32,13 +34,13 @@ contracts. Execution is autonomous under the user's standing direction.
 
 **Acceptance criteria**:
 
-- [ ] Generation remains monotonic and preserves current snapshot staleness.
-- [ ] Reason bits merge and one queued bit prevents mailbox flooding.
-- [ ] A producer racing UI-thread consume cannot lose its reason or wake.
-- [ ] Disarmed state performs no Surface message scheduling.
-- [ ] One output buffer performs bounded atomics only; no per-cell work.
-- [ ] Hidden output remains pending and restore schedules a coherent flush.
-- [ ] Pure state/race tests and existing accessibility-generation tests pass.
+- [x] Generation remains monotonic and preserves current snapshot staleness.
+- [x] Reason bits merge and one queued bit prevents mailbox flooding.
+- [x] A producer racing UI-thread consume cannot lose its reason or wake.
+- [x] Disarmed state performs no Surface message scheduling.
+- [x] One output buffer performs bounded atomics only; no per-cell work.
+- [x] Hidden output remains pending and restore schedules a coherent flush.
+- [x] Pure state/race tests and existing accessibility-generation tests pass.
 
 **Verification**:
 
@@ -46,6 +48,11 @@ contracts. Execution is autonomous under the user's standing direction.
 - `zig build test -Dtest-filter="renderer wakeup"`
 - `zig fmt --check` on the touch list
 - `zig build`
+
+Implemented by the dependency checkpoint immediately following the locked epic
+specification. Verification passed with 77/77 accessibility-event tests, 72/72
+accessibility-text tests, 71/71 renderer-wakeup tests, direct concurrent state
+tests, formatting, diff validation, and the native build.
 
 **Rollback**: revert the ticket commit to restore the scalar generation; it has
 no persisted format or public API.

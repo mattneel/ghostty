@@ -478,7 +478,11 @@ pub fn resize(
         defer self.renderer_state.mutex.unlock();
 
         // Update the size of our terminal state
-        self.renderer_state.markAccessibilityDirty();
+        self.renderer_state.markAccessibilityDirty(.init(.{
+            .text = true,
+            .selection = true,
+            .visible = true,
+        }));
         try self.terminal.resize(
             self.alloc,
             grid_size.columns,
@@ -553,7 +557,11 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         // knowledge of where the cursor is and causes rendering issues. So,
         // for alt screen, we do nothing.
         if (self.terminal.screens.active_key == .alternate) return;
-        self.renderer_state.markAccessibilityDirty();
+        self.renderer_state.markAccessibilityDirty(.init(.{
+            .text = true,
+            .selection = true,
+            .visible = true,
+        }));
 
         // Clear our selection
         self.terminal.screens.active.clearSelection();
@@ -605,7 +613,7 @@ pub fn scrollViewport(
 ) void {
     self.renderer_state.mutex.lock();
     defer self.renderer_state.mutex.unlock();
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
     self.terminal.scrollViewport(scroll);
 }
 
@@ -614,7 +622,7 @@ pub fn jumpToPrompt(self: *Termio, delta: isize) !void {
     {
         self.renderer_state.mutex.lock();
         defer self.renderer_state.mutex.unlock();
-        self.renderer_state.markAccessibilityDirty();
+        self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
         self.terminal.screens.active.scroll(.{ .delta_prompt = delta });
     }
 
@@ -655,7 +663,12 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
 
 /// Process output from readdata but the lock is already held.
 fn processOutputLocked(self: *Termio, buf: []const u8) void {
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+        .output = true,
+    }));
 
     // Schedule a render. We can call this first because we have the lock.
     self.terminal_stream.handler.queueRender() catch unreachable;

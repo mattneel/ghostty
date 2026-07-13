@@ -112,6 +112,10 @@ pub const Message = union(enum) {
     /// Selected search index change
     search_selected: ?usize,
 
+    /// Coalesced platform accessibility event state is ready on the app
+    /// thread. The reasons remain in renderer.State until this is consumed.
+    accessibility_changed,
+
     pub const ReportTitleStyle = enum {
         csi_21_t,
 

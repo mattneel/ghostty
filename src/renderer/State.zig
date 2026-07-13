@@ -9,6 +9,7 @@ const Inspector = @import("../inspector/main.zig").Inspector;
 const terminalpkg = @import("../terminal/main.zig");
 const inputpkg = @import("../input.zig");
 const renderer = @import("../renderer.zig");
+pub const AccessibilityEvent = @import("../AccessibilityEvent.zig");
 
 /// The mutex that must be held while reading any of the data in the
 /// members of this state. Note that the state itself is NOT protected
@@ -44,11 +45,10 @@ demand: std.atomic.Value(u32) = .init(0),
 /// `yieldToDemand` knows the waiter had its turn.
 handoff_gen: std.atomic.Value(u32) = .init(0),
 
-/// Monotonic generation for terminal text exposed through platform
-/// accessibility APIs. This is deliberately only a counter: no terminal
-/// traversal or allocation occurs unless an accessibility client asks for a
-/// snapshot.
-accessibility_gen: std.atomic.Value(u64) = .init(1),
+/// Snapshot generation and coalesced event reasons for platform accessibility.
+/// No terminal traversal or allocation occurs unless a discovered client asks
+/// for a snapshot or arms event delivery.
+accessibility: AccessibilityEvent.State = .{},
 
 /// How long `yieldToDemand` sleeps waiting for a demanding waiter to
 /// take its turn before giving up. This bounds how long the IO parse
@@ -109,14 +109,17 @@ pub fn yieldToDemand(self: *State) void {
     ) catch {};
 }
 
-/// Mark terminal text, selection, viewport, or text geometry as changed.
-pub fn markAccessibilityDirty(self: *State) void {
-    _ = self.accessibility_gen.fetchAdd(1, .monotonic);
+/// Mark terminal text, selection, viewport, output, or geometry as changed.
+pub fn markAccessibilityDirty(
+    self: *State,
+    reasons: AccessibilityEvent.Reasons,
+) void {
+    self.accessibility.mark(reasons);
 }
 
 /// Return the generation used to validate immutable accessibility snapshots.
 pub fn accessibilityGeneration(self: *const State) u64 {
-    return self.accessibility_gen.load(.monotonic);
+    return self.accessibility.currentGeneration();
 }
 
 pub const Mouse = struct {

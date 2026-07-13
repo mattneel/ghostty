@@ -1184,6 +1184,15 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                 .{ .selected = v },
             );
         },
+
+        .accessibility_changed => {
+            const reasons = self.renderer_state.accessibility.consume();
+            if (comptime @hasDecl(apprt.Surface, "accessibilityChanged")) {
+                if (!reasons.isEmpty()) {
+                    self.rt_surface.accessibilityChanged(reasons);
+                }
+            }
+        },
     }
 }
 
@@ -1209,7 +1218,10 @@ fn selectionScrollTick(self: *Surface) !void {
     defer self.renderer_state.mutex.unlock();
     const t: *terminal.Terminal = self.renderer_state.terminal;
 
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .selection = true,
+        .visible = true,
+    }));
     const selection = self.mouse.selection_gesture.autoscrollTick(t, .{
         .viewport = pos_vp,
         .xpos = pos.x,
@@ -1758,7 +1770,11 @@ pub fn updateConfig(
         log.err("error updating configuration err={}", .{err});
         return;
     };
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+    }));
     self.config.deinit();
     self.config = derived;
 
@@ -2067,10 +2083,31 @@ pub fn accessibilityTextGeneration(self: *const Surface) u64 {
     return self.renderer_state.accessibilityGeneration();
 }
 
+/// Arm coalesced accessibility events after a platform provider is discovered.
+pub fn accessibilityEventsArm(self: *Surface) void {
+    self.renderer_state.accessibility.arm();
+}
+
+/// Disarm event delivery during provider detach or when no client is listening.
+pub fn accessibilityEventsDisarm(self: *Surface) void {
+    self.renderer_state.accessibility.disarm();
+}
+
+/// Restore reasons after a transactional app-thread event flush failure.
+pub fn accessibilityEventsRestore(
+    self: *Surface,
+    reasons: rendererpkg.State.AccessibilityEvent.Reasons,
+) void {
+    self.renderer_state.accessibility.restore(reasons);
+}
+
 /// Invalidate platform accessibility snapshots after geometry or native
 /// visibility changes that do not otherwise mutate terminal state.
 pub fn accessibilityTextInvalidate(self: *Surface) void {
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .selection = true,
+        .visible = true,
+    }));
 }
 
 /// Return the current physical-pixel grid metrics used to position platform
@@ -2260,7 +2297,7 @@ pub fn accessibilityTextScroll(
         self.renderer_state.unlockDemand();
         return false;
     }
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
     screen.scroll(.{ .row = row });
     self.renderer_state.unlockDemand();
     try self.queueRender();
@@ -2572,7 +2609,9 @@ fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void {
         break :changed !sel.eql(prev);
     };
 
-    if (changed) self.renderer_state.markAccessibilityDirty();
+    if (changed) self.renderer_state.markAccessibilityDirty(.init(.{
+        .selection = true,
+    }));
     try self.io.terminal.screens.active.select(sel_);
 
     if (changed) {
@@ -2624,7 +2663,7 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
 fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
 
     // Update our cell size within our size struct
     self.size.cell = size;
@@ -2715,7 +2754,11 @@ pub fn sizeCallback(self: *Surface, size: apprt.SurfaceSize) !void {
 }
 
 fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+    }));
 
     // Save our screen size
     self.size.screen = size;
@@ -3065,7 +3108,7 @@ pub fn keyCallback(
         }
 
         if (self.config.scroll_to_bottom.keystroke) {
-            self.renderer_state.markAccessibilityDirty();
+            self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
             self.io.terminal.scrollViewport(.bottom);
         }
 
@@ -3828,7 +3871,7 @@ pub fn scrollCallback(
             // Modify our viewport, this requires a lock since it affects
             // rendering. We have to switch signs here because our delta
             // is negative down but our viewport is positive down.
-            self.renderer_state.markAccessibilityDirty();
+            self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
             self.io.terminal.scrollViewport(.{ .delta = y.delta * -1 });
         }
     }
@@ -4972,7 +5015,7 @@ pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordin
 ///
 /// Precondition: the render_state mutex must be held.
 fn scrollToBottom(self: *Surface) !void {
-    self.renderer_state.markAccessibilityDirty();
+    self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
     self.io.terminal.scrollViewport(.{ .bottom = {} });
     try self.queueRender();
 }
@@ -5125,7 +5168,11 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         .reset => {
             self.renderer_state.mutex.lock();
             defer self.renderer_state.mutex.unlock();
-            self.renderer_state.markAccessibilityDirty();
+            self.renderer_state.markAccessibilityDirty(.init(.{
+                .text = true,
+                .selection = true,
+                .visible = true,
+            }));
             self.renderer_state.terminal.fullReset();
         },
 
@@ -5435,7 +5482,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 self.renderer_state.mutex.lock();
                 defer self.renderer_state.mutex.unlock();
                 const t: *terminal.Terminal = self.renderer_state.terminal;
-                self.renderer_state.markAccessibilityDirty();
+                self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
                 t.screens.active.scroll(.{ .row = n });
             }
 
@@ -5448,7 +5495,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 defer self.renderer_state.mutex.unlock();
                 const sel = self.io.terminal.screens.active.selection orelse return false;
                 const tl = sel.topLeft(self.io.terminal.screens.active);
-                self.renderer_state.markAccessibilityDirty();
+                self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
                 self.io.terminal.screens.active.scroll(.{ .pin = tl });
             }
 
@@ -5827,7 +5874,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 // terminal.
                 return false;
             };
-            self.renderer_state.markAccessibilityDirty();
+            self.renderer_state.markAccessibilityDirty(.init(.{
+                .selection = true,
+            }));
             sel.adjust(screen, switch (direction) {
                 .left => .left,
                 .right => .right,

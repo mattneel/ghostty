@@ -384,6 +384,7 @@ fn drainMailbox(self: *Thread) !void {
                         self.flags.cursor_blink_visible,
                     ) catch |err|
                         log.warn("error rendering on visibility regain err={}", .{err});
+                    self.queueAccessibilityChanged();
                     self.drawFrame(false);
                 }
 
@@ -559,6 +560,32 @@ fn drawFrame(self: *Thread, now: bool) void {
     }
 }
 
+/// Queue one coalesced accessibility flush after renderer state is coherent.
+/// This stays completely dormant until a platform provider arms events.
+fn queueAccessibilityChanged(self: *Thread) void {
+    if (!self.state.accessibility.hasPending()) return;
+
+    // Synchronized output deliberately suppresses intermediate frames. Keep
+    // the reasons pending until the transaction ends and a coherent frame can
+    // be exposed to accessibility clients.
+    self.state.lockDemand();
+    const synchronized = self.state.terminal.modes.get(.synchronized_output);
+    self.state.unlockDemand();
+    if (synchronized or !self.state.accessibility.claimQueue()) return;
+
+    if (self.app_mailbox.push(.{
+        .surface_message = .{
+            .surface = self.renderer.surface_mailbox.surface,
+            .message = .accessibility_changed,
+        },
+    }, .instant) == 0) {
+        self.state.accessibility.cancelQueue();
+        self.wakeup.notify() catch |err| {
+            log.warn("unable to retry accessibility event wake err={}", .{err});
+        };
+    }
+}
+
 fn wakeupCallback(
     self_: ?*Thread,
     _: *xev.Loop,
@@ -669,6 +696,7 @@ fn renderCallback(
         t.flags.cursor_blink_visible,
     ) catch |err|
         log.warn("error rendering err={}", .{err});
+    t.queueAccessibilityChanged();
 
     // Draw
     t.drawFrame(false);
