@@ -3,15 +3,36 @@
 
 ## WUIA-1: Owned UTF-16 terminal snapshot
 
-- [ ] Add the pure immutable snapshot and two-phase builder input model.
-- [ ] Convert semantic formatter UTF-8/byte maps into UTF-16 grapheme and
+- [x] Add the pure immutable snapshot and two-phase builder input model.
+- [x] Convert copied terminal UTF-8/cell maps into UTF-16 grapheme and
   physical-row spans without retaining terminal pins.
-- [ ] Model logical lines, hard CRLF, soft wraps, viewport, selection, caret,
+- [x] Model logical lines, hard CRLF, soft wraps, viewport, selection, caret,
   rectangular provenance, and copied DPI-aware geometry.
-- [ ] Cover Unicode, whitespace, wrapping, width, reflow/pruning generations,
+- [x] Cover Unicode, whitespace, wrapping, width, reflow/pruning generations,
   malformed input, and allocation failure.
-- [ ] Prove the formatter mapping assumption and the no-query cost boundary.
-- [ ] Pass focused pure tests and commit.
+- [x] Prove the formatter mapping assumption and the no-query cost boundary.
+- [x] Pass focused pure tests and commit.
+
+Implemented on 2026-07-12. `UiaTextSnapshot` converts a pointer-free capture
+into owned, well-formed UTF-16 with explicit logical lines, physical rows,
+cell/newline spans, viewport, single/rectangular selection provenance, caret,
+generation, and copied geometry. It unwraps soft rows, emits hard CRLF, maps
+surrogate pairs and combining sequences as terminal-cell spans, preserves
+authored trailing spaces, and materializes only the otherwise-empty cells
+needed before later content. Construction is transactional and every retained
+value is independent of terminal pages and renderer locks.
+
+The formatter audit disproved the original assumption that `PinMap` alone was a
+sufficient accessibility source: its trailing state intentionally approximates
+some cross-page newline/blank positions and it cannot identify authored versus
+unwritten terminal cells. The snapshot therefore takes a dedicated per-cell
+capture whose short synchronized producer will be added by WUIA-4; UTF
+conversion and indexing remain unlocked. Until that on-demand producer is
+wired, the new model is absent from render/input paths and has zero no-client
+cost. Standalone and repository-filtered tests cover spatial blanks, authored
+spaces, emoji, combining text, wide cells, soft/hard rows, empty trailing rows,
+selection/caret mapping, malformed captures, and exhaustive allocation-failure
+unwind without creating a native window.
 
 ## WUIA-2: Range model and `ITextRangeProvider`
 

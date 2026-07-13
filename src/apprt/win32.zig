@@ -13,6 +13,7 @@ pub const FocusRestore = @import("win32/FocusRestore.zig");
 pub const TsfModel = @import("win32/TsfModel.zig");
 pub const TsfManager = @import("win32/TsfManager.zig");
 pub const TsfTextStore = @import("win32/TsfTextStore.zig");
+pub const UiaTextSnapshot = @import("win32/UiaTextSnapshot.zig");
 pub const ScrollbarModel = @import("win32/ScrollbarModel.zig");
 pub const Scrollbar = @import("win32/Scrollbar.zig");
 pub const SearchModel = @import("win32/SearchModel.zig");
@@ -31,5 +32,9 @@ pub const TabOverview = @import("win32/TabOverview.zig");
 pub const ChildExitedModel = @import("win32/ChildExitedModel.zig");
 pub const ReadonlyOverlay = @import("win32/ReadonlyOverlay.zig");
 pub const ChildExitedOverlay = @import("win32/ChildExitedOverlay.zig");
+
+test {
+    _ = UiaTextSnapshot;
+}
 
 pub const resourcesDir = @import("../os/main.zig").resourcesDir;
