@@ -44,6 +44,12 @@ demand: std.atomic.Value(u32) = .init(0),
 /// `yieldToDemand` knows the waiter had its turn.
 handoff_gen: std.atomic.Value(u32) = .init(0),
 
+/// Monotonic generation for terminal text exposed through platform
+/// accessibility APIs. This is deliberately only a counter: no terminal
+/// traversal or allocation occurs unless an accessibility client asks for a
+/// snapshot.
+accessibility_gen: std.atomic.Value(u64) = .init(1),
+
 /// How long `yieldToDemand` sleeps waiting for a demanding waiter to
 /// take its turn before giving up. This bounds how long the IO parse
 /// thread can stall if a wake is lost or the waiter is descheduled; a
@@ -101,6 +107,16 @@ pub fn yieldToDemand(self: *State) void {
         gen,
         handoff_timeout_ns,
     ) catch {};
+}
+
+/// Mark terminal text, selection, viewport, or text geometry as changed.
+pub fn markAccessibilityDirty(self: *State) void {
+    _ = self.accessibility_gen.fetchAdd(1, .monotonic);
+}
+
+/// Return the generation used to validate immutable accessibility snapshots.
+pub fn accessibilityGeneration(self: *const State) u64 {
+    return self.accessibility_gen.load(.monotonic);
 }
 
 pub const Mouse = struct {

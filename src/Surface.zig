@@ -37,8 +37,13 @@ const internal_os = @import("os/main.zig");
 const inspectorpkg = @import("inspector/main.zig");
 const SurfaceMouse = @import("surface_mouse.zig");
 const ProcessInfo = @import("pty.zig").ProcessInfo;
+const AccessibilityText = @import("AccessibilityText.zig");
 
 const log = std.log.scoped(.surface);
+
+comptime {
+    _ = AccessibilityText;
+}
 
 // The renderer implementation to use.
 const Renderer = rendererpkg.Renderer;
@@ -835,6 +840,7 @@ pub fn deinit(self: *Surface) void {
     // Clean up our render state
     if (self.renderer_state.preedit) |p| self.alloc.free(p.codepoints);
     self.alloc.destroy(self.renderer_state.mutex);
+    self.renderer_state.markAccessibilityDirty();
     self.config.deinit();
 
     log.info("surface closed addr={x}", .{@intFromPtr(self)});
@@ -2053,6 +2059,85 @@ pub fn hasSelection(self: *const Surface) bool {
     return self.io.terminal.screens.active.selection != null;
 }
 
+/// Return the current generation of terminal text exposed to platform
+/// accessibility APIs. Reading this is allocation-free and does not take the
+/// renderer mutex.
+pub fn accessibilityTextGeneration(self: *const Surface) u64 {
+    return self.renderer_state.accessibilityGeneration();
+}
+
+/// Invalidate platform accessibility snapshots after geometry or native
+/// visibility changes that do not otherwise mutate terminal state.
+pub fn accessibilityTextInvalidate(self: *Surface) void {
+    self.renderer_state.markAccessibilityDirty();
+}
+
+/// Capture an immutable, pointer-free terminal document for a platform
+/// accessibility API. Only the compact text DTO is copied under the renderer
+/// demand lock; no terminal pages, styles, images, or live pins are retained.
+pub fn accessibilityTextCapture(
+    self: *Surface,
+    alloc: Allocator,
+) Allocator.Error!AccessibilityText {
+    self.renderer_state.lockDemand();
+
+    const screen = self.io.terminal.screens.active;
+    const generation = self.renderer_state.accessibilityGeneration();
+    const viewport: ?AccessibilityText.RowRange = viewport: {
+        const first = screen.pages.pointFromPin(
+            .screen,
+            screen.pages.getTopLeft(.viewport),
+        ) orelse break :viewport null;
+        const last_pin = screen.pages.getBottomRight(.viewport) orelse
+            break :viewport null;
+        const last = screen.pages.pointFromPin(.screen, last_pin) orelse
+            break :viewport null;
+        break :viewport .{
+            .first = @intCast(first.screen.y),
+            .last = @intCast(last.screen.y),
+        };
+    };
+    const selection: ?AccessibilityText.Selection = if (screen.selection) |sel| selection: {
+        const start = screen.pages.pointFromPin(.screen, sel.start()) orelse
+            break :selection null;
+        const end = screen.pages.pointFromPin(.screen, sel.end()) orelse
+            break :selection null;
+        break :selection .{
+            .start = .{
+                .row = @intCast(start.screen.y),
+                .column = @intCast(start.screen.x),
+            },
+            .end = .{
+                .row = @intCast(end.screen.y),
+                .column = @intCast(end.screen.x),
+            },
+            .active_end = .end,
+            .rectangle = sel.rectangle,
+        };
+    } else null;
+    const cursor = screen.pages.pointFromPin(
+        .screen,
+        screen.cursor.page_pin.*,
+    );
+    const caret: ?AccessibilityText.Point = if (cursor) |point| .{
+        .row = @intCast(point.screen.y),
+        .column = @intCast(point.screen.x),
+    } else null;
+
+    const result = AccessibilityText.init(alloc, screen, .{
+        .generation = generation,
+        .viewport = viewport,
+        .selection = selection,
+        .caret = caret,
+        .word_boundary_codepoints = self.config.selection_word_chars,
+    }) catch |err| {
+        self.renderer_state.unlockDemand();
+        return err;
+    };
+    self.renderer_state.unlockDemand();
+    return result;
+}
+
 /// Returns the selected text. This is allocated.
 pub fn selectionString(self: *Surface, alloc: Allocator) !?[:0]const u8 {
     self.renderer_state.mutex.lock();
@@ -2358,6 +2443,7 @@ fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void {
         break :changed !sel.eql(prev);
     };
 
+    if (changed) self.renderer_state.markAccessibilityDirty();
     try self.io.terminal.screens.active.select(sel_);
 
     if (changed) {
@@ -2409,6 +2495,8 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
 fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
+    self.renderer_state.markAccessibilityDirty();
+
     // Update our cell size within our size struct
     self.size.cell = size;
     self.balancePaddingIfNeeded();
@@ -2498,6 +2586,8 @@ pub fn sizeCallback(self: *Surface, size: apprt.SurfaceSize) !void {
 }
 
 fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
+    self.renderer_state.markAccessibilityDirty();
+
     // Save our screen size
     self.size.screen = size;
     self.balancePaddingIfNeeded();
@@ -2845,7 +2935,10 @@ pub fn keyCallback(
             try self.setSelection(null);
         }
 
-        if (self.config.scroll_to_bottom.keystroke) self.io.terminal.scrollViewport(.bottom);
+        if (self.config.scroll_to_bottom.keystroke) {
+            self.renderer_state.markAccessibilityDirty();
+            self.io.terminal.scrollViewport(.bottom);
+        }
 
         try self.queueRender();
     }
@@ -3606,6 +3699,7 @@ pub fn scrollCallback(
             // Modify our viewport, this requires a lock since it affects
             // rendering. We have to switch signs here because our delta
             // is negative down but our viewport is positive down.
+            self.renderer_state.markAccessibilityDirty();
             self.io.terminal.scrollViewport(.{ .delta = y.delta * -1 });
         }
     }
@@ -4749,6 +4843,7 @@ pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordin
 ///
 /// Precondition: the render_state mutex must be held.
 fn scrollToBottom(self: *Surface) !void {
+    self.renderer_state.markAccessibilityDirty();
     self.io.terminal.scrollViewport(.{ .bottom = {} });
     try self.queueRender();
 }
@@ -4901,6 +4996,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         .reset => {
             self.renderer_state.mutex.lock();
             defer self.renderer_state.mutex.unlock();
+            self.renderer_state.markAccessibilityDirty();
             self.renderer_state.terminal.fullReset();
         },
 
@@ -5210,6 +5306,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 self.renderer_state.mutex.lock();
                 defer self.renderer_state.mutex.unlock();
                 const t: *terminal.Terminal = self.renderer_state.terminal;
+                self.renderer_state.markAccessibilityDirty();
                 t.screens.active.scroll(.{ .row = n });
             }
 
@@ -5222,6 +5319,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 defer self.renderer_state.mutex.unlock();
                 const sel = self.io.terminal.screens.active.selection orelse return false;
                 const tl = sel.topLeft(self.io.terminal.screens.active);
+                self.renderer_state.markAccessibilityDirty();
                 self.io.terminal.screens.active.scroll(.{ .pin = tl });
             }
 
@@ -5600,6 +5698,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 // terminal.
                 return false;
             };
+            self.renderer_state.markAccessibilityDirty();
             sel.adjust(screen, switch (direction) {
                 .left => .left,
                 .right => .right,
