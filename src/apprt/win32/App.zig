@@ -1268,6 +1268,7 @@ test "Win32 accessibility event mailbox drops a removed Surface" {
     var surface_owned = true;
     defer if (surface_owned) testing.allocator.destroy(surface);
     surface.* = undefined;
+    surface.accessibility_id = 0;
     surface.core_initialized = true;
     try core_app.surfaces.append(testing.allocator, surface);
     const core_surface = &surface.core_surface;

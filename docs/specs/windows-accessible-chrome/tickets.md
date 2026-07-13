@@ -286,12 +286,13 @@ or invisible command buttons.
 
 ---
 
-## WUIAC-6: Integrate Page Providers and ControllerFor
+## WUIAC-6: Integrate Page Providers and ControllerFor ✅
 
 **Specs**: `epic-brief.md` §Locked Decisions; `tech-plan.md` §Architecture
 Overview, §`Accessibility.zig`, §`Tab.zig` and `Window.zig`
-**Files**: `src/apprt/win32/Accessibility.zig`,
-`src/apprt/win32/UiaChromeProvider.zig`, `src/apprt/win32/Surface.zig`,
+**Files**: `src/apprt/win32/Accessibility.zig`, `src/apprt/win32/App.zig`,
+`src/apprt/win32/UiaChromeProvider.zig`,
+`src/apprt/win32/UiaTestFixtures.zig`, `src/apprt/win32/Surface.zig`,
 `src/apprt/win32/Tab.zig`, `src/apprt/win32/Window.zig`
 **Touch list**: stable production IDs, action adapters, provider ownership,
 WM_GETOBJECT, snapshot publication, relation arrays, reorder/teardown ordering
@@ -334,17 +335,17 @@ contract when enabling the relation in production.
 
 **Acceptance Criteria**:
 
-- [ ] ElementFromHandle on every page returns its Pane fragment root.
-- [ ] Each native TabItem ControllerFor contains exactly its page element and
+- [x] ElementFromHandle on every page returns its Pane fragment root.
+- [x] Each native TabItem ControllerFor contains exactly its page element and
   follows reorder without stale cross-links.
-- [ ] VariantClear/local SAFEARRAY destruction does not remove the annotation;
+- [x] VariantClear/local SAFEARRAY destruction does not remove the annotation;
   ClearHwndProps releases the retained provider reference.
-- [ ] Raw parent remains the owner Window sibling, never the TabItem.
-- [ ] Snapshot ordering/geometry/name/focus/zoom match committed production
+- [x] Raw parent remains the owner Window sibling, never the TabItem.
+- [x] Snapshot ordering/geometry/name/focus/zoom match committed production
   state and each renderer Text provider appears exactly once.
-- [ ] Production action adapters reject stale pane/divider IDs and validate the
+- [x] Production action adapters reject stale pane/divider IDs and validate the
   divider's full scalar key before mutation.
-- [ ] Unexpected HWND destruction and ordinary teardown are idempotent and leak
+- [x] Unexpected HWND destruction and ordinary teardown are idempotent and leak
   no provider/Surface/annotation references.
 
 **Verification**:

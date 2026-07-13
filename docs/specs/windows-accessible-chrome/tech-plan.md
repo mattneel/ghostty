@@ -88,7 +88,7 @@ graph TD
 | Tab/page relation | Probe direct `ControllerFor` value annotation once, then use a retained `IAccPropServer` callback when the relation array returns `E_INVALIDARG` | Preserves the documented relation and native TabItem proxy on the verified Windows runtime | Requires strict server/provider, SAFEARRAY/VARIANT, and reorder-cleanup ownership |
 | Page provider | One fragment root per `Tab.hwnd` | The page is the actual custom-control/teardown boundary | Inactive page providers remain discoverable but offscreen |
 | Split hierarchy | Nested `Group` nodes with left/top subtree, divider, right/bottom subtree | Preserves topology and deterministic visual order | Adds raw/control-view nodes beyond a flat pane list |
-| Pane integration | Pane fragment is an HWND repositioning placeholder for `Surface.host_hwnd` | Avoids duplicate host/renderer elements and preserves native controls/Text2 | Requires exact HwndOverride and host-provider behavior |
+| Pane integration | Pane fragment is an HWND repositioning placeholder for `Surface.host_hwnd` and advertises `ProviderOptions_OverrideProvider` | Avoids duplicate host/renderer elements and preserves native controls/Text2 | Requires exact HwndOverride, provider-option, and host-provider behavior |
 | Pane action | Fragment `SetFocus` advertises `ProviderOwnsSetFocus` and calls exact-pane `Window.selectSurface` through a stable-ID adapter | Reuses selection, active-pane bookkeeping, and focus guards without UIAutomationCore focusing the owner first | Background owners change logical selection without native focus |
 | Divider semantics | `Thumb` with required `Transform.Move`; no RangeValue, Invoke, Resize, or Rotate | Matches Microsoft's Thumb/control-pattern mapping and the visible draggable control | Some clients expose Transform less prominently than RangeValue |
 | Move coordinates | Treat `Move(x,y)` as the requested divider top-left in physical screen pixels; use only the divider's movement axis | Matches Transform coordinates and the existing pixel layout | Callers must query current bounds to make relative moves |
@@ -213,9 +213,10 @@ Simple/Fragment; only divider objects expose `ITransformProvider`.
 
 The page root's host provider comes from `UiaHostProviderFromHwnd(Tab.hwnd)`.
 Split/divider elements return no host provider. Pane repositioning elements
-return the host provider for their exact `Surface.host_hwnd`, and the root's
-HwndOverride returns that same pane element for the exact host HWND only. The
-renderer and its native siblings remain children of the host provider.
+advertise `ProviderOptions_OverrideProvider`, return the host provider for their
+exact `Surface.host_hwnd`, and the root's HwndOverride returns that same pane
+element for the exact host HWND only. The renderer and its native siblings
+remain children of the host provider.
 
 `Navigate`, `ElementProviderFromPoint`, `GetFocus`, `GetRuntimeId`, bounds,
 properties, and pattern lookup resolve only the current immutable snapshot.
@@ -251,10 +252,14 @@ SAFEARRAY remains caller-owned and is cleared deterministically.
 
 `Tab` owns the page provider reference, stable pane IDs, and the monotonic
 structure generation. It handles `WM_GETOBJECT`, detaches defensively on
-`WM_NCDESTROY`, and refreshes the snapshot only after layout/state commits. A
-new exact-divider method validates generation/handle/orientation, converts the
-screen top-left coordinate to the existing centered drag coordinate, calls
-`resizeInPlace`, completes layout, and publishes geometry.
+`WM_NCDESTROY`, and refreshes the snapshot only after layout/state commits.
+Unexpected page-HWND loss clears the native relation and fails closed for that
+page. Unexpected hosted-Surface HWND loss also fails closed, but a later
+complete live layout may recreate the provider with the same stable provider ID
+and a newer revision. A new exact-divider method validates
+generation/handle/orientation, converts the screen top-left coordinate to the
+existing centered drag coordinate, calls `resizeInPlace`, completes layout, and
+publishes geometry.
 
 `Window` supplies detachable callbacks for exact pane selection and current
 focus eligibility. Its WUIAC-6 adapter re-resolves stable pane/divider IDs and
@@ -327,16 +332,21 @@ retains the previous complete state and raises nothing for the failed revision.
 ### Modified files
 
 - `src/apprt/win32.zig` — export/import the new modules for tests.
+- `src/apprt/win32/App.zig` — initialize accessibility identity in partial
+  Surface fixtures that intentionally bypass native construction.
 - `src/os/windows/c.zig` — compile-probe fragment, HwndOverride, Transform,
   client walker/pattern, SAFEARRAY, property/structure event APIs and constants.
 - `src/apprt/win32/Accessibility.zig` — explicit object/child targets,
   ControllerFor array annotation, targeted cleanup/events, and native proof.
 - `src/apprt/win32/UiaTextProvider.zig` — consume shared native UIA test fixtures
   without changing production text-provider behavior.
+- `src/apprt/win32/UiaTestFixtures.zig` — keep hidden-window foreground checks
+  local to the fixture HWND so concurrent desktop use cannot make them flaky.
 - `src/apprt/win32/Surface.zig` — one process-unique pane accessibility ID and
   a read-only focus/host identity seam.
 - `src/apprt/win32/Tab.zig` — provider ownership/WM_GETOBJECT, snapshot source,
-  exact divider action, structural generation, and post-layout publication.
+  exact divider action, structural generation, post-layout publication, and a
+  coalesced one-UI-turn retry after failed complete capture/publication.
 - `src/apprt/win32/Window.zig` — native item annotation/reconciliation,
   ControllerFor lifecycle, canonical pane-action callbacks, and exact events.
 - `PARITY.md` — check only “Accessible tab and split controls” after all gates.
@@ -367,14 +377,16 @@ retains the previous complete state and raises nothing for the failed revision.
   `SelectionItem.Select` updates native and model/page state; ControllerFor
   survives local VariantClear, follows reorder, and clears without leaks.
 - **Hidden native fragment:** offscreen `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`
-  owner/page/host/renderer HWNDs; raw/control navigation; page/Group/Pane/Thumb
-  types; one renderer Text provider; Transform action through fake callback;
+  owner with a natively visible child hierarchy, shown only at the offscreen
+  fixture coordinates; raw/control navigation; page/Group/Pane/Thumb types; one
+  renderer Text provider; Transform action through fake callback;
   property/structure subscriptions; retained client elements after detach.
 - **DPI/geometry:** 96/144/192-DPI physical rectangles, negative screen origin,
   divider edges, resize, zoom/restore, and no double scaling.
-- **Desktop safety:** every native fixture records the foreground HWND before
-  and after each client/action phase and never shows, activates, focuses,
-  injects input, or moves the cursor.
+- **Desktop safety:** every native fixture asserts that its own HWND never
+  becomes foreground and never shows an onscreen window, activates, focuses,
+  injects input, or moves the cursor. A test that requires native visible-child
+  enumeration first proves its nonactivating tool window intersects no monitor.
 - **Final gates:** focused filters with `--summary all`, native and
   `-Dapp-runtime=none` builds, complete native and compatibility suites,
   `zig fmt`, diff checks, and process audit.
@@ -385,7 +397,7 @@ retains the previous complete state and raises nothing for the failed revision.
 |---|---:|---|
 | Native UIA Select changes only TCM state | Critical | Hidden first-ticket proof; post-`DefSubclassProc` idempotent model reconciliation if required |
 | ControllerFor direct value rejects relation array | High | Native proof confirmed `E_INVALIDARG`; the cached `IAccPropServer` fallback proves exact page identity, reorder, and retained-reference cleanup, while a runtime rejecting both paths keeps the honest sibling Pane without replacing native tabs |
-| HwndOverride duplicates or hides renderer Text provider | Critical | Native raw/control walk and exact-one Text provider assertion before integration |
+| HwndOverride duplicates or hides renderer Text provider | Critical | Provider-option assertions plus native raw/control walks that require every reachable Text/Text2 provider exactly once across zoom and restore |
 | Reused tree handle moves wrong nested divider | Critical | Structure generation + exact handle validation; never use active-pane-relative resize |
 | Retained COM child outlives Tab/Surface | Critical | Child retains detached provider context only; IDs and owned snapshot data; synchronous detach/disconnect before owner/HWND destruction |
 | UIA callback reenters close/reorder during raise | High | Publish first, self-retain, release all live owner state before raise, revalidate revision afterward |

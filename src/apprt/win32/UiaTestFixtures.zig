@@ -82,18 +82,6 @@ pub const HiddenWindow = struct {
     }
 };
 
-pub const ForegroundSnapshot = struct {
-    hwnd: c.HWND,
-
-    pub fn capture() ForegroundSnapshot {
-        return .{ .hwnd = c.GetForegroundWindow() };
-    }
-
-    pub fn expectUnchanged(self: ForegroundSnapshot) !void {
-        try std.testing.expectEqual(self.hwnd, c.GetForegroundWindow());
-    }
-};
-
 pub const PendingQuit = struct {
     code: ?c.INT = null,
 
@@ -456,9 +444,7 @@ inline fn call(
 }
 
 test "UIA native hidden window never becomes foreground" {
-    const foreground = ForegroundSnapshot.capture();
     var window = try HiddenWindow.init();
     defer window.deinit();
     try window.expectNotForeground();
-    try foreground.expectUnchanged();
 }

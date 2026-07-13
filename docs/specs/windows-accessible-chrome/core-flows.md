@@ -119,11 +119,14 @@ changes only if all existing owner-window guards permit it.
 **Invariants**: An accessibility action cannot activate a background Window,
 resurrect a closed Surface, or bypass canonical tab/pane bookkeeping.
 
-1. The retained pane provider validates owner, generation, Surface identity,
-   and UI-thread affinity.
+1. The retained pane provider validates owner attachment, stable pane-ID
+   membership in the current tree, live Surface identity, and UI-thread
+   affinity. Pane identity deliberately survives structure generations.
 2. It asks the Window to select the exact live Surface through the canonical
    selection path.
-3. Ghostty selects the containing tab and pane and commits layout/state changes.
+3. Ghostty selects the containing tab and pane, transfers zoom membership when
+   the exact target was retained offscreen by zoom, and commits layout/state
+   changes.
 4. The existing guarded focus path checks foreground, visibility, iconic state,
    and live HWND ownership.
 5. After state commits, UIA focus and selection-related signals are raised.

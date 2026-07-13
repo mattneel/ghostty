@@ -5,9 +5,13 @@ const Tab = @This();
 const std = @import("std");
 const apprt = @import("../../apprt.zig");
 const CoreSurface = @import("../../Surface.zig");
+const App = @import("App.zig");
 const Surface = @import("Surface.zig");
 const Window = @import("Window.zig");
+const Accessibility = @import("Accessibility.zig");
 const SplitLayout = @import("SplitLayout.zig");
+const UiaChromeModel = @import("UiaChromeModel.zig");
+const UiaChromeProvider = @import("UiaChromeProvider.zig");
 const c = @import("../../os/windows/c.zig").c;
 const native = @import("native.zig");
 
@@ -15,6 +19,17 @@ const log = std.log.scoped(.win32);
 const Tree = Surface.Tree;
 const LayoutResult = SplitLayout.Result(Tree);
 const LayoutDivider = SplitLayout.Divider(Tree);
+const uia_e_element_not_available: c.HRESULT = @bitCast(@as(
+    u32,
+    c.UIA_E_ELEMENTNOTAVAILABLE,
+));
+const uia_chrome_retry_message: c.UINT = c.WM_APP + 1;
+
+const root_automation_id_prefix = "ghostty-tab-page";
+const pane_automation_id_prefix = "ghostty-terminal-pane";
+const group_automation_id_prefix = "ghostty-split-group";
+const divider_automation_id_prefix = "ghostty-split-divider";
+const divider_name: []const u16 = &.{};
 
 /// The split-tree orientation associated with an accessibility divider key.
 /// Horizontal splits divide left/right; vertical splits divide top/bottom.
@@ -45,6 +60,20 @@ const SplitDrag = struct {
     divider_size: i32,
 };
 
+/// Stable identities for the two provider nodes projected from one exact split
+/// handle. Entries are indexed by the current SplitTree backing array; leaf
+/// entries remain zero. The whole table is replaced when structure generation
+/// changes so an old group or divider ID can never retarget a compacted handle.
+const ChromeSplitIdentity = struct {
+    group_id: u64 = 0,
+    divider_id: u64 = 0,
+};
+
+const AccessibleDividerTarget = struct {
+    handle: Tree.Node.Handle,
+    orientation: DividerOrientation,
+};
+
 window: *Window,
 title_alloc: std.mem.Allocator,
 title_override: ?[:0]u8 = null,
@@ -53,6 +82,19 @@ tree: Tree = .empty,
 active_surface: *Surface = undefined,
 split_layout: ?LayoutResult = null,
 split_drag: ?SplitDrag = null,
+uia_chrome_provider_id: u64 = 0,
+uia_chrome_revision: u64 = 0,
+uia_chrome_provider: ?*UiaChromeProvider = null,
+/// One coalesced UI-turn retry is queued after a complete snapshot cannot be
+/// built or published. A failed retry waits for the next ordinary commit so a
+/// persistent allocation failure cannot spin the message queue.
+uia_chrome_retry_posted: bool = false,
+/// A stale provider was detached after a committed mutation could not publish.
+/// Only a later committed refresh may recreate it; ordinary pre-init null
+/// provider states must remain inert.
+uia_chrome_recovery_pending: bool = false,
+uia_chrome_split_generation: u64 = 0,
+uia_chrome_split_identities: []ChromeSplitIdentity = &.{},
 /// Split and divider handles are valid only within this nonzero generation.
 /// It advances for topology or zoom-membership changes, but not for validated
 /// same-topology replacements or in-place divider-ratio updates.
@@ -68,7 +110,11 @@ pub fn init(
     context: apprt.surface.NewSurfaceContext,
 ) !void {
     const alloc = window.app.core_app.alloc;
-    self.* = .{ .window = window, .title_alloc = alloc };
+    self.* = .{
+        .window = window,
+        .title_alloc = alloc,
+        .uia_chrome_provider_id = Accessibility.allocateStableId(),
+    };
 
     const hwnd = c.CreateWindowExW(
         0,
@@ -85,16 +131,21 @@ pub fn init(
         self,
     ) orelse return error.CreateTabContentFailed;
     self.hwnd = hwnd;
-    errdefer {
+    errdefer if (self.hwnd == hwnd) {
         _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
         _ = c.DestroyWindow(hwnd);
         self.hwnd = null;
-    }
+    };
 
     const surface = try alloc.create(Surface);
-    errdefer alloc.destroy(surface);
+    var creator_owns_surface = true;
+    var surface_initialized = false;
+    errdefer if (creator_owns_surface) {
+        if (surface_initialized) surface.deinit();
+        alloc.destroy(surface);
+    };
     try surface.init(window.app, window, hwnd, context);
-    errdefer surface.deinit();
+    surface_initialized = true;
 
     if (window.app.config.@"window-inherit-font-size") {
         if (parent) |source| try surface.core().setFontSize(source.font_size);
@@ -104,12 +155,15 @@ pub fn init(
     // Transfer the creator reference to the tree. From here onward the tree
     // is the sole owner of this initial surface.
     surface.unref(alloc);
+    creator_owns_surface = false;
 
     self.tree = tree;
     tree = .empty;
     self.active_surface = surface;
     self.initialized = true;
+    errdefer self.deinit();
     self.layout();
+    try self.initUiaChromeProvider();
 }
 
 pub fn deinit(self: *Tab) void {
@@ -118,6 +172,7 @@ pub fn deinit(self: *Tab) void {
     self.initialized = false;
     self.parent_visible = false;
     self.cancelSplitDrag(true);
+    self.detachUiaChromeProvider();
     if (self.hwnd != null) self.window.app.accessibility.clear(self.hwnd);
 
     if (self.title_override) |title| self.title_alloc.free(title);
@@ -125,6 +180,11 @@ pub fn deinit(self: *Tab) void {
 
     if (self.split_layout) |*layout_| layout_.deinit(self.window.app.core_app.alloc);
     self.split_layout = null;
+    if (self.uia_chrome_split_identities.len > 0) {
+        self.window.app.core_app.alloc.free(self.uia_chrome_split_identities);
+    }
+    self.uia_chrome_split_identities = &.{};
+    self.uia_chrome_split_generation = 0;
     self.tree.deinit();
 
     if (self.hwnd != null and c.IsWindow(self.hwnd) != 0) {
@@ -134,6 +194,266 @@ pub fn deinit(self: *Tab) void {
         }
     }
     self.hwnd = null;
+}
+
+fn initUiaChromeProvider(self: *Tab) !void {
+    return self.initUiaChromeProviderWithAllocator(
+        self.window.app.core_app.alloc,
+    );
+}
+
+fn initUiaChromeProviderWithAllocator(
+    self: *Tab,
+    alloc: std.mem.Allocator,
+) !void {
+    std.debug.assert(self.initialized);
+    std.debug.assert(self.hwnd != null);
+    std.debug.assert(self.uia_chrome_provider_id != 0);
+    std.debug.assert(self.uia_chrome_provider == null);
+
+    const revision = self.nextUiaChromeRevision();
+    const initial = try self.buildUiaChromeSnapshotWithAllocator(alloc, revision);
+    defer initial.release();
+    const provider = try UiaChromeProvider.create(
+        alloc,
+        initial,
+        .{
+            .userdata = self,
+            .focus_pane = uiaFocusPane,
+            .move_divider = uiaMoveDivider,
+        },
+    );
+    self.uia_chrome_revision = revision;
+    self.uia_chrome_provider = provider;
+}
+
+/// The page provider pointer used only while establishing a native TabItem's
+/// ControllerFor relation. The caller must not retain it without a COM AddRef.
+pub fn uiaChromeSimpleProvider(
+    self: *Tab,
+) ?*c.IRawElementProviderSimple {
+    if (!self.initialized or self.hwnd == null) return null;
+    const provider = self.uia_chrome_provider orelse return null;
+    return provider.simpleProvider();
+}
+
+/// Disconnect the page provider before any live owner, split tree, Surface, or
+/// page HWND can be destroyed. Clearing the owning TabItem relation is delegated
+/// to Window first; the provider field is already null so reentrant teardown is
+/// an equality no-op and action adapters cannot reacquire this Tab through it.
+pub fn detachUiaChromeProvider(self: *Tab) void {
+    self.uia_chrome_retry_posted = false;
+    self.uia_chrome_recovery_pending = false;
+    const provider = self.uia_chrome_provider orelse return;
+    self.uia_chrome_provider = null;
+    self.window.tabPageProviderWillDetach(self);
+    provider.detach();
+    provider.release();
+}
+
+/// Disconnect a stale provider without treating a live Tab as permanently
+/// inaccessible. A later post-commit refresh retries from the current tree;
+/// page/window teardown clears the pending flag before its ordinary detach.
+pub fn failUiaChromeProviderRecoverably(self: *Tab) void {
+    self.detachUiaChromeProvider();
+    self.uia_chrome_recovery_pending = self.initialized and
+        self.hwnd != null and c.IsWindow(self.hwnd) != 0;
+}
+
+/// Publish one complete post-commit snapshot. Allocation, native geometry, or
+/// validation failure leaves the last immutable provider value untouched.
+pub fn refreshUiaChromeSnapshot(self: *Tab) void {
+    if (!self.initialized or self.hwnd == null or
+        (self.uia_chrome_provider == null and
+            !self.uia_chrome_recovery_pending))
+    {
+        return;
+    }
+    self.refreshUiaChromeSnapshotWithAllocator(
+        self.window.app.core_app.alloc,
+        true,
+    );
+}
+
+fn refreshUiaChromeSnapshotWithAllocator(
+    self: *Tab,
+    alloc: std.mem.Allocator,
+    schedule_retry: bool,
+) void {
+    if (!self.initialized or self.hwnd == null) return;
+    const provider = self.uia_chrome_provider orelse {
+        if (!self.uia_chrome_recovery_pending) return;
+        self.recoverUiaChromeProviderWithAllocator(alloc) catch |err| {
+            log.warn("unable to recover UIA chrome provider error={}", .{err});
+            if (schedule_retry) self.scheduleUiaChromeRefreshRetry();
+            return;
+        };
+        self.uia_chrome_retry_posted = false;
+        return;
+    };
+    const revision = self.nextUiaChromeRevision();
+    const next = self.buildUiaChromeSnapshotWithAllocator(
+        alloc,
+        revision,
+    ) catch |err| {
+        log.warn("unable to build UIA chrome snapshot error={}", .{err});
+        if (schedule_retry) self.scheduleUiaChromeRefreshRetry();
+        return;
+    };
+    defer next.release();
+    const hr = provider.publish(next);
+    self.finishUiaChromePublication(hr, revision, schedule_retry);
+}
+
+fn finishUiaChromePublication(
+    self: *Tab,
+    hr: c.HRESULT,
+    revision: u64,
+    schedule_retry: bool,
+) void {
+    if (hr == c.S_OK) {
+        self.uia_chrome_revision = revision;
+        self.uia_chrome_retry_posted = false;
+    } else if (hr < 0) {
+        log.warn("unable to publish UIA chrome snapshot hr=0x{x}", .{
+            @as(u32, @bitCast(hr)),
+        });
+        if (schedule_retry) self.scheduleUiaChromeRefreshRetry();
+    }
+}
+
+fn scheduleUiaChromeRefreshRetry(self: *Tab) void {
+    if (self.uia_chrome_retry_posted or !self.initialized or
+        self.hwnd == null or c.IsWindow(self.hwnd) == 0)
+    {
+        return;
+    }
+    if (c.PostMessageW(self.hwnd, uia_chrome_retry_message, 0, 0) == 0) {
+        log.warn("unable to schedule UIA chrome snapshot retry error={d}", .{
+            c.GetLastError(),
+        });
+        return;
+    }
+    self.uia_chrome_retry_posted = true;
+}
+
+fn recoverUiaChromeProviderWithAllocator(
+    self: *Tab,
+    alloc: std.mem.Allocator,
+) !void {
+    std.debug.assert(self.uia_chrome_recovery_pending);
+    try self.initUiaChromeProviderWithAllocator(alloc);
+    self.uia_chrome_recovery_pending = false;
+    self.window.tabPageProviderDidRecover(self);
+}
+
+fn nextUiaChromeRevision(self: *const Tab) u64 {
+    return std.math.add(u64, self.uia_chrome_revision, 1) catch
+        @panic("Win32 UIA chrome revision exhausted");
+}
+
+/// Resolve a process-stable pane identity against the current live tree.
+pub fn surfaceByAccessibilityId(
+    self: *const Tab,
+    pane_id: u64,
+) ?*Surface {
+    if (pane_id == 0 or !self.initialized) return null;
+    var it = self.tree.iterator();
+    while (it.next()) |entry| {
+        if (entry.view.accessibility_id == pane_id and !entry.view.closing)
+            return entry.view;
+    }
+    return null;
+}
+
+/// Retarget an existing zoom to an exact pane without laying out or publishing
+/// an intermediate selection state. Window completes canonical selection and
+/// invokes layout once all active-pane bookkeeping has committed.
+pub fn retargetZoomForAccessibility(
+    self: *Tab,
+    surface: *Surface,
+) bool {
+    const handle = self.handleForSurface(surface) orelse return false;
+    if (self.tree.zoomed == null or self.tree.zoomed == handle) return false;
+    self.clearSplitLayout();
+    self.setZoomMembership(handle);
+    return true;
+}
+
+/// Re-resolve every scalar divider field before entering the exact movement
+/// seam. An ID from another generation can never become a different handle.
+pub fn moveAccessibleDivider(
+    self: *Tab,
+    key: UiaChromeProvider.DividerActionKey,
+    x: f64,
+    y: f64,
+) ExactDividerError!void {
+    if (self.uia_chrome_provider == null)
+        return error.ElementUnavailable;
+    const target = self.resolveAccessibleDivider(key) orelse
+        return error.ElementUnavailable;
+    try self.moveDividerExact(
+        key.generation,
+        key.handle_index,
+        target.orientation,
+        x,
+        y,
+    );
+}
+
+fn resolveAccessibleDivider(
+    self: *const Tab,
+    key: UiaChromeProvider.DividerActionKey,
+) ?AccessibleDividerTarget {
+    if (key.generation == 0 or
+        key.generation != self.structure_generation or
+        self.uia_chrome_split_generation != key.generation)
+    {
+        return null;
+    }
+    const handle_value = std.math.cast(
+        Tree.Node.Handle.Backing,
+        key.handle_index,
+    ) orelse return null;
+    const handle: Tree.Node.Handle = @enumFromInt(handle_value);
+    if (handle.idx() >= self.tree.nodes.len or
+        handle.idx() >= self.uia_chrome_split_identities.len)
+    {
+        return null;
+    }
+    const identity = self.uia_chrome_split_identities[handle.idx()];
+    if (identity.divider_id == 0 or identity.divider_id != key.divider_id)
+        return null;
+    const split = switch (self.tree.nodes[handle.idx()]) {
+        .split => |value| value,
+        .leaf => return null,
+    };
+    const orientation: DividerOrientation = switch (key.structural_orientation) {
+        .horizontal => .horizontal,
+        .vertical => .vertical,
+    };
+    if (split.layout != orientation.treeLayout())
+        return null;
+    return .{ .handle = handle, .orientation = orientation };
+}
+
+fn uiaFocusPane(userdata: ?*anyopaque, pane_id: u64) c.HRESULT {
+    const self: *Tab = @ptrCast(@alignCast(
+        userdata orelse return uia_e_element_not_available,
+    ));
+    return self.window.uiaFocusPane(self, pane_id);
+}
+
+fn uiaMoveDivider(
+    userdata: ?*anyopaque,
+    key: UiaChromeProvider.DividerActionKey,
+    x: f64,
+    y: f64,
+) c.HRESULT {
+    const self: *Tab = @ptrCast(@alignCast(
+        userdata orelse return uia_e_element_not_available,
+    ));
+    return self.window.uiaMoveDivider(self, key, x, y);
 }
 
 pub fn activeSurface(self: *const Tab) *Surface {
@@ -403,6 +723,8 @@ pub fn removeSurface(self: *Tab, surface: *Surface) !*Surface {
     std.debug.assert(self.tree.isSplit());
     const alloc = self.window.app.core_app.alloc;
     const handle = self.handleForSurface(surface) orelse return error.SurfaceNotInTab;
+    const removal_hold = surface.ref();
+    defer removal_hold.unref(alloc);
     const next_surface = if (surface == self.active_surface) next: {
         const next_handle = (try self.tree.goto(alloc, handle, .previous)) orelse
             (try self.tree.goto(alloc, handle, .next)) orelse unreachable;
@@ -412,9 +734,38 @@ pub fn removeSurface(self: *Tab, surface: *Surface) !*Surface {
     var replacement = try self.tree.remove(alloc, handle);
     self.active_surface = next_surface;
     self.window.surfaceWillDestroy(surface);
+    // Focus teardown can itself publish while `surface` is still in the old
+    // tree. Establish the removal commit point only after that reentrant work,
+    // so a failed post-replacement publication cannot be mistaken for success.
+    const provider_before = self.uia_chrome_provider;
+    const revision_before = self.uia_chrome_revision;
     self.replaceTree(&replacement, .topology);
     self.layout();
+    if (uiaChromeRemovalMustDetach(
+        provider_before != null,
+        self.uia_chrome_provider == provider_before,
+        revision_before,
+        self.uia_chrome_revision,
+    )) {
+        // Replacing the tree releases its ownership of `surface`. Keep our
+        // explicit hold until a new snapshot no longer exposes that Surface's
+        // HWND. If capture or publication failed, disconnect the stale provider
+        // before the hold is released and native teardown can reuse the HWND.
+        self.failUiaChromeProviderRecoverably();
+        self.scheduleUiaChromeRefreshRetry();
+    }
     return next_surface;
+}
+
+fn uiaChromeRemovalMustDetach(
+    provider_was_attached: bool,
+    same_provider_still_attached: bool,
+    revision_before: u64,
+    revision_after: u64,
+) bool {
+    return provider_was_attached and
+        same_provider_still_attached and
+        revision_after == revision_before;
 }
 
 pub fn needsConfirmQuit(self: *const Tab) bool {
@@ -443,6 +794,7 @@ pub fn refreshSystemSettings(self: *Tab) void {
 pub fn setParentVisible(self: *Tab, visible: bool) void {
     self.parent_visible = visible;
     self.applyLayout();
+    self.refreshUiaChromeSnapshot();
 }
 
 pub fn isSurfaceStructurallyVisible(
@@ -456,6 +808,480 @@ pub fn isSurfaceStructurallyVisible(
         }
     }
     return false;
+}
+
+const ChromeLayoutIndex = struct {
+    leaves: []?SplitLayout.Rect,
+    dividers: []?LayoutDivider,
+};
+
+/// Validate and index the one complete SplitLayout commit used by a snapshot.
+/// Normal mode requires exactly one record for every tree node of the matching
+/// kind. Zoom requires exactly its one emitted leaf and no divider records;
+/// omitted nodes are still represented in the source with zero/offscreen
+/// geometry so pane identities remain resolvable.
+fn indexCommittedChromeLayout(
+    self: *const Tab,
+    alloc: std.mem.Allocator,
+    client_bounds: SplitLayout.Rect,
+) !ChromeLayoutIndex {
+    const layout_ = self.split_layout orelse return error.InvalidCommittedLayout;
+    if (self.tree.isEmpty() or !rectIsValid(client_bounds))
+        return error.InvalidCommittedLayout;
+
+    const leaves = try alloc.alloc(?SplitLayout.Rect, self.tree.nodes.len);
+    errdefer alloc.free(leaves);
+    @memset(leaves, null);
+    const dividers = try alloc.alloc(?LayoutDivider, self.tree.nodes.len);
+    errdefer alloc.free(dividers);
+    @memset(dividers, null);
+
+    for (layout_.leaves) |leaf| {
+        if (leaf.handle.idx() >= self.tree.nodes.len or
+            leaves[leaf.handle.idx()] != null or
+            !rectIsValid(leaf.rect) or
+            !rectContains(client_bounds, leaf.rect))
+        {
+            return error.InvalidCommittedLayout;
+        }
+        switch (self.tree.nodes[leaf.handle.idx()]) {
+            .leaf => {},
+            .split => return error.InvalidCommittedLayout,
+        }
+        leaves[leaf.handle.idx()] = leaf.rect;
+    }
+
+    for (layout_.dividers) |divider| {
+        if (divider.handle.idx() >= self.tree.nodes.len or
+            dividers[divider.handle.idx()] != null or
+            !rectIsValid(divider.bounds) or
+            !rectIsValid(divider.rect) or
+            !rectContains(client_bounds, divider.bounds) or
+            !rectContains(divider.bounds, divider.rect))
+        {
+            return error.InvalidCommittedLayout;
+        }
+        const split = switch (self.tree.nodes[divider.handle.idx()]) {
+            .split => |value| value,
+            .leaf => return error.InvalidCommittedLayout,
+        };
+        if (split.layout != divider.layout) return error.InvalidCommittedLayout;
+        dividers[divider.handle.idx()] = divider;
+    }
+
+    if (self.tree.zoomed) |zoomed| {
+        if (layout_.leaves.len != 1 or layout_.dividers.len != 0 or
+            zoomed.idx() >= self.tree.nodes.len or
+            leaves[zoomed.idx()] == null or
+            !rectEql(leaves[zoomed.idx()].?, client_bounds))
+        {
+            return error.InvalidCommittedLayout;
+        }
+        switch (self.tree.nodes[zoomed.idx()]) {
+            .leaf => {},
+            .split => return error.InvalidCommittedLayout,
+        }
+        for (self.tree.nodes, 0..) |node, index| switch (node) {
+            .leaf => if ((index == zoomed.idx()) != (leaves[index] != null))
+                return error.InvalidCommittedLayout,
+            .split => if (dividers[index] != null)
+                return error.InvalidCommittedLayout,
+        };
+    } else {
+        for (self.tree.nodes, 0..) |node, index| switch (node) {
+            .leaf => if (leaves[index] == null)
+                return error.InvalidCommittedLayout,
+            .split => if (dividers[index] == null)
+                return error.InvalidCommittedLayout,
+        };
+        if (!self.validateIndexedChromeGeometry(
+            &.{ .leaves = leaves, .dividers = dividers },
+            .root,
+            client_bounds,
+        )) return error.InvalidCommittedLayout;
+    }
+
+    return .{ .leaves = leaves, .dividers = dividers };
+}
+
+/// Prove that the indexed records are one coherent recursive partition, not
+/// merely a complete set of individually in-bounds rectangles.
+fn validateIndexedChromeGeometry(
+    self: *const Tab,
+    indexed: *const ChromeLayoutIndex,
+    handle: Tree.Node.Handle,
+    expected: SplitLayout.Rect,
+) bool {
+    if (handle.idx() >= self.tree.nodes.len or !rectIsValid(expected))
+        return false;
+    return switch (self.tree.nodes[handle.idx()]) {
+        .leaf => if (indexed.leaves[handle.idx()]) |actual|
+            rectEql(actual, expected)
+        else
+            false,
+        .split => |split| split: {
+            const divider = indexed.dividers[handle.idx()] orelse break :split false;
+            if (divider.layout != split.layout or
+                !rectEql(divider.bounds, expected))
+            {
+                break :split false;
+            }
+
+            const expected_right = @as(i64, expected.x) + expected.width;
+            const expected_bottom = @as(i64, expected.y) + expected.height;
+            const divider_right = @as(i64, divider.rect.x) + divider.rect.width;
+            const divider_bottom = @as(i64, divider.rect.y) + divider.rect.height;
+            const left_bounds: SplitLayout.Rect, const right_bounds: SplitLayout.Rect =
+                switch (split.layout) {
+                    .horizontal => horizontal: {
+                        if (divider.rect.y != expected.y or
+                            divider.rect.height != expected.height)
+                        {
+                            break :split false;
+                        }
+                        const right_x = std.math.cast(i32, divider_right) orelse
+                            break :split false;
+                        break :horizontal .{
+                            .{
+                                .x = expected.x,
+                                .y = expected.y,
+                                .width = std.math.cast(
+                                    i32,
+                                    @as(i64, divider.rect.x) - expected.x,
+                                ) orelse break :split false,
+                                .height = expected.height,
+                            },
+                            .{
+                                .x = right_x,
+                                .y = expected.y,
+                                .width = std.math.cast(
+                                    i32,
+                                    expected_right - divider_right,
+                                ) orelse break :split false,
+                                .height = expected.height,
+                            },
+                        };
+                    },
+                    .vertical => vertical: {
+                        if (divider.rect.x != expected.x or
+                            divider.rect.width != expected.width)
+                        {
+                            break :split false;
+                        }
+                        const bottom_y = std.math.cast(i32, divider_bottom) orelse
+                            break :split false;
+                        break :vertical .{
+                            .{
+                                .x = expected.x,
+                                .y = expected.y,
+                                .width = expected.width,
+                                .height = std.math.cast(
+                                    i32,
+                                    @as(i64, divider.rect.y) - expected.y,
+                                ) orelse break :split false,
+                            },
+                            .{
+                                .x = expected.x,
+                                .y = bottom_y,
+                                .width = expected.width,
+                                .height = std.math.cast(
+                                    i32,
+                                    expected_bottom - divider_bottom,
+                                ) orelse break :split false,
+                            },
+                        };
+                    },
+                };
+            break :split self.validateIndexedChromeGeometry(
+                indexed,
+                split.left,
+                left_bounds,
+            ) and self.validateIndexedChromeGeometry(
+                indexed,
+                split.right,
+                right_bounds,
+            );
+        },
+    };
+}
+
+fn ensureUiaChromeSplitIdentities(
+    self: *Tab,
+    alloc: std.mem.Allocator,
+) !void {
+    if (self.uia_chrome_split_generation == self.structure_generation and
+        self.uia_chrome_split_identities.len == self.tree.nodes.len)
+    {
+        return;
+    }
+
+    const replacement = try alloc.alloc(ChromeSplitIdentity, self.tree.nodes.len);
+    errdefer alloc.free(replacement);
+    @memset(replacement, .{});
+    for (self.tree.nodes, 0..) |node, index| switch (node) {
+        .leaf => {},
+        .split => {
+            replacement[index] = .{
+                .group_id = Accessibility.allocateStableId(),
+                .divider_id = Accessibility.allocateStableId(),
+            };
+        },
+    };
+
+    if (self.uia_chrome_split_identities.len > 0)
+        alloc.free(self.uia_chrome_split_identities);
+    self.uia_chrome_split_identities = replacement;
+    self.uia_chrome_split_generation = self.structure_generation;
+}
+
+/// Allocator-injected production capture seam used by hidden native tests.
+/// All native/tree/model behavior remains identical to the live wrapper.
+fn buildUiaChromeSnapshotWithAllocator(
+    self: *Tab,
+    alloc: std.mem.Allocator,
+    revision: u64,
+) !*UiaChromeModel.Shared {
+    if (!self.initialized or self.hwnd == null or
+        self.uia_chrome_provider_id == 0 or revision == 0)
+    {
+        return error.InvalidLiveChromeState;
+    }
+    try self.ensureUiaChromeSplitIdentities(alloc);
+
+    var client: c.RECT = undefined;
+    if (c.GetClientRect(self.hwnd, &client) == 0)
+        return error.QueryChromeClientRectFailed;
+    const client_bounds = clientRectBounds(client) orelse
+        return error.InvalidCommittedLayout;
+    var screen_origin: c.POINT = .{ .x = 0, .y = 0 };
+    if (c.ClientToScreen(self.hwnd, &screen_origin) == 0)
+        return error.QueryChromeScreenOriginFailed;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const indexed = try self.indexCommittedChromeLayout(scratch, client_bounds);
+
+    const visual_numbers = try scratch.alloc(u32, self.tree.nodes.len);
+    const pane_count = try self.paneVisualNumbers(visual_numbers);
+    if (pane_count == 0) return error.InvalidLiveChromeState;
+
+    const nodes = try scratch.alloc(UiaChromeModel.SourceNode, self.tree.nodes.len);
+    const owner_hwnd = self.window.hwnd;
+    const root_positive = client_bounds.width > 0 and client_bounds.height > 0;
+    const page_live = c.IsWindow(self.hwnd) != 0 and
+        c.IsWindow(owner_hwnd) != 0;
+    const root_offscreen = !page_live or !self.parent_visible or !root_positive or
+        c.IsWindowVisible(self.hwnd) == 0 or
+        c.IsWindowVisible(owner_hwnd) == 0 or
+        c.IsIconic(owner_hwnd) != 0;
+
+    for (self.tree.nodes, 0..) |node, index| switch (node) {
+        .leaf => |surface| {
+            if (surface.accessibility_id == 0 or surface.host_hwnd == null or
+                c.IsWindow(surface.host_hwnd) == 0)
+            {
+                return error.InvalidLiveChromeState;
+            }
+            const local_bounds: SplitLayout.Rect = indexed.leaves[index] orelse .{
+                .x = client_bounds.x,
+                .y = client_bounds.y,
+                .width = 0,
+                .height = 0,
+            };
+            const emitted_positive = indexed.leaves[index] != null and
+                local_bounds.width > 0 and local_bounds.height > 0;
+            const offscreen = root_offscreen or !emitted_positive or
+                c.IsWindowVisible(surface.host_hwnd) == 0;
+            const active = surface == self.active_surface;
+            const focused = active and emitted_positive and !root_offscreen and
+                !offscreen and self.window.canFocusSurface(surface) and
+                self.window.isSurfaceFocused(surface);
+            if (visual_numbers[index] == 0)
+                return error.InvalidCommittedLayout;
+            const pane_name_utf8 = try Accessibility.paneName(
+                scratch,
+                visual_numbers[index] - 1,
+                pane_count,
+                self.effectiveTitleForSurface(surface),
+            );
+            nodes[index] = .{ .pane = .{
+                .pane_id = surface.accessibility_id,
+                .name = try std.unicode.utf8ToUtf16LeAlloc(
+                    scratch,
+                    pane_name_utf8,
+                ),
+                .automation_id = try chromeAutomationId(
+                    scratch,
+                    pane_automation_id_prefix,
+                    surface.accessibility_id,
+                ),
+                .host_hwnd = @intFromPtr(surface.host_hwnd),
+                .bounds = chromeScreenRect(screen_origin, local_bounds),
+                .offscreen = offscreen,
+                .enabled = page_live and !surface.closing,
+                .active = active,
+                .focused = focused,
+            } };
+        },
+        .split => |split| {
+            if (index >= self.uia_chrome_split_identities.len)
+                return error.InvalidLiveChromeState;
+            const identity = self.uia_chrome_split_identities[index];
+            if (identity.group_id == 0 or identity.divider_id == 0)
+                return error.InvalidLiveChromeState;
+            const projected = indexed.dividers[index];
+            const group_local: SplitLayout.Rect = if (projected) |value| value.bounds else .{
+                .x = client_bounds.x,
+                .y = client_bounds.y,
+                .width = 0,
+                .height = 0,
+            };
+            const divider_local: SplitLayout.Rect = if (projected) |value| value.rect else .{
+                .x = client_bounds.x,
+                .y = client_bounds.y,
+                .width = 0,
+                .height = 0,
+            };
+            const orientation: UiaChromeModel.Orientation = switch (split.layout) {
+                .horizontal => .horizontal,
+                .vertical => .vertical,
+            };
+            const projected_positive = projected != null and
+                group_local.width > 0 and group_local.height > 0 and
+                divider_local.width > 0 and divider_local.height > 0;
+            const orientation_name = switch (split.layout) {
+                .horizontal => "Horizontal terminal split",
+                .vertical => "Vertical terminal split",
+            };
+            nodes[index] = .{ .split = .{
+                .group_id = identity.group_id,
+                .divider_id = identity.divider_id,
+                .handle_index = @intCast(index),
+                .orientation = orientation,
+                .left = @intFromEnum(split.left),
+                .right = @intFromEnum(split.right),
+                .group_name = try std.unicode.utf8ToUtf16LeAlloc(
+                    scratch,
+                    orientation_name,
+                ),
+                .group_automation_id = try chromeAutomationId(
+                    scratch,
+                    group_automation_id_prefix,
+                    identity.group_id,
+                ),
+                .divider_name = divider_name,
+                .divider_automation_id = try chromeAutomationId(
+                    scratch,
+                    divider_automation_id_prefix,
+                    identity.divider_id,
+                ),
+                .bounds = chromeScreenRect(screen_origin, group_local),
+                .divider_bounds = chromeScreenRect(screen_origin, divider_local),
+                .containing_bounds = chromeScreenRect(screen_origin, group_local),
+                .divider_thickness = if (projected) |value| @floatFromInt(
+                    switch (value.layout) {
+                        .horizontal => value.rect.width,
+                        .vertical => value.rect.height,
+                    },
+                ) else 0,
+                .offscreen = root_offscreen or !projected_positive,
+                .enabled = page_live,
+            } };
+        },
+    };
+
+    const root_name_utf8 = try std.fmt.allocPrint(
+        scratch,
+        "Terminal tab: {s}",
+        .{self.effectiveTitle()},
+    );
+    const zoomed_pane_id: ?u64 = if (self.tree.zoomed) |handle| zoomed: {
+        const surface = switch (self.tree.nodes[handle.idx()]) {
+            .leaf => |value| value,
+            .split => return error.InvalidLiveChromeState,
+        };
+        if (surface.accessibility_id == 0) return error.InvalidLiveChromeState;
+        break :zoomed surface.accessibility_id;
+    } else null;
+    return UiaChromeModel.Shared.create(alloc, .{
+        .provider_id = self.uia_chrome_provider_id,
+        .revision = revision,
+        .structure_generation = self.structure_generation,
+        .root = .{
+            .name = try std.unicode.utf8ToUtf16LeAlloc(scratch, root_name_utf8),
+            .automation_id = try chromeAutomationId(
+                scratch,
+                root_automation_id_prefix,
+                self.uia_chrome_provider_id,
+            ),
+            .hwnd = @intFromPtr(self.hwnd),
+            .bounds = chromeScreenRect(screen_origin, client_bounds),
+            .offscreen = root_offscreen,
+        },
+        .nodes = nodes,
+        .root_node = 0,
+        .zoomed_pane_id = zoomed_pane_id,
+    });
+}
+
+/// Fill one-based pane ordinals in recursive visual order, indexed by the
+/// tree's replacement-local node storage. All accessibility surfaces use this
+/// single ordering seam so host annotations and page fragments cannot diverge.
+pub fn paneVisualNumbers(self: *const Tab, output: []u32) !u32 {
+    if (output.len < self.tree.nodes.len)
+        return error.InvalidCommittedLayout;
+    @memset(output, 0);
+    var pane_count: u32 = 0;
+    try assignPaneVisualNumbersFrom(
+        &self.tree,
+        .root,
+        output,
+        &pane_count,
+    );
+    return pane_count;
+}
+
+fn assignPaneVisualNumbersFrom(
+    tree: *const Tree,
+    handle: Tree.Node.Handle,
+    output: []u32,
+    pane_count: *u32,
+) !void {
+    if (handle.idx() >= tree.nodes.len or handle.idx() >= output.len)
+        return error.InvalidCommittedLayout;
+    switch (tree.nodes[handle.idx()]) {
+        .leaf => {
+            pane_count.* = std.math.add(u32, pane_count.*, 1) catch
+                return error.Overflow;
+            output[handle.idx()] = pane_count.*;
+        },
+        .split => |split| {
+            try assignPaneVisualNumbersFrom(tree, split.left, output, pane_count);
+            try assignPaneVisualNumbersFrom(tree, split.right, output, pane_count);
+        },
+    }
+}
+
+fn chromeAutomationId(
+    alloc: std.mem.Allocator,
+    prefix: []const u8,
+    id: u64,
+) ![]u16 {
+    const utf8 = try std.fmt.allocPrint(alloc, "{s}-{d}", .{ prefix, id });
+    return std.unicode.utf8ToUtf16LeAlloc(alloc, utf8);
+}
+
+fn chromeScreenRect(
+    origin: c.POINT,
+    rect: SplitLayout.Rect,
+) UiaChromeModel.Rect {
+    return .{
+        .x = @as(f64, @floatFromInt(origin.x)) + @as(f64, @floatFromInt(rect.x)),
+        .y = @as(f64, @floatFromInt(origin.y)) + @as(f64, @floatFromInt(rect.y)),
+        .width = @floatFromInt(@max(0, rect.width)),
+        .height = @floatFromInt(@max(0, rect.height)),
+    };
 }
 
 pub fn layout(self: *Tab) void {
@@ -481,6 +1307,7 @@ pub fn layout(self: *Tab) void {
         } else {
             self.applyLayout();
         }
+        self.refreshUiaChromeSnapshot();
         return;
     };
     if (self.split_layout) |*old| old.deinit(self.window.app.core_app.alloc);
@@ -488,6 +1315,7 @@ pub fn layout(self: *Tab) void {
     replacement = undefined;
     _ = c.InvalidateRect(self.hwnd, null, 0);
     self.applyLayout();
+    self.refreshUiaChromeSnapshot();
 }
 
 fn applyLayout(self: *Tab) void {
@@ -628,6 +1456,7 @@ fn layoutAfterRatioChange(self: *Tab) void {
     }, dividerThickness(self.hwnd), layout_);
     _ = c.InvalidateRect(self.hwnd, null, 0);
     self.applyLayout();
+    self.refreshUiaChromeSnapshot();
 }
 
 fn dividerAtPoint(self: *const Tab, x: i32, y: i32) ?LayoutDivider {
@@ -958,6 +1787,21 @@ pub fn windowProc(
     };
 
     const tab = self orelse return c.DefWindowProcW(hwnd, message, wparam, lparam);
+    if (message == uia_chrome_retry_message) {
+        if (tab.uia_chrome_retry_posted) {
+            tab.uia_chrome_retry_posted = false;
+            tab.refreshUiaChromeSnapshotWithAllocator(
+                tab.window.app.core_app.alloc,
+                false,
+            );
+        }
+        return 0;
+    }
+    if (message == c.WM_GETOBJECT) {
+        if (tab.uia_chrome_provider) |provider| {
+            if (provider.wmGetObject(wparam, lparam)) |result| return result;
+        }
+    }
     switch (message) {
         c.WM_ERASEBKGND => return 1,
         c.WM_PAINT => {
@@ -1017,6 +1861,8 @@ pub fn windowProc(
         },
         c.WM_NCDESTROY => {
             tab.cancelSplitDrag(false);
+            tab.parent_visible = false;
+            tab.detachUiaChromeProvider();
             _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             tab.hwnd = null;
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1042,28 +1888,204 @@ fn signedHighWord(value: c.LPARAM) i16 {
     return @bitCast(@as(u16, @truncate(bits >> 16)));
 }
 
-fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
+const native_production_page_class = std.unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttyTestUiaProductionTabPage",
+);
+const native_production_host_class = std.unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttyTestUiaProductionSurfaceHost",
+);
+
+const NativeProductionChromeClasses = struct {
+    instance: c.HINSTANCE,
+
+    fn init() !NativeProductionChromeClasses {
+        const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+            return error.GetModuleHandleFailed);
+        const arrow_cursor = native.cursor(native.cursor_arrow) orelse
+            return error.LoadCursorFailed;
+        const text_cursor = native.cursor(native.cursor_ibeam) orelse
+            return error.LoadCursorFailed;
+        const page_class: c.WNDCLASSEXW = .{
+            .cbSize = @sizeOf(c.WNDCLASSEXW),
+            .style = c.CS_HREDRAW | c.CS_VREDRAW | c.CS_DBLCLKS,
+            .lpfnWndProc = windowProc,
+            .cbClsExtra = 0,
+            .cbWndExtra = 0,
+            .hInstance = instance,
+            .hIcon = null,
+            .hCursor = arrow_cursor,
+            .hbrBackground = null,
+            .lpszMenuName = null,
+            .lpszClassName = native_production_page_class,
+            .hIconSm = null,
+        };
+        if (c.RegisterClassExW(&page_class) == 0)
+            return error.RegisterTestTabPageClassFailed;
+        errdefer _ = c.UnregisterClassW(native_production_page_class, instance);
+
+        const host_class: c.WNDCLASSEXW = .{
+            .cbSize = @sizeOf(c.WNDCLASSEXW),
+            .style = c.CS_HREDRAW | c.CS_VREDRAW,
+            .lpfnWndProc = Surface.hostWindowProc,
+            .cbClsExtra = 0,
+            .cbWndExtra = 0,
+            .hInstance = instance,
+            .hIcon = null,
+            .hCursor = text_cursor,
+            .hbrBackground = null,
+            .lpszMenuName = null,
+            .lpszClassName = native_production_host_class,
+            .hIconSm = null,
+        };
+        if (c.RegisterClassExW(&host_class) == 0)
+            return error.RegisterTestSurfaceHostClassFailed;
+        return .{ .instance = instance };
+    }
+
+    fn deinit(self: *NativeProductionChromeClasses) void {
+        _ = c.UnregisterClassW(native_production_host_class, self.instance);
+        _ = c.UnregisterClassW(native_production_page_class, self.instance);
+        self.* = undefined;
+    }
+
+    fn createPage(
+        self: *const NativeProductionChromeClasses,
+        parent: c.HWND,
+        tab: *Tab,
+    ) !c.HWND {
+        return c.CreateWindowExW(
+            c.WS_EX_NOACTIVATE,
+            native_production_page_class,
+            null,
+            c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+            0,
+            0,
+            80,
+            20,
+            parent,
+            null,
+            self.instance,
+            tab,
+        ) orelse error.CreateTestTabPageFailed;
+    }
+
+    fn createHost(
+        self: *const NativeProductionChromeClasses,
+        parent: c.HWND,
+        surface: *Surface,
+    ) !c.HWND {
+        return c.CreateWindowExW(
+            c.WS_EX_NOACTIVATE,
+            native_production_host_class,
+            null,
+            c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+            0,
+            0,
+            40,
+            20,
+            parent,
+            null,
+            self.instance,
+            surface,
+        ) orelse error.CreateTestSurfaceHostFailed;
+    }
+};
+
+inline fn tabTestComCall(
+    object: anytype,
+    comptime method: []const u8,
+    args: anytype,
+) @TypeOf(@call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args)) {
+    @setEvalBranchQuota(10_000);
+    return @call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args);
+}
+
+/// Dispatch only the private retry message, with a hard bound so a regression
+/// that accidentally reposts forever fails the test instead of hanging it.
+fn dispatchUiaChromeRetryMessages(hwnd: c.HWND) usize {
+    const dispatch_limit = 16;
+    var message: c.MSG = undefined;
+    var dispatched: usize = 0;
+    while (dispatched < dispatch_limit and c.PeekMessageW(
+        &message,
+        hwnd,
+        uia_chrome_retry_message,
+        uia_chrome_retry_message,
+        c.PM_REMOVE,
+    ) != 0) : (dispatched += 1) {
+        _ = c.DispatchMessageW(&message);
+    }
+    return dispatched;
+}
+
+fn initNativeProductionTestSurface(
+    alloc: std.mem.Allocator,
+    app: *App,
+    window: *Window,
+    title: []const u8,
+) !*Surface {
+    const cursor = native.cursor(native.cursor_ibeam) orelse
+        return error.LoadCursorFailed;
     const surface = try alloc.create(Surface);
-    surface.* = undefined;
-    surface.host_hwnd = null;
-    surface.hwnd = null;
-    surface.overlay_hwnd = null;
-    surface.scrollbar = .{};
-    surface.progress_overlay = .{};
-    surface.search_overlay = .{};
-    surface.key_state_overlay = .{};
-    surface.readonly_overlay = .{};
-    surface.child_exited_overlay = .{};
-    surface.progress_enabled = true;
-    surface.ref_count = 1;
-    surface.ui_thread_id = c.GetCurrentThreadId();
-    surface.core_initialized = false;
-    surface.uia_text_provider = null;
-    surface.closing = false;
-    surface.inactive_overlay_visible = false;
-    surface.title_state = .init(alloc);
-    surface.pending_clipboard_read = null;
-    surface.pending_clipboard_write = null;
+    surface.* = .{
+        .app = app,
+        .window = window,
+        .host_hwnd = null,
+        .hwnd = null,
+        .ui_thread_id = c.GetCurrentThreadId(),
+        .title_state = .init(alloc),
+        .cursor = cursor,
+        .accessibility_id = Accessibility.allocateStableId(),
+    };
+    errdefer surface.unref(alloc);
+    try surface.title_state.setRaw(title);
+    return surface;
+}
+
+const ChromeSnapshotTestWindow = struct {
+    hwnd: c.HWND,
+
+    fn init(width: i32, height: i32) !ChromeSnapshotTestWindow {
+        const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+            return error.GetModuleHandleFailed);
+        const hwnd = c.CreateWindowExW(
+            c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE,
+            std.unicode.utf8ToUtf16LeStringLiteral("STATIC"),
+            null,
+            c.WS_POPUP,
+            -32_000,
+            -32_000,
+            width,
+            height,
+            null,
+            null,
+            instance,
+            null,
+        ) orelse return error.CreateTestWindowFailed;
+        return .{ .hwnd = hwnd };
+    }
+
+    fn deinit(self: *ChromeSnapshotTestWindow) void {
+        if (self.hwnd != null and c.IsWindow(self.hwnd) != 0)
+            _ = c.DestroyWindow(self.hwnd);
+        self.* = undefined;
+    }
+};
+
+fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
+    const cursor = native.cursor(native.cursor_ibeam) orelse
+        return error.LoadCursorFailed;
+    const surface = try alloc.create(Surface);
+    surface.* = .{
+        .app = undefined,
+        .window = undefined,
+        .host_hwnd = null,
+        .hwnd = null,
+        .ui_thread_id = c.GetCurrentThreadId(),
+        .title_state = .init(alloc),
+        .cursor = cursor,
+        .accessibility_id = 0,
+    };
     return surface;
 }
 
@@ -1515,6 +2537,1251 @@ test "Win32 Tab exact divider action validates one nested live handle" {
         nested_before_invalid,
         splitRatio(&tab.tree, nested_divider.handle),
     );
+}
+
+test "Win32 Tab UIA split identities persist only within one structure generation" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var nested = try initReferenceNestedTree(alloc);
+    var tab: Tab = .{
+        .window = undefined,
+        .title_alloc = alloc,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .structure_generation = 27,
+        .initialized = false,
+    };
+    nested.tree = .empty;
+    defer {
+        if (tab.uia_chrome_split_identities.len > 0)
+            alloc.free(tab.uia_chrome_split_identities);
+        tab.uia_chrome_split_identities = &.{};
+        tab.tree.deinit();
+    }
+
+    try tab.ensureUiaChromeSplitIdentities(alloc);
+    try testing.expectEqual(
+        tab.structure_generation,
+        tab.uia_chrome_split_generation,
+    );
+    const original = try alloc.dupe(
+        ChromeSplitIdentity,
+        tab.uia_chrome_split_identities,
+    );
+    defer alloc.free(original);
+
+    for (tab.tree.nodes, original) |node, identity| switch (node) {
+        .leaf => try testing.expectEqual(ChromeSplitIdentity{}, identity),
+        .split => {
+            try testing.expect(identity.group_id != 0);
+            try testing.expect(identity.divider_id != 0);
+            try testing.expect(identity.group_id != identity.divider_id);
+        },
+    };
+
+    // Geometry-only changes and repeated publication reuse the exact IDs.
+    tab.tree.resizeInPlace(.root, 0.25);
+    try tab.ensureUiaChromeSplitIdentities(alloc);
+    try testing.expectEqualSlices(
+        ChromeSplitIdentity,
+        original,
+        tab.uia_chrome_split_identities,
+    );
+
+    // Zoom membership changes the source structure generation even though the
+    // backing node array is unchanged, so every split identity must expire.
+    const zoomed = tab.handleForSurface(nested.first).?;
+    tab.setZoomMembership(zoomed);
+    try testing.expectEqual(@as(u64, 28), tab.structure_generation);
+    try tab.ensureUiaChromeSplitIdentities(alloc);
+    try testing.expectEqual(
+        tab.structure_generation,
+        tab.uia_chrome_split_generation,
+    );
+    for (tab.tree.nodes, original, tab.uia_chrome_split_identities) |
+        node,
+        before,
+        after,
+    | switch (node) {
+        .leaf => try testing.expectEqual(ChromeSplitIdentity{}, after),
+        .split => {
+            try testing.expect(after.group_id != 0);
+            try testing.expect(after.divider_id != 0);
+            try testing.expect(before.group_id != after.group_id);
+            try testing.expect(before.divider_id != after.divider_id);
+        },
+    };
+}
+
+test "Win32 Tab UIA pane identities resolve only against the current tree" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var nested = try initReferenceNestedTree(alloc);
+    var tab: Tab = .{
+        .window = undefined,
+        .title_alloc = alloc,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .initialized = true,
+    };
+    nested.tree = .empty;
+    defer {
+        tab.initialized = false;
+        tab.tree.deinit();
+    }
+
+    var next_id: u64 = 700;
+    var removed_handle: ?Tree.Node.Handle = null;
+    var removed_id: u64 = 0;
+    var it = tab.tree.iterator();
+    while (it.next()) |entry| {
+        entry.view.accessibility_id = next_id;
+        try testing.expectEqual(
+            entry.view,
+            tab.surfaceByAccessibilityId(next_id).?,
+        );
+        if (entry.view != nested.first and removed_handle == null) {
+            removed_handle = entry.handle;
+            removed_id = next_id;
+        }
+        next_id += 1;
+    }
+    try testing.expectEqual(null, tab.surfaceByAccessibilityId(0));
+    try testing.expectEqual(null, tab.surfaceByAccessibilityId(99_999));
+
+    var replacement = try tab.tree.remove(alloc, removed_handle.?);
+    defer replacement.deinit();
+    tab.replaceTree(&replacement, .topology);
+    try testing.expect(replacement.isEmpty());
+    try testing.expectEqual(null, tab.surfaceByAccessibilityId(removed_id));
+    try testing.expectEqual(
+        nested.first,
+        tab.surfaceByAccessibilityId(nested.first.accessibility_id).?,
+    );
+}
+
+test "Win32 Tab UIA divider keys revalidate every scalar identity" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var nested = try initReferenceNestedTree(alloc);
+    var tab: Tab = .{
+        .window = undefined,
+        .title_alloc = alloc,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .structure_generation = 33,
+        .initialized = false,
+    };
+    nested.tree = .empty;
+    defer {
+        if (tab.uia_chrome_split_identities.len > 0)
+            alloc.free(tab.uia_chrome_split_identities);
+        tab.uia_chrome_split_identities = &.{};
+        tab.tree.deinit();
+    }
+    try tab.ensureUiaChromeSplitIdentities(alloc);
+
+    const root_split = tab.tree.nodes[Tree.Node.Handle.root.idx()].split;
+    const key: UiaChromeProvider.DividerActionKey = .{
+        .generation = tab.structure_generation,
+        .divider_id = tab.uia_chrome_split_identities[0].divider_id,
+        .handle_index = @intFromEnum(Tree.Node.Handle.root),
+        .structural_orientation = switch (root_split.layout) {
+            .horizontal => .horizontal,
+            .vertical => .vertical,
+        },
+    };
+    const resolved = tab.resolveAccessibleDivider(key);
+    try testing.expect(resolved != null);
+    try testing.expectEqual(Tree.Node.Handle.root, resolved.?.handle);
+    try testing.expectEqual(root_split.layout, resolved.?.orientation.treeLayout());
+
+    var invalid = key;
+    invalid.generation = 0;
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(invalid));
+    invalid = key;
+    invalid.generation -= 1;
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(invalid));
+
+    tab.uia_chrome_split_generation -= 1;
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(key));
+    tab.uia_chrome_split_generation += 1;
+
+    var wrong_divider_id = key;
+    wrong_divider_id.divider_id += 1;
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(wrong_divider_id));
+
+    invalid = key;
+    invalid.handle_index = @intCast(tab.tree.nodes.len);
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(invalid));
+
+    invalid = key;
+    invalid.handle_index = @intFromEnum(tab.handleForSurface(nested.first).?);
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(invalid));
+
+    invalid = key;
+    invalid.structural_orientation = switch (key.structural_orientation) {
+        .horizontal => .vertical,
+        .vertical => .horizontal,
+    };
+    try testing.expectEqual(null, tab.resolveAccessibleDivider(invalid));
+}
+
+test "Win32 Tab UIA committed layout is strict and preserves zoom source slots" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const bounds: SplitLayout.Rect = .{
+        .x = 7,
+        .y = 11,
+        .width = 320,
+        .height = 180,
+    };
+    var nested = try initReferenceNestedTree(alloc);
+    var layout_ = try SplitLayout.project(Tree, alloc, &nested.tree, bounds, 4);
+    var tab: Tab = .{
+        .window = undefined,
+        .title_alloc = alloc,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .split_layout = layout_,
+        .initialized = false,
+    };
+    nested.tree = .empty;
+    layout_ = undefined;
+    defer {
+        if (tab.split_layout) |*value| value.deinit(alloc);
+        tab.split_layout = null;
+        tab.tree.deinit();
+    }
+
+    const normal = try tab.indexCommittedChromeLayout(alloc, bounds);
+    defer {
+        alloc.free(normal.leaves);
+        alloc.free(normal.dividers);
+    }
+    for (tab.tree.nodes, 0..) |node, index| switch (node) {
+        .leaf => {
+            try testing.expect(normal.leaves[index] != null);
+            try testing.expect(normal.dividers[index] == null);
+        },
+        .split => {
+            try testing.expect(normal.leaves[index] == null);
+            try testing.expect(normal.dividers[index] != null);
+        },
+    };
+
+    {
+        const original_leaves = tab.split_layout.?.leaves;
+        tab.split_layout.?.leaves = original_leaves[0 .. original_leaves.len - 1];
+        defer tab.split_layout.?.leaves = original_leaves;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+    {
+        const saved_leaf_handle = tab.split_layout.?.leaves[1].handle;
+        tab.split_layout.?.leaves[1].handle = tab.split_layout.?.leaves[0].handle;
+        defer tab.split_layout.?.leaves[1].handle = saved_leaf_handle;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+    {
+        const saved_leaf_handle = tab.split_layout.?.leaves[0].handle;
+        const foreign_index = std.math.cast(
+            Tree.Node.Handle.Backing,
+            tab.tree.nodes.len,
+        ) orelse unreachable;
+        tab.split_layout.?.leaves[0].handle = @enumFromInt(foreign_index);
+        defer tab.split_layout.?.leaves[0].handle = saved_leaf_handle;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+    {
+        const saved_rect = tab.split_layout.?.leaves[0].rect;
+        tab.split_layout.?.leaves[0].rect.x = bounds.x - 1;
+        defer tab.split_layout.?.leaves[0].rect = saved_rect;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+    {
+        const saved_divider_handle = tab.split_layout.?.dividers[1].handle;
+        tab.split_layout.?.dividers[1].handle = tab.split_layout.?.dividers[0].handle;
+        defer tab.split_layout.?.dividers[1].handle = saved_divider_handle;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+    {
+        const saved_divider_layout = tab.split_layout.?.dividers[0].layout;
+        tab.split_layout.?.dividers[0].layout = switch (saved_divider_layout) {
+            .horizontal => .vertical,
+            .vertical => .horizontal,
+        };
+        defer tab.split_layout.?.dividers[0].layout = saved_divider_layout;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+    {
+        const saved_bounds = tab.split_layout.?.dividers[0].bounds;
+        tab.split_layout.?.dividers[0].bounds.width -= 1;
+        defer tab.split_layout.?.dividers[0].bounds = saved_bounds;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+
+    const zoomed = tab.handleForSurface(nested.first).?;
+    const saved_root_divider = tab.split_layout.?.dividers[0];
+    tab.setZoomMembership(zoomed);
+    tab.split_layout.?.deinit(alloc);
+    tab.split_layout = try SplitLayout.project(Tree, alloc, &tab.tree, bounds, 4);
+    try testing.expectEqual(@as(usize, 1), tab.split_layout.?.leaves.len);
+    try testing.expectEqual(@as(usize, 0), tab.split_layout.?.dividers.len);
+
+    const zoom = try tab.indexCommittedChromeLayout(alloc, bounds);
+    defer {
+        alloc.free(zoom.leaves);
+        alloc.free(zoom.dividers);
+    }
+    try testing.expectEqual(bounds, zoom.leaves[zoomed.idx()].?);
+    for (tab.tree.nodes, 0..) |node, index| switch (node) {
+        .leaf => try testing.expectEqual(index == zoomed.idx(), zoom.leaves[index] != null),
+        .split => try testing.expect(zoom.dividers[index] == null),
+    };
+
+    // A zoom projection must never smuggle a divider into the retained source.
+    {
+        var bogus_dividers = [_]LayoutDivider{saved_root_divider};
+        const empty_dividers = tab.split_layout.?.dividers;
+        tab.split_layout.?.dividers = bogus_dividers[0..];
+        defer tab.split_layout.?.dividers = empty_dividers;
+        try testing.expectError(
+            error.InvalidCommittedLayout,
+            tab.indexCommittedChromeLayout(alloc, bounds),
+        );
+    }
+}
+
+test "Win32 Tab builds hidden zoom chrome from production tree and HWND geometry" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Fixtures = @import("UiaTestFixtures.zig");
+    var apartment = try Fixtures.ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var owner = try ChromeSnapshotTestWindow.init(640, 360);
+    defer owner.deinit();
+    var page = try ChromeSnapshotTestWindow.init(320, 180);
+    defer page.deinit();
+    var first_host = try ChromeSnapshotTestWindow.init(100, 60);
+    defer first_host.deinit();
+    var second_host = try ChromeSnapshotTestWindow.init(100, 60);
+    defer second_host.deinit();
+    var third_host = try ChromeSnapshotTestWindow.init(100, 60);
+    defer third_host.deinit();
+    const foreground = c.GetForegroundWindow();
+    for ([_]c.HWND{
+        owner.hwnd,
+        page.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        third_host.hwnd,
+    }) |hwnd| {
+        try testing.expect(c.IsWindow(hwnd) != 0);
+        try testing.expect(c.IsWindowVisible(hwnd) == 0);
+        try testing.expect(hwnd != foreground);
+    }
+
+    var window: Window = .{ .app = undefined, .hwnd = owner.hwnd };
+
+    var nested = try initReferenceNestedTree(alloc);
+    var tab: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .hwnd = page.hwnd,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .uia_chrome_provider_id = Accessibility.allocateStableId(),
+        .structure_generation = 18,
+        .parent_visible = false,
+        .initialized = true,
+    };
+    nested.tree = .empty;
+    defer {
+        var clear_hosts = tab.tree.iterator();
+        while (clear_hosts.next()) |entry| entry.view.host_hwnd = null;
+        if (tab.split_layout) |*value| value.deinit(alloc);
+        tab.split_layout = null;
+        if (tab.uia_chrome_split_identities.len > 0)
+            alloc.free(tab.uia_chrome_split_identities);
+        tab.uia_chrome_split_identities = &.{};
+        tab.initialized = false;
+        tab.hwnd = null;
+        tab.tree.deinit();
+    }
+
+    const host_hwnds = [_]c.HWND{
+        first_host.hwnd,
+        second_host.hwnd,
+        third_host.hwnd,
+    };
+    const original_titles = [_][]const u8{
+        "Alpha α",
+        "Japanese 日本語",
+        "Rocket 🚀",
+    };
+    var pane_ids: [3]u64 = undefined;
+    var pane_handles: [3]Tree.Node.Handle = undefined;
+    var pane_index: usize = 0;
+    var active_storage_index: usize = 0;
+    var surfaces = tab.tree.iterator();
+    while (surfaces.next()) |entry| : (pane_index += 1) {
+        try testing.expect(pane_index < host_hwnds.len);
+        entry.view.window = &window;
+        entry.view.host_hwnd = host_hwnds[pane_index];
+        entry.view.accessibility_id = Accessibility.allocateStableId();
+        try entry.view.title_state.setRaw(original_titles[pane_index]);
+        pane_ids[pane_index] = entry.view.accessibility_id;
+        pane_handles[pane_index] = entry.handle;
+        if (entry.view == tab.active_surface) active_storage_index = pane_index;
+    }
+    try testing.expectEqual(host_hwnds.len, pane_index);
+
+    const visual_numbers = try alloc.alloc(u32, tab.tree.nodes.len);
+    defer alloc.free(visual_numbers);
+    const visual_pane_count = try tab.paneVisualNumbers(visual_numbers);
+    try testing.expectEqual(@as(u32, pane_ids.len), visual_pane_count);
+    var pane_visual_numbers: [3]u32 = undefined;
+    for (pane_handles, 0..) |handle, index| {
+        pane_visual_numbers[index] = visual_numbers[handle.idx()];
+        try testing.expect(pane_visual_numbers[index] != 0);
+    }
+    // This adversarial topology stores leaves as first/third/second while its
+    // recursive visual order is first/second/third.
+    try testing.expectEqualSlices(
+        u32,
+        &.{ 1, 3, 2 },
+        &pane_visual_numbers,
+    );
+
+    var client: c.RECT = undefined;
+    try testing.expect(c.GetClientRect(page.hwnd, &client) != 0);
+    const client_bounds = clientRectBounds(client) orelse
+        return error.InvalidTestClientBounds;
+    try testing.expectEqual(@as(i32, 320), client_bounds.width);
+    try testing.expectEqual(@as(i32, 180), client_bounds.height);
+    tab.split_layout = try SplitLayout.project(
+        Tree,
+        alloc,
+        &tab.tree,
+        client_bounds,
+        4,
+    );
+    _ = window.focus_model.reconcile(
+        true,
+        @intFromPtr(tab.active_surface),
+    );
+    try testing.expect(window.isSurfaceFocused(tab.active_surface));
+
+    var screen_origin: c.POINT = .{ .x = 0, .y = 0 };
+    try testing.expect(c.ClientToScreen(page.hwnd, &screen_origin) != 0);
+    const expected_bounds = chromeScreenRect(screen_origin, client_bounds);
+    try testing.expect(expected_bounds.x < 0 and expected_bounds.y < 0);
+
+    const normal_generation = tab.structure_generation;
+    const normal_shared = try tab.buildUiaChromeSnapshotWithAllocator(alloc, 1);
+    defer normal_shared.release();
+    const normal = &normal_shared.value;
+    try testing.expectEqual(@as(u64, 1), normal.revision);
+    try testing.expectEqual(normal_generation, normal.structure_generation);
+    try testing.expect(normal.root.offscreen);
+    try testing.expect(normal.root.bounds.eql(expected_bounds));
+    try testing.expectEqual(@as(u32, 1), normal.root.children.len);
+    try testing.expectEqual(@as(usize, 7), normal.nodes.len);
+    try testing.expectEqual(null, normal.focusedPane());
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral("Terminal tab: Alpha α"),
+        normal.root.name,
+    );
+
+    var pane_nodes: [3]u32 = undefined;
+    var pane_runtime_ids: [3]UiaChromeModel.RuntimeId = undefined;
+    var visual_pane_nodes: [3]u32 = undefined;
+    for (pane_ids, 0..) |pane_id, index| {
+        const node_index = normal.resolve(.{
+            .kind = .pane,
+            .id = pane_id,
+            .generation = null,
+        }) orelse return error.MissingTestPane;
+        pane_nodes[index] = node_index;
+        visual_pane_nodes[pane_visual_numbers[index] - 1] = node_index;
+        pane_runtime_ids[index] = normal.runtimeId(node_index).?;
+        const node = normal.nodes[node_index];
+        const pane = switch (node.target) {
+            .pane => |value| value,
+            else => return error.UnexpectedTestNode,
+        };
+        try testing.expect(node.offscreen);
+        try testing.expect(node.enabled);
+        try testing.expect(!pane.focused);
+        try testing.expectEqual(index == active_storage_index, pane.active);
+        try testing.expectEqual(pane_visual_numbers[index], pane.visual_number);
+        try testing.expectEqual(@intFromPtr(host_hwnds[index]), pane.host_hwnd);
+        const leaf_rect = for (tab.split_layout.?.leaves) |leaf| {
+            if (leaf.handle == pane_handles[index]) break leaf.rect;
+        } else return error.MissingTestLeaf;
+        try testing.expect(node.bounds.eql(chromeScreenRect(screen_origin, leaf_rect)));
+
+        const expected_name_utf8 = try std.fmt.allocPrint(
+            alloc,
+            "Terminal pane {d} of 3: {s}",
+            .{ pane_visual_numbers[index], original_titles[index] },
+        );
+        defer alloc.free(expected_name_utf8);
+        const expected_name = try std.unicode.utf8ToUtf16LeAlloc(
+            alloc,
+            expected_name_utf8,
+        );
+        defer alloc.free(expected_name);
+        try testing.expectEqualSlices(u16, expected_name, node.name);
+    }
+
+    const normal_identities = try alloc.dupe(
+        ChromeSplitIdentity,
+        tab.uia_chrome_split_identities,
+    );
+    defer alloc.free(normal_identities);
+    try testing.expectEqual(@as(usize, 2), tab.split_layout.?.dividers.len);
+    var group_nodes: [2]u32 = undefined;
+    var divider_nodes: [2]u32 = undefined;
+    for (tab.split_layout.?.dividers, 0..) |divider, index| {
+        const identity = normal_identities[divider.handle.idx()];
+        const group_node = normal.resolve(.{
+            .kind = .split_group,
+            .id = identity.group_id,
+            .generation = normal_generation,
+        }) orelse return error.MissingTestSplitGroup;
+        const divider_node = normal.resolve(.{
+            .kind = .divider,
+            .id = identity.divider_id,
+            .generation = normal_generation,
+        }) orelse return error.MissingTestDivider;
+        group_nodes[index] = group_node;
+        divider_nodes[index] = divider_node;
+
+        const group = normal.nodes[group_node];
+        const separator = normal.nodes[divider_node];
+        try testing.expect(group.offscreen and separator.offscreen);
+        try testing.expect(group.enabled and separator.enabled);
+        try testing.expect(group.bounds.eql(chromeScreenRect(
+            screen_origin,
+            divider.bounds,
+        )));
+        try testing.expect(separator.bounds.eql(chromeScreenRect(
+            screen_origin,
+            divider.rect,
+        )));
+        const group_target = switch (group.target) {
+            .split_group => |value| value,
+            else => return error.UnexpectedTestNode,
+        };
+        const divider_target = switch (separator.target) {
+            .divider => |value| value,
+            else => return error.UnexpectedTestNode,
+        };
+        try testing.expectEqual(normal_generation, group_target.generation);
+        try testing.expectEqual(normal_generation, divider_target.generation);
+        try testing.expectEqual(@as(u32, @intCast(divider.handle.idx())), group_target.handle_index);
+        try testing.expectEqual(group_target.handle_index, divider_target.handle_index);
+        try testing.expect(divider_target.containing_bounds.eql(chromeScreenRect(
+            screen_origin,
+            divider.bounds,
+        )));
+        const expected_thickness: f64 = @floatFromInt(switch (divider.layout) {
+            .horizontal => divider.rect.width,
+            .vertical => divider.rect.height,
+        });
+        const expected_orientation: UiaChromeModel.Orientation = switch (divider.layout) {
+            .horizontal => .horizontal,
+            .vertical => .vertical,
+        };
+        try testing.expectEqual(expected_orientation, group_target.orientation);
+        try testing.expectEqual(expected_orientation, divider_target.orientation);
+        try testing.expectEqual(expected_thickness, divider_target.thickness);
+        const expected_group_name = switch (divider.layout) {
+            .horizontal => std.unicode.utf8ToUtf16LeStringLiteral(
+                "Horizontal terminal split",
+            ),
+            .vertical => std.unicode.utf8ToUtf16LeStringLiteral(
+                "Vertical terminal split",
+            ),
+        };
+        try testing.expectEqualSlices(u16, expected_group_name, group.name);
+        try testing.expectEqual(@as(usize, 0), separator.name.len);
+    }
+
+    // The projected nested tree is root group -> pane 1, divider, nested group
+    // and nested group -> pane 2, divider, pane 3.
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = group_nodes[0] },
+        normal.navigate(.root, .first_child).?,
+    ));
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = visual_pane_nodes[0] },
+        normal.navigate(.{ .node = group_nodes[0] }, .first_child).?,
+    ));
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = divider_nodes[0] },
+        normal.navigate(.{ .node = visual_pane_nodes[0] }, .next_sibling).?,
+    ));
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = group_nodes[1] },
+        normal.navigate(.{ .node = divider_nodes[0] }, .next_sibling).?,
+    ));
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = visual_pane_nodes[1] },
+        normal.navigate(.{ .node = group_nodes[1] }, .first_child).?,
+    ));
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = divider_nodes[1] },
+        normal.navigate(.{ .node = visual_pane_nodes[1] }, .next_sibling).?,
+    ));
+    try testing.expect(std.meta.eql(
+        UiaChromeModel.Element{ .node = visual_pane_nodes[2] },
+        normal.navigate(.{ .node = divider_nodes[1] }, .next_sibling).?,
+    ));
+
+    // Immutable model strings must outlive replacement of every source title.
+    var mutate_titles = tab.tree.iterator();
+    while (mutate_titles.next()) |entry|
+        try entry.view.title_state.setRaw("Mutated after capture 🚧");
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral("Terminal tab: Alpha α"),
+        normal.root.name,
+    );
+    for (pane_nodes, 0..) |node_index, index| {
+        const expected_name_utf8 = try std.fmt.allocPrint(
+            alloc,
+            "Terminal pane {d} of 3: {s}",
+            .{ pane_visual_numbers[index], original_titles[index] },
+        );
+        defer alloc.free(expected_name_utf8);
+        const expected_name = try std.unicode.utf8ToUtf16LeAlloc(
+            alloc,
+            expected_name_utf8,
+        );
+        defer alloc.free(expected_name);
+        try testing.expectEqualSlices(u16, expected_name, normal.nodes[node_index].name);
+    }
+
+    const zoomed = tab.handleForSurface(tab.active_surface).?;
+    tab.split_layout.?.deinit(alloc);
+    tab.split_layout = null;
+    tab.setZoomMembership(zoomed);
+    tab.split_layout = try SplitLayout.project(
+        Tree,
+        alloc,
+        &tab.tree,
+        client_bounds,
+        4,
+    );
+    const zoom_shared = try tab.buildUiaChromeSnapshotWithAllocator(alloc, 2);
+    defer zoom_shared.release();
+    const zoom = &zoom_shared.value;
+    try testing.expectEqual(@as(u64, 2), zoom.revision);
+    try testing.expectEqual(tab.structure_generation, zoom.structure_generation);
+    try testing.expect(zoom.root.offscreen);
+    try testing.expect(zoom.root.bounds.eql(expected_bounds));
+    try testing.expectEqual(@as(u32, 1), zoom.root.children.len);
+    try testing.expectEqual(@as(usize, 3), zoom.nodes.len);
+    try testing.expectEqual(null, zoom.focusedPane());
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral(
+            "Terminal tab: Mutated after capture 🚧",
+        ),
+        zoom.root.name,
+    );
+
+    for (pane_ids, 0..) |pane_id, index| {
+        const node_index = zoom.resolve(.{
+            .kind = .pane,
+            .id = pane_id,
+            .generation = null,
+        }) orelse return error.MissingTestPane;
+        try testing.expectEqual(
+            pane_runtime_ids[index],
+            zoom.runtimeId(node_index).?,
+        );
+        const node = zoom.nodes[node_index];
+        const pane = switch (node.target) {
+            .pane => |value| value,
+            else => return error.UnexpectedTestNode,
+        };
+        try testing.expect(node.offscreen and node.enabled);
+        try testing.expect(!pane.focused);
+        try testing.expectEqual(index == active_storage_index, pane.active);
+        try testing.expectEqual(pane_visual_numbers[index], pane.visual_number);
+        try testing.expectEqual(@intFromPtr(host_hwnds[index]), pane.host_hwnd);
+        if (index == active_storage_index) {
+            try testing.expect(node.bounds.eql(expected_bounds));
+            try testing.expect(std.meta.eql(
+                UiaChromeModel.Element.root,
+                zoom.navigate(.{ .node = node_index }, .parent).?,
+            ));
+        } else {
+            try testing.expectEqual(expected_bounds.x, node.bounds.x);
+            try testing.expectEqual(expected_bounds.y, node.bounds.y);
+            try testing.expectEqual(@as(f64, 0), node.bounds.width);
+            try testing.expectEqual(@as(f64, 0), node.bounds.height);
+            try testing.expectEqual(
+                null,
+                zoom.navigate(.{ .node = node_index }, .parent),
+            );
+        }
+    }
+    const zoomed_active = zoom.resolve(.{
+        .kind = .pane,
+        .id = pane_ids[active_storage_index],
+        .generation = null,
+    }).?;
+    const zoomed_name_utf8 = try std.fmt.allocPrint(
+        alloc,
+        "Terminal pane {d} of 3: Mutated after capture 🚧",
+        .{pane_visual_numbers[active_storage_index]},
+    );
+    defer alloc.free(zoomed_name_utf8);
+    const zoomed_name = try std.unicode.utf8ToUtf16LeAlloc(
+        alloc,
+        zoomed_name_utf8,
+    );
+    defer alloc.free(zoomed_name);
+    try testing.expectEqualSlices(
+        u16,
+        zoomed_name,
+        zoom.nodes[zoomed_active].name,
+    );
+
+    for (normal_identities, 0..) |identity, index| {
+        if (identity.group_id == 0) continue;
+        try testing.expectEqual(null, zoom.resolve(.{
+            .kind = .split_group,
+            .id = identity.group_id,
+            .generation = normal_generation,
+        }));
+        try testing.expectEqual(null, zoom.resolve(.{
+            .kind = .divider,
+            .id = identity.divider_id,
+            .generation = normal_generation,
+        }));
+        try testing.expect(identity.group_id !=
+            tab.uia_chrome_split_identities[index].group_id);
+        try testing.expect(identity.divider_id !=
+            tab.uia_chrome_split_identities[index].divider_id);
+    }
+
+    // Null before initial creation is inert. Only the explicit recoverable
+    // state may recreate a provider from a later committed snapshot.
+    tab.refreshUiaChromeSnapshot();
+    try testing.expectEqual(null, tab.uia_chrome_provider);
+    tab.uia_chrome_revision = 2;
+    tab.uia_chrome_recovery_pending = true;
+    try tab.recoverUiaChromeProviderWithAllocator(alloc);
+    try testing.expect(tab.uia_chrome_provider != null);
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+    try testing.expectEqual(@as(u64, 3), tab.uia_chrome_revision);
+    tab.detachUiaChromeProvider();
+    try testing.expectEqual(null, tab.uia_chrome_provider);
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+    try testing.expect(c.GetForegroundWindow() != owner.hwnd);
+    try testing.expect(c.GetForegroundWindow() != page.hwnd);
+}
+
+test "Win32 Tab UIA chrome native production lifecycle composes and detaches" {
+    @setEvalBranchQuota(20_000);
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const CoreApp = @import("../../App.zig");
+    const Fixtures = @import("UiaTestFixtures.zig");
+
+    var apartment = try Fixtures.ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var owner = try Fixtures.HiddenWindow.init();
+    defer owner.deinit();
+    var classes = try NativeProductionChromeClasses.init();
+    defer classes.deinit();
+
+    var controls: c.INITCOMMONCONTROLSEX = .{
+        .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
+        .dwICC = c.ICC_TAB_CLASSES,
+    };
+    try testing.expect(c.InitCommonControlsEx(&controls) != 0);
+    const tab_control = c.CreateWindowExW(
+        c.WS_EX_NOACTIVATE,
+        native.tab_control_class_name,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN |
+            c.TCS_FOCUSNEVER,
+        0,
+        0,
+        80,
+        20,
+        owner.hwnd,
+        null,
+        classes.instance,
+        null,
+    ) orelse return error.CreateTestTabControlFailed;
+    defer _ = c.DestroyWindow(tab_control);
+    const tab_title = std.unicode.utf8ToUtf16LeStringLiteral("Production tab");
+    var native_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    native_item.mask = c.TCIF_TEXT;
+    native_item.pszText = @constCast(tab_title);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        0,
+        @bitCast(@intFromPtr(&native_item)),
+    ) >= 0);
+
+    var core_app: CoreApp = undefined;
+    core_app.alloc = alloc;
+    var app: App = undefined;
+    app.core_app = &core_app;
+    app.accessibility = .{};
+    try app.accessibility.init();
+    defer app.accessibility.deinit();
+    var window: Window = .{
+        .app = &app,
+        .hwnd = owner.hwnd,
+        .tab_control = tab_control,
+    };
+    defer window.tabs.deinit(alloc);
+    var tab: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .uia_chrome_provider_id = Accessibility.allocateStableId(),
+    };
+    const page = try classes.createPage(owner.hwnd, &tab);
+    var page_owned_by_tab = false;
+    errdefer if (!page_owned_by_tab and c.IsWindow(page) != 0) {
+        _ = c.DestroyWindow(page);
+    };
+    try testing.expectEqual(page, tab.hwnd);
+
+    const first = try initNativeProductionTestSurface(
+        alloc,
+        &app,
+        &window,
+        "production alpha",
+    );
+    var first_creator_owned = true;
+    errdefer if (first_creator_owned) first.unref(alloc);
+    const first_host = try classes.createHost(page, first);
+    try testing.expectEqual(first_host, first.host_hwnd);
+    var first_renderer = try UiaChromeProvider.NativeTextWindow.init(
+        alloc,
+        first_host,
+        401,
+        "Production renderer alpha",
+    );
+    var first_renderer_live = true;
+    errdefer if (first_renderer_live) first_renderer.deinit();
+    first.hwnd = first_renderer.hwnd();
+
+    const second = try initNativeProductionTestSurface(
+        alloc,
+        &app,
+        &window,
+        "production beta",
+    );
+    var second_creator_owned = true;
+    errdefer if (second_creator_owned) second.unref(alloc);
+    const second_host = try classes.createHost(page, second);
+    try testing.expectEqual(second_host, second.host_hwnd);
+    var second_renderer = try UiaChromeProvider.NativeTextWindow.init(
+        alloc,
+        second_host,
+        402,
+        "Production renderer beta",
+    );
+    var second_renderer_live = true;
+    errdefer if (second_renderer_live) second_renderer.deinit();
+    second.hwnd = second_renderer.hwnd();
+
+    var first_tree = try Tree.init(alloc, first);
+    defer first_tree.deinit();
+    first.unref(alloc);
+    first_creator_owned = false;
+    var second_tree = try Tree.init(alloc, second);
+    defer second_tree.deinit();
+    second.unref(alloc);
+    second_creator_owned = false;
+    var combined = try first_tree.split(
+        alloc,
+        .root,
+        .right,
+        0.5,
+        &second_tree,
+    );
+    defer combined.deinit();
+    // The combined tree owns its own references. Retire the two source trees
+    // before transferring it to the Tab so native teardown observes the same
+    // sole-owner lifetime as the production split replacement path.
+    first_tree.deinit();
+    first_tree = .empty;
+    second_tree.deinit();
+    second_tree = .empty;
+    tab.tree = combined;
+    combined = .empty;
+    tab.active_surface = first;
+    tab.parent_visible = true;
+    tab.initialized = true;
+    page_owned_by_tab = true;
+    var tab_live = true;
+    var tab_registered = false;
+    defer {
+        if (tab_registered) _ = window.tabs.remove(&tab);
+        if (tab_live) tab.deinit();
+    }
+    _ = try window.tabs.insert(alloc, 0, &tab, true);
+    tab_registered = true;
+
+    // Native child enumeration requires visible styles all the way to the
+    // owner. The nonactivating tool window is proven to intersect no monitor
+    // before it is shown at the fixture's offscreen coordinates.
+    try testing.expect(c.MonitorFromWindow(
+        owner.hwnd,
+        c.MONITOR_DEFAULTTONULL,
+    ) == null);
+    _ = c.ShowWindow(owner.hwnd, c.SW_SHOWNA);
+    defer _ = c.ShowWindow(owner.hwnd, c.SW_HIDE);
+    try owner.expectNotForeground();
+
+    tab.layout();
+    try testing.expect(tab.split_layout != null);
+    try testing.expectEqual(@as(usize, 2), tab.split_layout.?.leaves.len);
+    try testing.expectEqual(@as(usize, 1), tab.split_layout.?.dividers.len);
+    try tab.initUiaChromeProviderWithAllocator(alloc);
+    window.tabPageProviderDidRecover(&tab);
+    try testing.expect(window.tab_relations_current);
+
+    // Complete capture and publication failures retain the current provider
+    // value and coalesce onto exactly one later UI turn. The posted retry uses
+    // the ordinary allocator, publishes the next revision, and leaves no
+    // pending work behind.
+    const revision_before_retry = tab.uia_chrome_revision;
+    const provider_before_retry = tab.uia_chrome_provider;
+    var failing = testing.FailingAllocator.init(
+        alloc,
+        .{ .fail_index = 0 },
+    );
+    tab.refreshUiaChromeSnapshotWithAllocator(
+        failing.allocator(),
+        true,
+    );
+    try testing.expect(tab.uia_chrome_retry_posted);
+    try testing.expectEqual(revision_before_retry, tab.uia_chrome_revision);
+    try testing.expectEqual(provider_before_retry, tab.uia_chrome_provider);
+    tab.finishUiaChromePublication(
+        c.E_FAIL,
+        revision_before_retry + 1,
+        true,
+    );
+    try testing.expect(tab.uia_chrome_retry_posted);
+    try testing.expectEqual(
+        @as(usize, 1),
+        dispatchUiaChromeRetryMessages(page),
+    );
+    try testing.expect(!tab.uia_chrome_retry_posted);
+    try testing.expectEqual(
+        revision_before_retry + 1,
+        tab.uia_chrome_revision,
+    );
+    try testing.expectEqual(provider_before_retry, tab.uia_chrome_provider);
+
+    // If the one queued retry also fails, it must not repost itself or advance
+    // the revision. A later ordinary commit remains free to try again.
+    const revision_before_failed_retry = tab.uia_chrome_revision;
+    tab.scheduleUiaChromeRefreshRetry();
+    try testing.expect(tab.uia_chrome_retry_posted);
+    var retry_failing = testing.FailingAllocator.init(
+        alloc,
+        .{ .fail_index = 0 },
+    );
+    const working_alloc = core_app.alloc;
+    core_app.alloc = retry_failing.allocator();
+    const failed_retry_messages = dispatchUiaChromeRetryMessages(page);
+    core_app.alloc = working_alloc;
+    try testing.expectEqual(@as(usize, 1), failed_retry_messages);
+    try testing.expect(!tab.uia_chrome_retry_posted);
+    try testing.expectEqual(
+        @as(usize, 0),
+        dispatchUiaChromeRetryMessages(page),
+    );
+    try testing.expectEqual(
+        revision_before_failed_retry,
+        tab.uia_chrome_revision,
+    );
+    tab.refreshUiaChromeSnapshot();
+    try testing.expectEqual(
+        revision_before_failed_retry + 1,
+        tab.uia_chrome_revision,
+    );
+    try testing.expectEqual(provider_before_retry, tab.uia_chrome_provider);
+
+    const provider = tab.uia_chrome_provider.?;
+    const simple = provider.simpleProvider();
+    try testing.expectEqual(
+        @as(c.ULONG, 3),
+        tabTestComCall(simple, "AddRef", .{}),
+    );
+    var provider_hold = true;
+    defer if (provider_hold) {
+        _ = tabTestComCall(simple, "Release", .{});
+    };
+
+    // Prove the real native TabItem relation resolves to this production page.
+    {
+        var automation_client = try Fixtures.AutomationClient.init();
+        defer automation_client.deinit();
+        const automation = automation_client.interface;
+        var tab_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            automation,
+            "ElementFromHandle",
+            .{ tab_control, &tab_element },
+        ));
+        try testing.expect(tab_element != null);
+        defer _ = tabTestComCall(tab_element.?, "Release", .{});
+        var page_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            automation,
+            "ElementFromHandle",
+            .{ page, &page_element },
+        ));
+        try testing.expect(page_element != null);
+        defer _ = tabTestComCall(page_element.?, "Release", .{});
+        var walker: ?*c.IUIAutomationTreeWalker = null;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            automation,
+            "get_ControlViewWalker",
+            .{&walker},
+        ));
+        try testing.expect(walker != null);
+        defer _ = tabTestComCall(walker.?, "Release", .{});
+        var tab_item: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            walker.?,
+            "GetFirstChildElement",
+            .{ tab_element.?, &tab_item },
+        ));
+        try testing.expect(tab_item != null);
+        defer _ = tabTestComCall(tab_item.?, "Release", .{});
+        var relation: ?*c.IUIAutomationElementArray = null;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            tab_item.?,
+            "get_CurrentControllerFor",
+            .{&relation},
+        ));
+        try testing.expect(relation != null);
+        defer _ = tabTestComCall(relation.?, "Release", .{});
+        var relation_count: c.INT = 0;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            relation.?,
+            "get_Length",
+            .{&relation_count},
+        ));
+        try testing.expectEqual(@as(c.INT, 1), relation_count);
+        var related_page: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            relation.?,
+            "GetElement",
+            .{ 0, &related_page },
+        ));
+        try testing.expect(related_page != null);
+        defer _ = tabTestComCall(related_page.?, "Release", .{});
+        var equal: c.BOOL = c.FALSE;
+        try testing.expectEqual(c.S_OK, tabTestComCall(
+            automation,
+            "CompareElements",
+            .{ related_page.?, page_element.?, &equal },
+        ));
+        try testing.expectEqual(c.TRUE, equal);
+    }
+
+    // This walk rejects unknown or duplicate Text nodes and requires Text and
+    // Text2 on both production renderer HWNDs in both Raw and Control views.
+    try UiaChromeProvider.expectNativePageTextProviders(
+        page,
+        &.{ first_renderer.hwnd(), second_renderer.hwnd() },
+    );
+
+    // The public Tab and Window action seams must both consume the full scalar
+    // key while a real production provider is attached.
+    const divider = tab.split_layout.?.dividers[0];
+    const identity = tab.uia_chrome_split_identities[divider.handle.idx()];
+    var wrong_divider_id: UiaChromeProvider.DividerActionKey = .{
+        .generation = tab.structure_generation,
+        .divider_id = identity.divider_id + 1,
+        .handle_index = @intCast(divider.handle.idx()),
+        .structural_orientation = switch (divider.layout) {
+            .horizontal => .horizontal,
+            .vertical => .vertical,
+        },
+    };
+    try testing.expectError(
+        error.ElementUnavailable,
+        tab.moveAccessibleDivider(wrong_divider_id, 0, 0),
+    );
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaMoveDivider(&tab, wrong_divider_id, 0, 0),
+    );
+    wrong_divider_id.divider_id = identity.divider_id;
+    try testing.expect(tab.resolveAccessibleDivider(wrong_divider_id) != null);
+
+    // Destroying a live host sends the actual production WM_NCDESTROY path.
+    // It must clear ControllerFor before detaching the page provider and retain
+    // only this test's explicit COM reference.
+    try testing.expect(c.DestroyWindow(second_host) != 0);
+    try testing.expect(second.host_hwnd == null);
+    try testing.expect(tab.uia_chrome_provider == null);
+    try testing.expect(tab.uia_chrome_recovery_pending);
+    try testing.expect(!window.tab_relations_current);
+    try testing.expect(provider.wmGetObject(0, c.UiaRootObjectId) == null);
+
+    second_renderer.deinit();
+    second_renderer_live = false;
+    second.hwnd = null;
+
+    // Restoring a complete host/renderer hierarchy lets the next committed
+    // layout recover the page provider and native relation without changing
+    // stable page or pane identities.
+    const restored_second_host = try classes.createHost(page, second);
+    try testing.expectEqual(restored_second_host, second.host_hwnd);
+    var restored_second_renderer = try UiaChromeProvider.NativeTextWindow.init(
+        alloc,
+        restored_second_host,
+        403,
+        "Production renderer beta restored",
+    );
+    var restored_second_renderer_live = true;
+    defer if (restored_second_renderer_live) restored_second_renderer.deinit();
+    second.hwnd = restored_second_renderer.hwnd();
+    tab.layout();
+    try testing.expect(tab.uia_chrome_provider != null);
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+    try testing.expect(window.tab_relations_current);
+    const recovered_provider = tab.uia_chrome_provider.?;
+    try testing.expect(recovered_provider != provider);
+    const recovered_simple = recovered_provider.simpleProvider();
+    try testing.expectEqual(
+        @as(c.ULONG, 3),
+        tabTestComCall(recovered_simple, "AddRef", .{}),
+    );
+    var recovered_provider_hold = true;
+    defer if (recovered_provider_hold) {
+        _ = tabTestComCall(recovered_simple, "Release", .{});
+    };
+    try UiaChromeProvider.expectNativePageTextProviders(
+        page,
+        &.{ first_renderer.hwnd(), restored_second_renderer.hwnd() },
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        tabTestComCall(simple, "Release", .{}),
+    );
+    provider_hold = false;
+
+    first_renderer.deinit();
+    first_renderer_live = false;
+    first.hwnd = null;
+    restored_second_renderer.deinit();
+    restored_second_renderer_live = false;
+    second.hwnd = null;
+
+    // Isolate the page's own defensive WM_NCDESTROY path from the separately
+    // proven host callback by keeping both real hosts alive under the fixture
+    // owner. Actual page destruction must clear ControllerFor before releasing
+    // the attached recovered provider.
+    tab.scheduleUiaChromeRefreshRetry();
+    try testing.expect(tab.uia_chrome_retry_posted);
+    var teardown_retry_message: c.MSG = undefined;
+    try testing.expect(c.PeekMessageW(
+        &teardown_retry_message,
+        page,
+        uia_chrome_retry_message,
+        uia_chrome_retry_message,
+        c.PM_REMOVE,
+    ) != 0);
+    try testing.expectEqual(page, teardown_retry_message.hwnd);
+    var duplicate_retry_message: c.MSG = undefined;
+    try testing.expect(c.PeekMessageW(
+        &duplicate_retry_message,
+        page,
+        uia_chrome_retry_message,
+        uia_chrome_retry_message,
+        c.PM_NOREMOVE,
+    ) == 0);
+    try testing.expectEqual(page, c.SetParent(first_host, owner.hwnd));
+    try testing.expectEqual(
+        page,
+        c.SetParent(restored_second_host, owner.hwnd),
+    );
+    try testing.expectEqual(owner.hwnd, c.GetParent(first_host));
+    try testing.expectEqual(owner.hwnd, c.GetParent(restored_second_host));
+    try testing.expect(c.DestroyWindow(page) != 0);
+    _ = c.DispatchMessageW(&teardown_retry_message);
+    try testing.expect(tab.hwnd == null);
+    try testing.expect(tab.uia_chrome_provider == null);
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+    try testing.expect(!tab.uia_chrome_retry_posted);
+    try testing.expect(!window.tab_relations_current);
+    try testing.expect(recovered_provider.wmGetObject(0, c.UiaRootObjectId) == null);
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        tabTestComCall(recovered_simple, "Release", .{}),
+    );
+    recovered_provider_hold = false;
+
+    // Match the ordinary Window teardown order after the defensive page loss.
+    // Removing model membership first must destroy both remaining production
+    // hosts and release both Surfaces exactly once; repeated deinit is inert.
+    _ = window.tabs.remove(&tab);
+    tab_registered = false;
+    tab.deinit();
+    tab_live = false;
+    tab.deinit();
+    try testing.expect(!tab.initialized);
+    try testing.expect(tab.hwnd == null);
+    try testing.expect(tab.uia_chrome_provider == null);
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+    try testing.expect(!tab.uia_chrome_retry_posted);
+    try testing.expect(c.IsWindow(first_host) == 0);
+    try testing.expect(c.IsWindow(restored_second_host) == 0);
+
+    try owner.expectNotForeground();
+}
+
+test "Win32 Tab UIA removal publication fails closed before final host release" {
+    const testing = std.testing;
+
+    try testing.expect(!uiaChromeRemovalMustDetach(false, true, 10, 10));
+    try testing.expect(uiaChromeRemovalMustDetach(true, true, 10, 10));
+    try testing.expect(!uiaChromeRemovalMustDetach(true, true, 10, 11));
+    try testing.expect(!uiaChromeRemovalMustDetach(true, false, 10, 10));
 }
 
 test "Win32 Tab structure generation advances only for handle membership changes" {

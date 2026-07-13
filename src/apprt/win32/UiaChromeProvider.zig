@@ -507,11 +507,15 @@ fn elementTransformRelease(this: [*c]c.ITransformProvider) callconv(.c) c.ULONG 
     return fromElementTransform(this).release();
 }
 
-fn getProviderOptions(output: [*c]c.ProviderOptions) c.HRESULT {
+fn getProviderOptions(
+    output: [*c]c.ProviderOptions,
+    override_provider: bool,
+) c.HRESULT {
     if (output == null) return c.E_POINTER;
     output[0] = c.ProviderOptions_ServerSideProvider |
         c.ProviderOptions_UseComThreading |
-        c.ProviderOptions_ProviderOwnsSetFocus;
+        c.ProviderOptions_ProviderOwnsSetFocus |
+        (if (override_provider) c.ProviderOptions_OverrideProvider else 0);
     return c.S_OK;
 }
 
@@ -519,14 +523,17 @@ fn rootSimpleGetProviderOptions(
     _: [*c]c.IRawElementProviderSimple,
     output: [*c]c.ProviderOptions,
 ) callconv(.c) c.HRESULT {
-    return getProviderOptions(output);
+    return getProviderOptions(output, false);
 }
 
 fn elementSimpleGetProviderOptions(
-    _: [*c]c.IRawElementProviderSimple,
+    this: [*c]c.IRawElementProviderSimple,
     output: [*c]c.ProviderOptions,
 ) callconv(.c) c.HRESULT {
-    return getProviderOptions(output);
+    return getProviderOptions(
+        output,
+        fromElementSimple(this).key.kind == .pane,
+    );
 }
 
 fn rootSimpleGetPatternProvider(
@@ -1094,7 +1101,9 @@ fn hwndOverrideGetOverrideProviderForHwnd(
     const hwnd_value = @intFromPtr(hwnd);
     var match: ?u32 = null;
     for (shared.?.value.nodes, 0..) |node, i| {
-        if (node.kind != .pane or node.target.pane.host_hwnd != hwnd_value) continue;
+        if (node.kind != .pane or
+            node.parent == null or
+            node.target.pane.host_hwnd != hwnd_value) continue;
         if (match != null) return c.E_UNEXPECTED;
         match = @intCast(i);
     }
@@ -1424,9 +1433,13 @@ inline fn call(
 }
 
 const UiaTestFixtures = @import("UiaTestFixtures.zig");
+const Accessibility = @import("Accessibility.zig");
+const UiaTextProvider = @import("UiaTextProvider.zig");
+const UiaTextSnapshot = @import("UiaTextSnapshot.zig");
 const AutomationClient = UiaTestFixtures.AutomationClient;
 const ComApartment = UiaTestFixtures.ComApartment;
 const HiddenWindow = UiaTestFixtures.HiddenWindow;
+const native = @import("native.zig");
 
 const HiddenChildWindow = struct {
     hwnd: c.HWND,
@@ -1438,7 +1451,7 @@ const HiddenChildWindow = struct {
             c.WS_EX_NOACTIVATE,
             std.unicode.utf8ToUtf16LeStringLiteral("STATIC"),
             null,
-            c.WS_CHILD,
+            c.WS_CHILD | c.WS_VISIBLE,
             0,
             0,
             80,
@@ -1496,6 +1509,139 @@ fn providerTestSubclassProc(
     return c.DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
+fn textProviderTestSubclassProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+    subclass_id: c.UINT_PTR,
+    ref_data: c.DWORD_PTR,
+) callconv(.winapi) c.LRESULT {
+    const provider: *UiaTextProvider = @ptrFromInt(ref_data);
+    if (message == c.WM_GETOBJECT) {
+        if (provider.wmGetObject(wparam, lparam)) |result| return result;
+    } else if (message == c.WM_NCDESTROY) {
+        _ = c.RemoveWindowSubclass(hwnd, textProviderTestSubclassProc, subclass_id);
+    }
+    return c.DefSubclassProc(hwnd, message, wparam, lparam);
+}
+
+fn testTextGeneration(_: ?*anyopaque, output: *u64) c.HRESULT {
+    output.* = 1;
+    return c.S_OK;
+}
+
+fn testTextBuildSnapshot(
+    _: ?*anyopaque,
+    output: *?*UiaTextSnapshot.Shared,
+) c.HRESULT {
+    output.* = null;
+    return uia_e_element_not_available;
+}
+
+fn testTextState(_: ?*anyopaque, output: *UiaTextProvider.State) c.HRESULT {
+    output.* = .{
+        .focused = false,
+        .focusable = true,
+        .enabled = true,
+        .offscreen = true,
+    };
+    return c.S_OK;
+}
+
+fn testTextGeometry(_: ?*anyopaque, output: *UiaTextSnapshot.Geometry) c.HRESULT {
+    output.* = .{
+        .visible = false,
+        .focused = false,
+    };
+    return c.S_OK;
+}
+
+fn testTextSelect(
+    _: ?*anyopaque,
+    _: u64,
+    _: ?UiaTextSnapshot.PointRange,
+    _: bool,
+) c.HRESULT {
+    return uia_e_element_not_available;
+}
+
+fn testTextScrollIntoView(
+    _: ?*anyopaque,
+    _: u64,
+    _: UiaTextSnapshot.RowRange,
+    _: bool,
+) c.HRESULT {
+    return uia_e_element_not_available;
+}
+
+fn testTextCallbacks() UiaTextProvider.Callbacks {
+    return .{
+        .userdata = null,
+        .generation = testTextGeneration,
+        .build_snapshot = testTextBuildSnapshot,
+        .state = testTextState,
+        .geometry = testTextGeometry,
+        .select = testTextSelect,
+        .scroll_into_view = testTextScrollIntoView,
+    };
+}
+
+pub const NativeTextWindow = struct {
+    window: HiddenChildWindow,
+    provider: *UiaTextProvider,
+    subclass_id: c.UINT_PTR,
+
+    pub fn init(
+        alloc: Allocator,
+        parent: c.HWND,
+        subclass_id: c.UINT_PTR,
+        name: []const u8,
+    ) !NativeTextWindow {
+        var window = try HiddenChildWindow.init(parent);
+        errdefer window.deinit();
+        const provider = try UiaTextProvider.create(
+            alloc,
+            window.hwnd,
+            name,
+            testTextCallbacks(),
+        );
+        errdefer {
+            provider.detach();
+            provider.release();
+        }
+        if (c.SetWindowSubclass(
+            window.hwnd,
+            textProviderTestSubclassProc,
+            subclass_id,
+            @intFromPtr(provider),
+        ) == 0) return error.InstallTextProviderSubclassFailed;
+        return .{
+            .window = window,
+            .provider = provider,
+            .subclass_id = subclass_id,
+        };
+    }
+
+    pub fn deinit(self: *NativeTextWindow) void {
+        if (self.window.hwnd != null and c.IsWindow(self.window.hwnd) != 0) {
+            _ = c.RemoveWindowSubclass(
+                self.window.hwnd,
+                textProviderTestSubclassProc,
+                self.subclass_id,
+            );
+        }
+        self.provider.detach();
+        self.provider.release();
+        self.window.deinit();
+        self.* = undefined;
+    }
+
+    pub fn hwnd(self: *const NativeTextWindow) c.HWND {
+        return self.window.hwnd;
+    }
+};
+
 fn testShared(
     alloc: Allocator,
     root_hwnd: c.HWND,
@@ -1503,6 +1649,26 @@ fn testShared(
     second_host: c.HWND,
     revision: u64,
     structure_generation: u64,
+) !*Model.Shared {
+    return testSharedWithZoom(
+        alloc,
+        root_hwnd,
+        first_host,
+        second_host,
+        revision,
+        structure_generation,
+        null,
+    );
+}
+
+fn testSharedWithZoom(
+    alloc: Allocator,
+    root_hwnd: c.HWND,
+    first_host: c.HWND,
+    second_host: c.HWND,
+    revision: u64,
+    structure_generation: u64,
+    zoomed_pane_id: ?u64,
 ) !*Model.Shared {
     const first_name = std.unicode.utf8ToUtf16LeStringLiteral("Terminal 日本語");
     const second_name = std.unicode.utf8ToUtf16LeStringLiteral("Terminal Δ");
@@ -1554,6 +1720,7 @@ fn testShared(
         },
         .nodes = &source_nodes,
         .root_node = 2,
+        .zoomed_pane_id = zoomed_pane_id,
     });
 }
 
@@ -1589,6 +1756,458 @@ fn testSinglePaneShared(
         .nodes = &source_nodes,
         .root_node = 0,
     });
+}
+
+fn testNativeSinglePaneShared(
+    alloc: Allocator,
+    root_hwnd: c.HWND,
+    host_hwnd: c.HWND,
+    provider_id: u64,
+    pane_id: u64,
+    name: []const u16,
+) !*Model.Shared {
+    const source_nodes = [_]Model.SourceNode{
+        .{ .pane = .{
+            .pane_id = pane_id,
+            .name = name,
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                "native-terminal-pane",
+            ),
+            .host_hwnd = @intFromPtr(host_hwnd),
+            .bounds = .{ .x = -32_000, .y = -32_000, .width = 320, .height = 160 },
+            .offscreen = true,
+            .active = true,
+        } },
+    };
+    return Model.Shared.create(alloc, .{
+        .provider_id = provider_id,
+        .revision = 1,
+        .structure_generation = 1,
+        .root = .{
+            .name = name,
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                "native-tab-page",
+            ),
+            .hwnd = @intFromPtr(root_hwnd),
+            .bounds = .{ .x = -32_000, .y = -32_000, .width = 320, .height = 160 },
+            .offscreen = true,
+        },
+        .nodes = &source_nodes,
+        .root_node = 0,
+    });
+}
+
+fn testPointerLParam(pointer: anytype) c.LPARAM {
+    return @bitCast(@intFromPtr(pointer));
+}
+
+fn expectAutomationElementsEqual(
+    automation: *c.IUIAutomation,
+    actual: *c.IUIAutomationElement,
+    expected: *c.IUIAutomationElement,
+) !void {
+    try std.testing.expect(try automationElementsEqual(
+        automation,
+        actual,
+        expected,
+    ));
+}
+
+fn automationElementsEqual(
+    automation: *c.IUIAutomation,
+    actual: *c.IUIAutomationElement,
+    expected: *c.IUIAutomationElement,
+) !bool {
+    var equal: c.BOOL = c.FALSE;
+    try std.testing.expectEqual(c.S_OK, call(automation, "CompareElements", .{
+        actual,
+        expected,
+        &equal,
+    }));
+    return equal == c.TRUE;
+}
+
+fn expectNativeControllerFor(
+    automation: *c.IUIAutomation,
+    tab_item: *c.IUIAutomationElement,
+    expected_page: *c.IUIAutomationElement,
+) !void {
+    var relation: ?*c.IUIAutomationElementArray = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        tab_item,
+        "get_CurrentControllerFor",
+        .{&relation},
+    ));
+    try std.testing.expect(relation != null);
+    defer _ = call(relation.?, "Release", .{});
+
+    var length: c.INT = 0;
+    try std.testing.expectEqual(c.S_OK, call(
+        relation.?,
+        "get_Length",
+        .{&length},
+    ));
+    try std.testing.expectEqual(@as(c.INT, 1), length);
+
+    var page: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        relation.?,
+        "GetElement",
+        .{ 0, &page },
+    ));
+    try std.testing.expect(page != null);
+    defer _ = call(page.?, "Release", .{});
+    try expectAutomationElementsEqual(automation, page.?, expected_page);
+}
+
+const native_text_pattern_id: c.PATTERNID = 10014;
+const native_text_pattern_2_id: c.PATTERNID = 10024;
+const native_text_subtree_node_limit: usize = 64;
+
+const NativeTextMatchState = struct {
+    visited: usize = 0,
+    expected: []const *c.IUIAutomationElement,
+    seen: []bool,
+};
+
+fn nativeElementHasPattern(
+    element: *c.IUIAutomationElement,
+    pattern_id: c.PATTERNID,
+) !bool {
+    var pattern: ?*c.IUnknown = null;
+    const hr = call(element, "GetCurrentPattern", .{ pattern_id, &pattern });
+    if (hr < 0) {
+        if (pattern) |value| _ = call(value, "Release", .{});
+        try std.testing.expect(hr >= 0);
+    }
+    if (pattern) |value| {
+        _ = call(value, "Release", .{});
+        return true;
+    }
+    return false;
+}
+
+fn inspectNativeTextSubtree(
+    automation: *c.IUIAutomation,
+    walker: *c.IUIAutomationTreeWalker,
+    element: *c.IUIAutomationElement,
+    state: *NativeTextMatchState,
+) !void {
+    state.visited += 1;
+    try std.testing.expect(state.visited <= native_text_subtree_node_limit);
+
+    const has_text = try nativeElementHasPattern(element, native_text_pattern_id);
+    const has_text_2 = try nativeElementHasPattern(element, native_text_pattern_2_id);
+    try std.testing.expectEqual(has_text, has_text_2);
+    if (has_text) {
+        var match: ?usize = null;
+        for (state.expected, 0..) |expected, index| {
+            if (!try automationElementsEqual(automation, element, expected))
+                continue;
+            try std.testing.expect(match == null);
+            match = index;
+        }
+        try std.testing.expect(match != null);
+        try std.testing.expect(!state.seen[match.?]);
+        state.seen[match.?] = true;
+    }
+
+    var child: ?*c.IUIAutomationElement = null;
+    const child_hr = call(walker, "GetFirstChildElement", .{ element, &child });
+    if (child_hr != c.S_OK) {
+        if (child) |value| _ = call(value, "Release", .{});
+        try std.testing.expectEqual(c.S_OK, child_hr);
+        return;
+    }
+    while (child) |current| {
+        child = null;
+        defer _ = call(current, "Release", .{});
+        try inspectNativeTextSubtree(
+            automation,
+            walker,
+            current,
+            state,
+        );
+
+        var next: ?*c.IUIAutomationElement = null;
+        const next_hr = call(walker, "GetNextSiblingElement", .{
+            current,
+            &next,
+        });
+        if (next_hr != c.S_OK) {
+            if (next) |value| _ = call(value, "Release", .{});
+            try std.testing.expectEqual(c.S_OK, next_hr);
+            return;
+        }
+        child = next;
+    }
+}
+
+fn expectNativeTextProviders(
+    automation: *c.IUIAutomation,
+    walker: *c.IUIAutomationTreeWalker,
+    page: *c.IUIAutomationElement,
+    renderer_hwnds: []const c.HWND,
+) !void {
+    const alloc = std.testing.allocator;
+    const renderers = try alloc.alloc(*c.IUIAutomationElement, renderer_hwnds.len);
+    defer alloc.free(renderers);
+    var initialized: usize = 0;
+    defer for (renderers[0..initialized]) |renderer| {
+        _ = call(renderer, "Release", .{});
+    };
+    for (renderer_hwnds, 0..) |renderer_hwnd, index| {
+        var renderer: ?*c.IUIAutomationElement = null;
+        try std.testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
+            renderer_hwnd,
+            &renderer,
+        }));
+        try std.testing.expect(renderer != null);
+        renderers[index] = renderer.?;
+        initialized += 1;
+        try std.testing.expect(try nativeElementHasPattern(
+            renderer.?,
+            native_text_pattern_id,
+        ));
+        try std.testing.expect(try nativeElementHasPattern(
+            renderer.?,
+            native_text_pattern_2_id,
+        ));
+    }
+
+    const seen = try alloc.alloc(bool, renderers.len);
+    defer alloc.free(seen);
+    @memset(seen, false);
+    var state: NativeTextMatchState = .{
+        .expected = renderers,
+        .seen = seen,
+    };
+    try inspectNativeTextSubtree(
+        automation,
+        walker,
+        page,
+        &state,
+    );
+    for (state.seen) |matched| try std.testing.expect(matched);
+}
+
+fn expectExactlyOneNativeTextProvider(
+    automation: *c.IUIAutomation,
+    walker: *c.IUIAutomationTreeWalker,
+    page: *c.IUIAutomationElement,
+    renderer_hwnd: c.HWND,
+) !void {
+    return expectNativeTextProviders(
+        automation,
+        walker,
+        page,
+        &.{renderer_hwnd},
+    );
+}
+
+pub fn expectNativePageTextProviders(
+    page_hwnd: c.HWND,
+    renderer_hwnds: []const c.HWND,
+) !void {
+    var automation = try AutomationClient.init();
+    defer automation.deinit();
+    var page: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, call(automation.interface, "ElementFromHandle", .{
+        page_hwnd,
+        &page,
+    }));
+    try std.testing.expect(page != null);
+    defer _ = call(page.?, "Release", .{});
+
+    var raw_walker: ?*c.IUIAutomationTreeWalker = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        automation.interface,
+        "get_RawViewWalker",
+        .{&raw_walker},
+    ));
+    try std.testing.expect(raw_walker != null);
+    defer _ = call(raw_walker.?, "Release", .{});
+    try expectNativeTextProviders(
+        automation.interface,
+        raw_walker.?,
+        page.?,
+        renderer_hwnds,
+    );
+
+    var control_walker: ?*c.IUIAutomationTreeWalker = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        automation.interface,
+        "get_ControlViewWalker",
+        .{&control_walker},
+    ));
+    try std.testing.expect(control_walker != null);
+    defer _ = call(control_walker.?, "Release", .{});
+    try expectNativeTextProviders(
+        automation.interface,
+        control_walker.?,
+        page.?,
+        renderer_hwnds,
+    );
+}
+
+fn expectNativeChromeRelations(
+    automation: *c.IUIAutomation,
+    owner_hwnd: c.HWND,
+    tab_control: c.HWND,
+    expected_pages: []const c.HWND,
+    expected_page_names: []const []const u16,
+    expected_renderers: []const c.HWND,
+) !void {
+    try std.testing.expectEqual(expected_pages.len, expected_page_names.len);
+    try std.testing.expectEqual(expected_pages.len, expected_renderers.len);
+
+    var owner: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
+        owner_hwnd,
+        &owner,
+    }));
+    try std.testing.expect(owner != null);
+    defer _ = call(owner.?, "Release", .{});
+
+    var tabs: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
+        tab_control,
+        &tabs,
+    }));
+    try std.testing.expect(tabs != null);
+    defer _ = call(tabs.?, "Release", .{});
+
+    var control_walker: ?*c.IUIAutomationTreeWalker = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        automation,
+        "get_ControlViewWalker",
+        .{&control_walker},
+    ));
+    try std.testing.expect(control_walker != null);
+    defer _ = call(control_walker.?, "Release", .{});
+
+    var raw_walker: ?*c.IUIAutomationTreeWalker = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        automation,
+        "get_RawViewWalker",
+        .{&raw_walker},
+    ));
+    try std.testing.expect(raw_walker != null);
+    defer _ = call(raw_walker.?, "Release", .{});
+
+    var tab_item: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        control_walker.?,
+        "GetFirstChildElement",
+        .{ tabs.?, &tab_item },
+    ));
+
+    for (
+        expected_pages,
+        expected_page_names,
+        expected_renderers,
+    ) |page_hwnd, expected_name, renderer_hwnd| {
+        try std.testing.expect(tab_item != null);
+        const current_item = tab_item.?;
+        defer _ = call(current_item, "Release", .{});
+
+        var item_type: c.CONTROLTYPEID = 0;
+        try std.testing.expectEqual(c.S_OK, call(
+            current_item,
+            "get_CurrentControlType",
+            .{&item_type},
+        ));
+        try std.testing.expectEqual(
+            @as(c.CONTROLTYPEID, c.UIA_TabItemControlTypeId),
+            item_type,
+        );
+
+        var page: ?*c.IUIAutomationElement = null;
+        try std.testing.expectEqual(c.S_OK, call(
+            automation,
+            "ElementFromHandle",
+            .{ page_hwnd, &page },
+        ));
+        try std.testing.expect(page != null);
+        defer _ = call(page.?, "Release", .{});
+
+        var page_type: c.CONTROLTYPEID = 0;
+        try std.testing.expectEqual(c.S_OK, call(
+            page.?,
+            "get_CurrentControlType",
+            .{&page_type},
+        ));
+        try std.testing.expectEqual(
+            @as(c.CONTROLTYPEID, pane_control_type_id),
+            page_type,
+        );
+
+        var page_name: c.BSTR = null;
+        try std.testing.expectEqual(c.S_OK, call(
+            page.?,
+            "get_CurrentName",
+            .{&page_name},
+        ));
+        try std.testing.expect(page_name != null);
+        defer c.SysFreeString(page_name);
+        try std.testing.expectEqualSlices(
+            u16,
+            expected_name,
+            page_name[0..c.SysStringLen(page_name)],
+        );
+
+        // Establish that the renderer provider and its native HWND ancestry
+        // are independently healthy before checking custom-fragment merging.
+        const host_hwnd = c.GetParent(renderer_hwnd) orelse
+            return error.NativeRendererHostMissing;
+        var host: ?*c.IUIAutomationElement = null;
+        try std.testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
+            host_hwnd,
+            &host,
+        }));
+        try std.testing.expect(host != null);
+        defer _ = call(host.?, "Release", .{});
+        try expectExactlyOneNativeTextProvider(
+            automation,
+            raw_walker.?,
+            host.?,
+            renderer_hwnd,
+        );
+
+        try expectNativeControllerFor(automation, current_item, page.?);
+
+        var raw_parent: ?*c.IUIAutomationElement = null;
+        try std.testing.expectEqual(c.S_OK, call(
+            raw_walker.?,
+            "GetParentElement",
+            .{ page.?, &raw_parent },
+        ));
+        try std.testing.expect(raw_parent != null);
+        defer _ = call(raw_parent.?, "Release", .{});
+        try expectAutomationElementsEqual(automation, raw_parent.?, owner.?);
+
+        try expectExactlyOneNativeTextProvider(
+            automation,
+            raw_walker.?,
+            page.?,
+            renderer_hwnd,
+        );
+        try expectExactlyOneNativeTextProvider(
+            automation,
+            control_walker.?,
+            page.?,
+            renderer_hwnd,
+        );
+
+        var next_item: ?*c.IUIAutomationElement = null;
+        try std.testing.expectEqual(c.S_OK, call(
+            control_walker.?,
+            "GetNextSiblingElement",
+            .{ current_item, &next_item },
+        ));
+        tab_item = next_item;
+    }
+    try std.testing.expect(tab_item == null);
 }
 
 const FakeActionOwner = struct {
@@ -1714,6 +2333,560 @@ fn expectRectVariant(value: *const c.VARIANT, expected: Model.Rect) !void {
         try std.testing.expectEqual(c.S_OK, c.SafeArrayGetElement(array, &index, &actual));
         try std.testing.expectEqual(expected_value, actual);
     }
+}
+
+test "UIA chrome native ControllerFor maps production page roots" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var owner = try HiddenWindow.init();
+    defer owner.deinit();
+    try owner.expectNotForeground();
+
+    var controls: c.INITCOMMONCONTROLSEX = .{
+        .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
+        .dwICC = c.ICC_TAB_CLASSES,
+    };
+    try testing.expect(c.InitCommonControlsEx(&controls) != 0);
+
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const tab_control = c.CreateWindowExW(
+        0,
+        native.tab_control_class_name,
+        null,
+        c.WS_CHILD | c.WS_VISIBLE | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN |
+            c.TCS_FOCUSNEVER,
+        0,
+        0,
+        480,
+        240,
+        owner.hwnd,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestTabControlFailed;
+    defer _ = c.DestroyWindow(tab_control);
+
+    var first_page = try HiddenChildWindow.init(owner.hwnd);
+    defer first_page.deinit();
+    var second_page = try HiddenChildWindow.init(owner.hwnd);
+    defer second_page.deinit();
+    var first_host = try HiddenChildWindow.init(first_page.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(second_page.hwnd);
+    defer second_host.deinit();
+    var first_renderer = try HiddenChildWindow.init(first_host.hwnd);
+    defer first_renderer.deinit();
+    var second_renderer = try HiddenChildWindow.init(second_host.hwnd);
+    defer second_renderer.deinit();
+    try testing.expectEqual(owner.hwnd, c.GetParent(tab_control));
+    try testing.expectEqual(owner.hwnd, c.GetParent(first_page.hwnd));
+    try testing.expectEqual(owner.hwnd, c.GetParent(second_page.hwnd));
+    try testing.expectEqual(first_page.hwnd, c.GetParent(first_host.hwnd));
+    try testing.expectEqual(second_page.hwnd, c.GetParent(second_host.hwnd));
+    try testing.expectEqual(first_host.hwnd, c.GetParent(first_renderer.hwnd));
+    try testing.expectEqual(second_host.hwnd, c.GetParent(second_renderer.hwnd));
+
+    // Exercise the same native child enumeration as a visible application,
+    // while the nonactivating tool window remains fully offscreen.
+    try testing.expect(c.MonitorFromWindow(
+        owner.hwnd,
+        c.MONITOR_DEFAULTTONULL,
+    ) == null);
+    _ = c.ShowWindow(owner.hwnd, c.SW_SHOWNA);
+    defer _ = c.ShowWindow(owner.hwnd, c.SW_HIDE);
+    try owner.expectNotForeground();
+
+    const first_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Native page 日本語",
+    );
+    const second_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Native page Ελληνικά",
+    );
+    const first_shared = try testNativeSinglePaneShared(
+        testing.allocator,
+        first_page.hwnd,
+        first_host.hwnd,
+        0xA11CE00000000001,
+        0xA11CE00000000101,
+        first_name,
+    );
+    defer first_shared.release();
+    const first_provider = try UiaChromeProvider.create(
+        testing.allocator,
+        first_shared,
+        testNoopActionCallbacks(),
+    );
+    var first_provider_live = true;
+    defer if (first_provider_live) {
+        first_provider.detach();
+        first_provider.release();
+    };
+
+    const second_shared = try testNativeSinglePaneShared(
+        testing.allocator,
+        second_page.hwnd,
+        second_host.hwnd,
+        0xA11CE00000000002,
+        0xA11CE00000000202,
+        second_name,
+    );
+    defer second_shared.release();
+    const second_provider = try UiaChromeProvider.create(
+        testing.allocator,
+        second_shared,
+        testNoopActionCallbacks(),
+    );
+    var second_provider_live = true;
+    defer if (second_provider_live) {
+        second_provider.detach();
+        second_provider.release();
+    };
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        second_provider.ref_count.load(.acquire),
+    );
+
+    var first_subclass_installed = c.SetWindowSubclass(
+        first_page.hwnd,
+        providerTestSubclassProc,
+        81,
+        @intFromPtr(first_provider),
+    ) != 0;
+    try testing.expect(first_subclass_installed);
+    defer {
+        if (first_subclass_installed) _ = c.RemoveWindowSubclass(
+            first_page.hwnd,
+            providerTestSubclassProc,
+            81,
+        );
+    }
+    var second_subclass_installed = c.SetWindowSubclass(
+        second_page.hwnd,
+        providerTestSubclassProc,
+        82,
+        @intFromPtr(second_provider),
+    ) != 0;
+    try testing.expect(second_subclass_installed);
+    defer {
+        if (second_subclass_installed) _ = c.RemoveWindowSubclass(
+            second_page.hwnd,
+            providerTestSubclassProc,
+            82,
+        );
+    }
+
+    const first_text_provider = try UiaTextProvider.create(
+        testing.allocator,
+        first_renderer.hwnd,
+        "Native renderer one",
+        testTextCallbacks(),
+    );
+    defer {
+        first_text_provider.detach();
+        first_text_provider.release();
+    }
+    try testing.expect(c.SetWindowSubclass(
+        first_renderer.hwnd,
+        textProviderTestSubclassProc,
+        91,
+        @intFromPtr(first_text_provider),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(
+        first_renderer.hwnd,
+        textProviderTestSubclassProc,
+        91,
+    );
+
+    const second_text_provider = try UiaTextProvider.create(
+        testing.allocator,
+        second_renderer.hwnd,
+        "Native renderer two",
+        testTextCallbacks(),
+    );
+    defer {
+        second_text_provider.detach();
+        second_text_provider.release();
+    }
+    try testing.expect(c.SetWindowSubclass(
+        second_renderer.hwnd,
+        textProviderTestSubclassProc,
+        92,
+        @intFromPtr(second_text_provider),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(
+        second_renderer.hwnd,
+        textProviderTestSubclassProc,
+        92,
+    );
+
+    var first_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    first_item.mask = c.TCIF_TEXT;
+    first_item.pszText = @constCast(first_name);
+    var second_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    second_item.mask = c.TCIF_TEXT;
+    second_item.pszText = @constCast(second_name);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        0,
+        testPointerLParam(&first_item),
+    ) >= 0);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        1,
+        testPointerLParam(&second_item),
+    ) >= 0);
+    _ = c.SendMessageW(tab_control, c.TCM_SETCURSEL, 0, 0);
+
+    var accessibility: Accessibility = .{};
+    try accessibility.init();
+    defer accessibility.deinit();
+    const first_target = try Accessibility.Target.tabItem(tab_control, 0);
+    const second_target = try Accessibility.Target.tabItem(tab_control, 1);
+    var first_relation = false;
+    var second_relation = false;
+    defer {
+        if (first_relation) accessibility.clearControllerFor(first_target);
+        if (second_relation) accessibility.clearControllerFor(second_target);
+    }
+
+    const relation_mode = try accessibility.setControllerFor(
+        testing.allocator,
+        first_target,
+        first_provider.simpleProvider(),
+    );
+    try testing.expect(relation_mode != .unavailable);
+    first_relation = true;
+    try testing.expectEqual(
+        relation_mode,
+        try accessibility.setControllerFor(
+            testing.allocator,
+            second_target,
+            second_provider.simpleProvider(),
+        ),
+    );
+    second_relation = true;
+
+    // The helper has already destroyed its local VARIANT/SAFEARRAY. Exactly
+    // one retained provider reference now belongs to each native annotation.
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        second_provider.ref_count.load(.acquire),
+    );
+
+    {
+        var automation = try AutomationClient.init();
+        defer automation.deinit();
+        const pages = [_]c.HWND{ first_page.hwnd, second_page.hwnd };
+        const names = [_][]const u16{ first_name, second_name };
+        const renderers = [_]c.HWND{
+            first_renderer.hwnd,
+            second_renderer.hwnd,
+        };
+        try expectNativeChromeRelations(
+            automation.interface,
+            owner.hwnd,
+            tab_control,
+            &pages,
+            &names,
+            &renderers,
+        );
+    }
+    try owner.expectNotForeground();
+
+    const first_before_reorder_clear = first_provider.ref_count.load(.acquire);
+    const second_before_reorder_clear = second_provider.ref_count.load(.acquire);
+    accessibility.clearControllerFor(first_target);
+    first_relation = false;
+    accessibility.clearControllerFor(second_target);
+    second_relation = false;
+    try testing.expectEqual(
+        first_before_reorder_clear - 1,
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        second_before_reorder_clear - 1,
+        second_provider.ref_count.load(.acquire),
+    );
+
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_DELETEALLITEMS,
+        0,
+        0,
+    ) != 0);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        0,
+        testPointerLParam(&second_item),
+    ) >= 0);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        1,
+        testPointerLParam(&first_item),
+    ) >= 0);
+    _ = c.SendMessageW(tab_control, c.TCM_SETCURSEL, 0, 0);
+
+    const first_before_reapply = first_provider.ref_count.load(.acquire);
+    const second_before_reapply = second_provider.ref_count.load(.acquire);
+    try testing.expectEqual(
+        relation_mode,
+        try accessibility.setControllerFor(
+            testing.allocator,
+            first_target,
+            second_provider.simpleProvider(),
+        ),
+    );
+    first_relation = true;
+    try testing.expectEqual(
+        relation_mode,
+        try accessibility.setControllerFor(
+            testing.allocator,
+            second_target,
+            first_provider.simpleProvider(),
+        ),
+    );
+    second_relation = true;
+    try testing.expectEqual(
+        first_before_reapply + 1,
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        second_before_reapply + 1,
+        second_provider.ref_count.load(.acquire),
+    );
+
+    // Use a fresh client so no cached native TabItem can conceal a stale
+    // index-to-page relation after the common-control children were rebuilt.
+    {
+        var automation = try AutomationClient.init();
+        defer automation.deinit();
+        const pages = [_]c.HWND{ second_page.hwnd, first_page.hwnd };
+        const names = [_][]const u16{ second_name, first_name };
+        const renderers = [_]c.HWND{
+            second_renderer.hwnd,
+            first_renderer.hwnd,
+        };
+        try expectNativeChromeRelations(
+            automation.interface,
+            owner.hwnd,
+            tab_control,
+            &pages,
+            &names,
+            &renderers,
+        );
+    }
+    try owner.expectNotForeground();
+
+    const first_before_final_clear = first_provider.ref_count.load(.acquire);
+    const second_before_final_clear = second_provider.ref_count.load(.acquire);
+    accessibility.clearControllerFor(first_target);
+    first_relation = false;
+    accessibility.clearControllerFor(second_target);
+    second_relation = false;
+    try testing.expectEqual(
+        first_before_final_clear - 1,
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        second_before_final_clear - 1,
+        second_provider.ref_count.load(.acquire),
+    );
+
+    try testing.expect(c.RemoveWindowSubclass(
+        first_page.hwnd,
+        providerTestSubclassProc,
+        81,
+    ) != 0);
+    first_subclass_installed = false;
+    try testing.expect(c.RemoveWindowSubclass(
+        second_page.hwnd,
+        providerTestSubclassProc,
+        82,
+    ) != 0);
+    second_subclass_installed = false;
+
+    first_provider.detach();
+    second_provider.detach();
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        second_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        first_shared.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        second_shared.ref_count.load(.acquire),
+    );
+    first_provider.release();
+    first_provider_live = false;
+    second_provider.release();
+    second_provider_live = false;
+    try owner.expectNotForeground();
+}
+
+test "UIA chrome native zoom restore composes only reachable renderer Text" {
+    const testing = std.testing;
+    const normal_generation: u64 = 31;
+    const zoom_generation = normal_generation + 1;
+    const restored_generation = zoom_generation + 1;
+    var apartment = try ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var owner = try HiddenWindow.init();
+    defer owner.deinit();
+    var page = try HiddenChildWindow.init(owner.hwnd);
+    defer page.deinit();
+    var first_host = try HiddenChildWindow.init(page.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(page.hwnd);
+    defer second_host.deinit();
+    var first_renderer = try NativeTextWindow.init(
+        testing.allocator,
+        first_host.hwnd,
+        111,
+        "Zoom renderer one",
+    );
+    defer first_renderer.deinit();
+    var second_renderer = try NativeTextWindow.init(
+        testing.allocator,
+        second_host.hwnd,
+        112,
+        "Zoom renderer two",
+    );
+    defer second_renderer.deinit();
+
+    try testing.expect(c.MonitorFromWindow(
+        owner.hwnd,
+        c.MONITOR_DEFAULTTONULL,
+    ) == null);
+    _ = c.ShowWindow(owner.hwnd, c.SW_SHOWNA);
+    defer _ = c.ShowWindow(owner.hwnd, c.SW_HIDE);
+    try owner.expectNotForeground();
+
+    const normal = try testShared(
+        testing.allocator,
+        page.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        1,
+        normal_generation,
+    );
+    defer normal.release();
+    const zoomed = try testSharedWithZoom(
+        testing.allocator,
+        page.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        2,
+        zoom_generation,
+        101,
+    );
+    defer zoomed.release();
+    const restored = try testShared(
+        testing.allocator,
+        page.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        3,
+        restored_generation,
+    );
+    defer restored.release();
+    const provider = try UiaChromeProvider.create(
+        testing.allocator,
+        normal,
+        testNoopActionCallbacks(),
+    );
+    var provider_live = true;
+    defer if (provider_live) {
+        provider.detach();
+        provider.release();
+    };
+    try testing.expect(c.SetWindowSubclass(
+        page.hwnd,
+        providerTestSubclassProc,
+        113,
+        @intFromPtr(provider),
+    ) != 0);
+    var page_subclass_installed = true;
+    defer if (page_subclass_installed) {
+        _ = c.RemoveWindowSubclass(
+            page.hwnd,
+            providerTestSubclassProc,
+            113,
+        );
+    };
+
+    const both_renderers = [_]c.HWND{
+        first_renderer.hwnd(),
+        second_renderer.hwnd(),
+    };
+    try expectNativePageTextProviders(page.hwnd, &both_renderers);
+    try owner.expectNotForeground();
+
+    _ = c.ShowWindow(second_host.hwnd, c.SW_HIDE);
+    try testing.expectEqual(c.S_OK, provider.publish(zoomed));
+    var active_override: ?*c.IRawElementProviderSimple = null;
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ first_host.hwnd, &active_override },
+    ));
+    try testing.expect(active_override != null);
+    _ = call(active_override.?, "Release", .{});
+    var retained_override: ?*c.IRawElementProviderSimple = @ptrFromInt(
+        @alignOf(c.IRawElementProviderSimple),
+    );
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ second_host.hwnd, &retained_override },
+    ));
+    try testing.expect(retained_override == null);
+    try expectNativePageTextProviders(page.hwnd, &.{first_renderer.hwnd()});
+    try owner.expectNotForeground();
+
+    _ = c.ShowWindow(second_host.hwnd, c.SW_SHOWNA);
+    try testing.expectEqual(c.S_OK, provider.publish(restored));
+    var restored_override: ?*c.IRawElementProviderSimple = null;
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ second_host.hwnd, &restored_override },
+    ));
+    try testing.expect(restored_override != null);
+    _ = call(restored_override.?, "Release", .{});
+    try expectNativePageTextProviders(page.hwnd, &both_renderers);
+    try owner.expectNotForeground();
+
+    try testing.expect(c.RemoveWindowSubclass(
+        page.hwnd,
+        providerTestSubclassProc,
+        113,
+    ) != 0);
+    page_subclass_installed = false;
+    provider.detach();
+    try testing.expectEqual(@as(usize, 1), restored.ref_count.load(.acquire));
+    provider.release();
+    provider_live = false;
 }
 
 test "UIA chrome provider exposes canonical identities properties navigation and HWND composition" {
@@ -2143,6 +3316,158 @@ test "UIA chrome provider exposes canonical identities properties navigation and
         std.unicode.utf8ToUtf16LeStringLiteral("Split group"),
         native_child_name[0..c.SysStringLen(native_child_name)],
     );
+    try root_window.expectNotForeground();
+    try first_host.expectNotForeground();
+    try second_host.expectNotForeground();
+}
+
+test "UIA chrome zoom exposes HWND overrides only for reachable panes" {
+    const testing = std.testing;
+    const normal_generation: u64 = 11;
+    const zoom_generation = normal_generation + 1;
+    const restored_generation = zoom_generation + 1;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var root_window = try HiddenWindow.init();
+    defer root_window.deinit();
+    var first_host = try HiddenWindow.init();
+    defer first_host.deinit();
+    var second_host = try HiddenWindow.init();
+    defer second_host.deinit();
+
+    const normal = try testShared(
+        testing.allocator,
+        root_window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        1,
+        normal_generation,
+    );
+    defer normal.release();
+    const zoomed = try testSharedWithZoom(
+        testing.allocator,
+        root_window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        2,
+        zoom_generation,
+        101,
+    );
+    defer zoomed.release();
+    const restored = try testShared(
+        testing.allocator,
+        root_window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        3,
+        restored_generation,
+    );
+    defer restored.release();
+    const provider = try UiaChromeProvider.create(
+        testing.allocator,
+        normal,
+        testNoopActionCallbacks(),
+    );
+    var provider_live = true;
+    defer if (provider_live) {
+        provider.detach();
+        provider.release();
+    };
+
+    var first_simple: ?*c.IRawElementProviderSimple = null;
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ first_host.hwnd, &first_simple },
+    ));
+    try testing.expect(first_simple != null);
+    defer _ = call(first_simple.?, "Release", .{});
+    var first_fragment_raw: ?*anyopaque = null;
+    try testing.expectEqual(c.S_OK, call(first_simple.?, "QueryInterface", .{
+        &iid_raw_element_provider_fragment,
+        &first_fragment_raw,
+    }));
+    const first_fragment: *c.IRawElementProviderFragment = @ptrCast(
+        @alignCast(first_fragment_raw.?),
+    );
+    defer _ = call(first_fragment, "Release", .{});
+    const first_runtime = try runtimeId(first_fragment);
+
+    var second_simple: ?*c.IRawElementProviderSimple = null;
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ second_host.hwnd, &second_simple },
+    ));
+    try testing.expect(second_simple != null);
+    defer _ = call(second_simple.?, "Release", .{});
+    var second_fragment_raw: ?*anyopaque = null;
+    try testing.expectEqual(c.S_OK, call(second_simple.?, "QueryInterface", .{
+        &iid_raw_element_provider_fragment,
+        &second_fragment_raw,
+    }));
+    const second_fragment: *c.IRawElementProviderFragment = @ptrCast(
+        @alignCast(second_fragment_raw.?),
+    );
+    defer _ = call(second_fragment, "Release", .{});
+    const second_runtime = try runtimeId(second_fragment);
+
+    try testing.expectEqual(c.S_OK, provider.publish(zoomed));
+    try testing.expectEqual(@as(usize, 1), normal.ref_count.load(.acquire));
+    try testing.expectEqual(second_runtime, try runtimeId(second_fragment));
+
+    var zoom_child: ?*c.IRawElementProviderFragment = null;
+    try testing.expectEqual(c.S_OK, call(provider.fragmentProvider(), "Navigate", .{
+        c.NavigateDirection_FirstChild,
+        &zoom_child,
+    }));
+    try testing.expect(zoom_child != null);
+    try testing.expectEqual(first_runtime, try runtimeId(zoom_child.?));
+    _ = call(zoom_child.?, "Release", .{});
+
+    var active_override: ?*c.IRawElementProviderSimple = null;
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ first_host.hwnd, &active_override },
+    ));
+    try testing.expect(active_override != null);
+    _ = call(active_override.?, "Release", .{});
+    var retained_override: ?*c.IRawElementProviderSimple = @ptrFromInt(
+        @alignOf(c.IRawElementProviderSimple),
+    );
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ second_host.hwnd, &retained_override },
+    ));
+    try testing.expect(retained_override == null);
+
+    try testing.expectEqual(c.S_OK, provider.publish(restored));
+    try testing.expectEqual(@as(usize, 1), zoomed.ref_count.load(.acquire));
+    var restored_override: ?*c.IRawElementProviderSimple = null;
+    try testing.expectEqual(c.S_OK, call(
+        provider.hwndOverrideProvider(),
+        "GetOverrideProviderForHwnd",
+        .{ second_host.hwnd, &restored_override },
+    ));
+    try testing.expect(restored_override != null);
+    var restored_fragment_raw: ?*anyopaque = null;
+    try testing.expectEqual(c.S_OK, call(restored_override.?, "QueryInterface", .{
+        &iid_raw_element_provider_fragment,
+        &restored_fragment_raw,
+    }));
+    const restored_fragment: *c.IRawElementProviderFragment = @ptrCast(
+        @alignCast(restored_fragment_raw.?),
+    );
+    try testing.expectEqual(second_runtime, try runtimeId(restored_fragment));
+    _ = call(restored_fragment, "Release", .{});
+    _ = call(restored_override.?, "Release", .{});
+
+    provider.detach();
+    try testing.expectEqual(@as(usize, 1), restored.ref_count.load(.acquire));
+    provider.release();
+    provider_live = false;
     try root_window.expectNotForeground();
     try first_host.expectNotForeground();
     try second_host.expectNotForeground();
@@ -2632,6 +3957,15 @@ test "UIA chrome action exposes exact pane focus and divider transform semantics
         var options: c.ProviderOptions = c.ProviderOptions_ClientSideProvider;
         try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "get_ProviderOptions", .{&options}));
         try testing.expectEqual(expected_options, options);
+        options = c.ProviderOptions_ClientSideProvider;
+        try testing.expectEqual(c.S_OK, call(&group.simple, "get_ProviderOptions", .{&options}));
+        try testing.expectEqual(expected_options, options);
+        options = c.ProviderOptions_ClientSideProvider;
+        try testing.expectEqual(c.S_OK, call(&pane.simple, "get_ProviderOptions", .{&options}));
+        try testing.expectEqual(
+            expected_options | c.ProviderOptions_OverrideProvider,
+            options,
+        );
         options = c.ProviderOptions_ClientSideProvider;
         try testing.expectEqual(c.S_OK, call(&divider.simple, "get_ProviderOptions", .{&options}));
         try testing.expectEqual(expected_options, options);

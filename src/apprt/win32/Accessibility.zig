@@ -71,6 +71,30 @@ const controller_for_property: c.MSAAPROPID = .{
     .Data4 = .{ 0x9b, 0xe6, 0x7f, 0xa8, 0xba, 0x9d, 0x3a, 0x90 },
 };
 
+/// Process-wide identity source for accessibility objects that outlive any one
+/// immutable tree revision. Zero is reserved as an invalid/sentinel identity,
+/// and exhaustion terminates before the counter can wrap and reuse an ID.
+var next_stable_id: std.atomic.Value(u64) = .init(1);
+
+pub fn allocateStableId() u64 {
+    var current = next_stable_id.load(.monotonic);
+    while (true) {
+        if (current == 0 or current == std.math.maxInt(u64)) {
+            @panic("Win32 accessibility identity space exhausted");
+        }
+        if (next_stable_id.cmpxchgWeak(
+            current,
+            current + 1,
+            .monotonic,
+            .monotonic,
+        )) |observed| {
+            current = observed;
+            continue;
+        }
+        return current;
+    }
+}
+
 pub const Target = struct {
     hwnd: c.HWND,
     object_id: c.LONG = c.OBJID_CLIENT,
@@ -248,38 +272,77 @@ pub fn setControllerFor(
     const service = self.service orelse return .unavailable;
     try validateTarget(target);
 
-    if (self.controller_for_capability == .unsupported) return .unavailable;
+    switch (self.controller_for_capability) {
+        .unsupported => return .unavailable,
+        .direct => {
+            const hr = try setControllerForDirect(service, target, page_provider);
+            return self.finishCachedControllerFor(.direct, hr);
+        },
+        .server => {
+            const hr = try setControllerForServer(
+                alloc,
+                service,
+                target,
+                page_provider,
+            );
+            return self.finishCachedControllerFor(.server, hr);
+        },
+        .unknown => {
+            const direct_hr = try setControllerForDirect(
+                service,
+                target,
+                page_provider,
+            );
+            if (direct_hr >= 0) {
+                self.controller_for_capability = .direct;
+                return .direct;
+            }
+            if (direct_hr != c.E_INVALIDARG)
+                return error.SetAccessibilityRelationFailed;
 
-    if (self.controller_for_capability != .server) {
-        const hr = try setControllerForDirect(service, target, page_provider);
-        if (hr >= 0) {
-            self.controller_for_capability = .direct;
-            return .direct;
-        }
-        if (hr != c.E_INVALIDARG) return error.SetAccessibilityRelationFailed;
+            // Direct relation arrays are conclusively unsupported for this
+            // runtime. Cache the server path before allocating it so an
+            // operational failure cannot cause a later direct re-probe.
+            self.controller_for_capability = .server;
+            const server_hr = try setControllerForServer(
+                alloc,
+                service,
+                target,
+                page_provider,
+            );
+            return self.finishProbedServerControllerFor(server_hr);
+        },
     }
-
-    const server_hr = try setControllerForServer(
-        alloc,
-        service,
-        target,
-        page_provider,
-    );
-    return self.finishRejectedDirectControllerFor(server_hr);
 }
 
-/// Resolve the server attempt made after direct annotation was rejected. Only
-/// E_INVALIDARG from both documented paths means the relation is unsupported;
-/// every other failure remains an error and leaves the prior capability
-/// retriable.
-fn finishRejectedDirectControllerFor(
+fn finishCachedControllerFor(
+    self: *Accessibility,
+    capability: ControllerForCapability,
+    hr: c.HRESULT,
+) !ControllerForMode {
+    std.debug.assert(capability == .direct or capability == .server);
+    std.debug.assert(self.controller_for_capability == capability);
+    if (hr < 0) return switch (capability) {
+        .direct => error.SetAccessibilityRelationFailed,
+        .server => error.SetAccessibilityRelationServerFailed,
+        .unknown, .unsupported => unreachable,
+    };
+    return switch (capability) {
+        .direct => .direct,
+        .server => .server,
+        .unknown, .unsupported => unreachable,
+    };
+}
+
+/// Resolve the first server attempt after direct annotation was conclusively
+/// rejected. Only E_INVALIDARG from both documented paths means the relation
+/// is unsupported; operational failures keep the cached server selection.
+fn finishProbedServerControllerFor(
     self: *Accessibility,
     server_hr: c.HRESULT,
 ) !ControllerForMode {
-    if (server_hr >= 0) {
-        self.controller_for_capability = .server;
-        return .server;
-    }
+    std.debug.assert(self.controller_for_capability == .server);
+    if (server_hr >= 0) return .server;
     if (server_hr == c.E_INVALIDARG) {
         self.controller_for_capability = .unsupported;
         return .unavailable;
@@ -533,8 +596,9 @@ const ControllerForServer = struct {
         riid: [*c]const c.GUID,
         output: [*c]?*anyopaque,
     ) callconv(.c) c.HRESULT {
-        if (riid == null or output == null) return c.E_POINTER;
+        if (output == null) return c.E_POINTER;
         output[0] = null;
+        if (riid == null) return c.E_POINTER;
         if (!guidEqual(riid, &iid_unknown) and
             !guidEqual(riid, &iid_acc_prop_server)) return c.E_NOINTERFACE;
         output[0] = @ptrCast(this);
@@ -566,9 +630,9 @@ const ControllerForServer = struct {
         output: [*c]c.VARIANT,
         has_property: [*c]c.BOOL,
     ) callconv(.c) c.HRESULT {
+        if (output != null) output[0] = std.mem.zeroes(c.VARIANT);
+        if (has_property != null) has_property[0] = 0;
         if (output == null or has_property == null) return c.E_POINTER;
-        output[0] = std.mem.zeroes(c.VARIANT);
-        has_property[0] = 0;
         if (!guidEqual(&property, &controller_for_property)) return c.S_OK;
 
         const array = c.SafeArrayCreateVector(c.VT_UNKNOWN, 0, 1) orelse
@@ -616,46 +680,122 @@ inline fn call(
     return @call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args);
 }
 
-test "Win32 accessibility ControllerFor fallback capability is conclusive" {
+test "Win32 accessibility stable IDs are nonzero and process-monotonic" {
+    const first = allocateStableId();
+    const second = allocateStableId();
+    try std.testing.expect(first != 0);
+    try std.testing.expect(second > first);
+}
+
+test "Win32 accessibility UIA ControllerFor fallback capability is conclusive" {
     const testing = std.testing;
 
-    var accessibility: Accessibility = .{};
+    var accessibility: Accessibility = .{
+        .controller_for_capability = .server,
+    };
     try testing.expectError(
         error.SetAccessibilityRelationServerFailed,
-        accessibility.finishRejectedDirectControllerFor(c.E_FAIL),
-    );
-    try testing.expectEqual(
-        ControllerForCapability.unknown,
-        accessibility.controller_for_capability,
-    );
-
-    try testing.expectEqual(
-        ControllerForMode.server,
-        try accessibility.finishRejectedDirectControllerFor(c.S_OK),
+        accessibility.finishProbedServerControllerFor(c.E_FAIL),
     );
     try testing.expectEqual(
         ControllerForCapability.server,
         accessibility.controller_for_capability,
     );
 
+    try testing.expectEqual(
+        ControllerForMode.server,
+        try accessibility.finishProbedServerControllerFor(c.S_OK),
+    );
+    try testing.expectEqual(
+        ControllerForCapability.server,
+        accessibility.controller_for_capability,
+    );
+
+    accessibility.controller_for_capability = .server;
+    try testing.expectEqual(
+        ControllerForMode.unavailable,
+        try accessibility.finishProbedServerControllerFor(c.E_INVALIDARG),
+    );
+    try testing.expectEqual(
+        ControllerForCapability.unsupported,
+        accessibility.controller_for_capability,
+    );
+
     accessibility.controller_for_capability = .direct;
     try testing.expectError(
-        error.SetAccessibilityRelationServerFailed,
-        accessibility.finishRejectedDirectControllerFor(c.E_OUTOFMEMORY),
+        error.SetAccessibilityRelationFailed,
+        accessibility.finishCachedControllerFor(.direct, c.E_INVALIDARG),
     );
     try testing.expectEqual(
         ControllerForCapability.direct,
         accessibility.controller_for_capability,
     );
 
-    try testing.expectEqual(
-        ControllerForMode.unavailable,
-        try accessibility.finishRejectedDirectControllerFor(c.E_INVALIDARG),
+    accessibility.controller_for_capability = .server;
+    try testing.expectError(
+        error.SetAccessibilityRelationServerFailed,
+        accessibility.finishCachedControllerFor(.server, c.E_INVALIDARG),
     );
     try testing.expectEqual(
-        ControllerForCapability.unsupported,
+        ControllerForCapability.server,
         accessibility.controller_for_capability,
     );
+}
+
+test "Win32 accessibility UIA ControllerFor server initializes COM outputs" {
+    const testing = std.testing;
+    var server: ControllerForServer = .{
+        .alloc = undefined,
+        .page_provider = undefined,
+    };
+
+    var output_marker: u8 = 0;
+    var output: ?*anyopaque = @ptrCast(&output_marker);
+    try testing.expectEqual(c.E_POINTER, call(&server.interface, "QueryInterface", .{
+        null,
+        &output,
+    }));
+    try testing.expect(output == null);
+    try testing.expectEqual(@as(c.ULONG, 1), server.ref_count.load(.acquire));
+
+    const unsupported: c.GUID = std.mem.zeroes(c.GUID);
+    output = @ptrCast(&output_marker);
+    try testing.expectEqual(c.E_NOINTERFACE, call(&server.interface, "QueryInterface", .{
+        &unsupported,
+        &output,
+    }));
+    try testing.expect(output == null);
+    try testing.expectEqual(@as(c.ULONG, 1), server.ref_count.load(.acquire));
+
+    try testing.expectEqual(c.S_OK, call(&server.interface, "QueryInterface", .{
+        &iid_unknown,
+        &output,
+    }));
+    try testing.expect(output == @as(?*anyopaque, @ptrCast(&server.interface)));
+    try testing.expectEqual(@as(c.ULONG, 2), server.ref_count.load(.acquire));
+    try testing.expectEqual(@as(c.ULONG, 1), call(&server.interface, "Release", .{}));
+
+    var value: c.VARIANT = std.mem.zeroes(c.VARIANT);
+    value.unnamed_0.unnamed_0.vt = c.VT_I4;
+    value.unnamed_0.unnamed_0.unnamed_0.lVal = 42;
+    try testing.expectEqual(c.E_POINTER, call(&server.interface, "GetPropValue", .{
+        null,
+        0,
+        controller_for_property,
+        &value,
+        null,
+    }));
+    try testing.expectEqual(@as(c.VARTYPE, c.VT_EMPTY), value.unnamed_0.unnamed_0.vt);
+
+    var has_property: c.BOOL = 1;
+    try testing.expectEqual(c.E_POINTER, call(&server.interface, "GetPropValue", .{
+        null,
+        0,
+        controller_for_property,
+        null,
+        &has_property,
+    }));
+    try testing.expectEqual(@as(c.BOOL, 0), has_property);
 }
 
 test "Win32 accessibility service annotates a hidden Unicode HWND" {

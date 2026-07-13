@@ -11,6 +11,7 @@ const terminal = @import("../../terminal/main.zig");
 const configpkg = @import("../../config.zig");
 const CoreSurface = @import("../../Surface.zig");
 const AccessibilityEvent = @import("../../AccessibilityEvent.zig");
+const WindowsAccessibility = @import("Accessibility.zig");
 const App = @import("App.zig");
 const Window = @import("Window.zig");
 const c = @import("../../os/windows/c.zig").c;
@@ -75,6 +76,10 @@ renderer_visible: bool = true,
 inactive_overlay_visible: bool = false,
 tsf_document: ?TsfManager.Document = null,
 uia_text_provider: ?*UiaTextProvider = null,
+/// Process-monotonic pane identity used by the enclosing tab-page provider.
+/// It is never derived from this allocation's address or a replacement-local
+/// split-tree handle.
+accessibility_id: u64 = 0,
 accessibility_flush: AccessibilityFlush = .{},
 
 const PendingClipboardRead = struct {
@@ -124,6 +129,7 @@ pub fn init(
 ) !void {
     const cursor = native.cursor(native.cursor_ibeam) orelse
         return error.LoadCursorFailed;
+    const accessibility_id = WindowsAccessibility.allocateStableId();
     self.* = .{
         .app = app,
         .window = window,
@@ -139,6 +145,7 @@ pub fn init(
         .title_state = .init(app.core_app.alloc),
         .cursor = cursor,
         .ui_thread_id = c.GetCurrentThreadId(),
+        .accessibility_id = accessibility_id,
     };
     errdefer self.title_state.deinit();
 
@@ -1278,6 +1285,9 @@ pub fn hostWindowProc(
             lparam,
         )) |result| return result,
         c.WM_NCDESTROY => {
+            if (surface.accessibility_id != 0) {
+                surface.window.surfaceHostDestroyed(surface);
+            }
             _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             surface.host_hwnd = null;
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
@@ -2141,6 +2151,7 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
     surface.uia_text_provider = null;
+    surface.accessibility_id = 0;
     surface.accessibility_flush = .{};
     surface.closing = false;
     surface.inactive_overlay_visible = false;
@@ -2233,6 +2244,7 @@ test "Win32 surface host preserves renderer identity and child layout" {
     surface.progress_enabled = true;
     surface.core_initialized = false;
     surface.uia_text_provider = null;
+    surface.accessibility_id = 0;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
     const host = c.CreateWindowExW(
@@ -2453,6 +2465,7 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     surface.progress_enabled = true;
     surface.core_initialized = false;
     surface.uia_text_provider = null;
+    surface.accessibility_id = 0;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
 
@@ -2824,6 +2837,7 @@ test "Win32 split overlay is layered and input transparent" {
 
     var surface: Surface = undefined;
     surface.uia_text_provider = null;
+    surface.accessibility_id = 0;
     const overlay = c.CreateWindowExW(
         c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT | c.WS_EX_NOACTIVATE,
         overlay_class,

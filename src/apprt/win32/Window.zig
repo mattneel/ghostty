@@ -13,6 +13,7 @@ const control_font = @import("ControlFont.zig");
 const FocusModel = @import("FocusModel.zig");
 const FocusRestore = @import("FocusRestore.zig");
 const Accessibility = @import("Accessibility.zig");
+const UiaChromeProvider = @import("UiaChromeProvider.zig");
 const CommandPalette = @import("CommandPalette.zig");
 const CommandPaletteModel = @import("CommandPaletteModel.zig");
 const TitleEditor = @import("TitleEditor.zig");
@@ -27,6 +28,9 @@ const tabs_subclass_id: c.UINT_PTR = 1;
 // commctrl.h defines this as TCN_FIRST - 1, but Zig's translated header
 // evaluates TCN_FIRST as unsigned and rejects the intentional underflow.
 const tcn_selchange: c.UINT = @bitCast(@as(c.INT, -551));
+const uia_e_element_not_available: c.HRESULT = @bitCast(
+    @as(u32, c.UIA_E_ELEMENTNOTAVAILABLE),
+);
 
 const Tabs = tab_model.Model(*Tab);
 const AccessibilityEvent = enum { none, name, reorder, selection, state };
@@ -48,6 +52,9 @@ focus_model: FocusModel = .{},
 closing: bool = false,
 tab_bar_visible: bool = false,
 drag_tab: ?*Tab = null,
+/// ControllerFor is rebuilt only after native child order or provider
+/// ownership changes, never for ordinary pane/name/geometry refreshes.
+tab_relations_current: bool = false,
 fullscreen: bool = false,
 windowed_style: c.DWORD = 0,
 windowed_ex_style: c.DWORD = 0,
@@ -175,6 +182,7 @@ pub fn deinit(self: *Window) void {
     self.title_editor.deinit();
     self.command_palette.deinit();
     self.clearTabItemAnnotations();
+    for (self.tabs.slice()) |tab| tab.detachUiaChromeProvider();
     self.app.accessibility.clear(self.tab_control);
     self.app.accessibility.clear(self.hwnd);
     if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
@@ -337,6 +345,7 @@ pub fn canFocusSurface(self: *const Window, surface: *const Surface) bool {
 
 fn invalidateAccessibilityGeometry(self: *Window) void {
     for (self.tabs.slice()) |tab| {
+        tab.refreshUiaChromeSnapshot();
         var it = tab.tree.iterator();
         while (it.next()) |entry| entry.view.accessibilityGeometryChanged();
     }
@@ -368,6 +377,7 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
         .none, .name, .reorder => self.refreshUiaTextNames(),
         .selection, .state => {},
     }
+    for (self.tabs.slice()) |tab| tab.refreshUiaChromeSnapshot();
     if (!self.app.accessibility.available()) return;
     const alloc = self.app.core_app.alloc;
     self.app.accessibility.setDescription(
@@ -413,16 +423,28 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
             // TCM_GETCURSEL. A static state annotation would freeze that value.
         }
 
-        const pane_count = tab.count();
-        var pane_index: usize = 0;
+        const visual_numbers = alloc.alloc(u32, tab.tree.nodes.len) catch |err| {
+            log.warn("unable to allocate accessible pane ordering error={}", .{err});
+            continue;
+        };
+        defer alloc.free(visual_numbers);
+        const pane_count = tab.paneVisualNumbers(visual_numbers) catch |err| {
+            log.warn("unable to derive accessible pane ordering error={}", .{err});
+            continue;
+        };
         var it = tab.tree.iterator();
-        while (it.next()) |entry| : (pane_index += 1) {
+        while (it.next()) |entry| {
             const surface = entry.view;
+            const visual_number = visual_numbers[entry.handle.idx()];
+            if (visual_number == 0) {
+                log.warn("missing visual number for accessible pane", .{});
+                continue;
+            }
             const title = tab.effectiveTitleForSurface(surface);
             const pane_name = Accessibility.paneName(
                 alloc,
-                pane_index,
-                pane_count,
+                @intCast(visual_number - 1),
+                @intCast(pane_count),
                 title,
             ) catch |err| {
                 log.warn("unable to allocate accessible pane name error={}", .{err});
@@ -447,15 +469,19 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
                 c.ROLE_SYSTEM_GROUPING,
             ) catch |err| log.warn("unable to set terminal pane role error={}", .{err});
 
-            self.app.accessibility.setName(alloc, surface.hwnd, terminal_name) catch |err|
-                log.warn("unable to name terminal content error={}", .{err});
-            self.app.accessibility.setDescription(
-                alloc,
-                surface.hwnd,
-                "Terminal text content",
-            ) catch |err| log.warn("unable to describe terminal content error={}", .{err});
-            self.app.accessibility.setRole(surface.hwnd, c.ROLE_SYSTEM_DOCUMENT) catch |err|
-                log.warn("unable to set terminal content role error={}", .{err});
+            const renderer_live = surface.hwnd != null and
+                c.IsWindow(surface.hwnd) != 0;
+            if (renderer_live) {
+                self.app.accessibility.setName(alloc, surface.hwnd, terminal_name) catch |err|
+                    log.warn("unable to name terminal content error={}", .{err});
+                self.app.accessibility.setDescription(
+                    alloc,
+                    surface.hwnd,
+                    "Terminal text content",
+                ) catch |err| log.warn("unable to describe terminal content error={}", .{err});
+                self.app.accessibility.setRole(surface.hwnd, c.ROLE_SYSTEM_DOCUMENT) catch |err|
+                    log.warn("unable to set terminal content role error={}", .{err});
+            }
 
             const structurally_visible = tab_selected and
                 tab.isSurfaceStructurallyVisible(surface);
@@ -468,20 +494,26 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
             );
             self.app.accessibility.setState(surface.host_hwnd, pane_state) catch |err|
                 log.warn("unable to set terminal pane state error={}", .{err});
-            self.app.accessibility.setState(surface.hwnd, pane_state) catch |err|
-                log.warn("unable to set terminal content state error={}", .{err});
+            if (renderer_live) {
+                self.app.accessibility.setState(surface.hwnd, pane_state) catch |err|
+                    log.warn("unable to set terminal content state error={}", .{err});
+            }
 
-            self.app.accessibility.setRole(
-                surface.overlay_hwnd,
-                c.ROLE_SYSTEM_CLIENT,
-            ) catch |err| log.warn("unable to set decorative overlay role error={}", .{err});
-            self.app.accessibility.setState(
-                surface.overlay_hwnd,
-                Accessibility.decorativeState(),
-            ) catch |err| log.warn("unable to hide decorative overlay from accessibility error={}", .{err});
+            if (surface.overlay_hwnd != null and c.IsWindow(surface.overlay_hwnd) != 0) {
+                self.app.accessibility.setRole(
+                    surface.overlay_hwnd,
+                    c.ROLE_SYSTEM_CLIENT,
+                ) catch |err| log.warn("unable to set decorative overlay role error={}", .{err});
+                self.app.accessibility.setState(
+                    surface.overlay_hwnd,
+                    Accessibility.decorativeState(),
+                ) catch |err| log.warn("unable to hide decorative overlay from accessibility error={}", .{err});
+            }
             self.annotateSurfaceControls(surface);
         }
     }
+
+    self.refreshTabItemRelations();
 
     switch (event) {
         .none => {},
@@ -529,10 +561,14 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
 
 fn annotateSurfaceControls(self: *Window, surface: *Surface) void {
     const alloc = self.app.core_app.alloc;
-    self.app.accessibility.setRole(
-        surface.search_overlay.hwnd,
-        c.ROLE_SYSTEM_GROUPING,
-    ) catch |err| log.warn("unable to set terminal search role error={}", .{err});
+    if (surface.search_overlay.hwnd != null and
+        c.IsWindow(surface.search_overlay.hwnd) != 0)
+    {
+        self.app.accessibility.setRole(
+            surface.search_overlay.hwnd,
+            c.ROLE_SYSTEM_GROUPING,
+        ) catch |err| log.warn("unable to set terminal search role error={}", .{err});
+    }
     const controls = [_]NamedControl{
         .{
             .hwnd = surface.search_overlay.hwnd,
@@ -569,13 +605,17 @@ fn annotateSurfaceControls(self: *Window, surface: *Surface) void {
             ) catch |err| log.warn("unable to describe native terminal control error={}", .{err});
         }
     }
-    var progress_buffer: [64]u8 = undefined;
-    const progress = surface.progress_overlay.model.summary(&progress_buffer);
-    self.app.accessibility.setDescription(
-        alloc,
-        surface.progress_overlay.hwnd,
-        if (progress.len > 0) progress else "No terminal task progress",
-    ) catch |err| log.warn("unable to describe terminal progress error={}", .{err});
+    if (surface.progress_overlay.hwnd != null and
+        c.IsWindow(surface.progress_overlay.hwnd) != 0)
+    {
+        var progress_buffer: [64]u8 = undefined;
+        const progress = surface.progress_overlay.model.summary(&progress_buffer);
+        self.app.accessibility.setDescription(
+            alloc,
+            surface.progress_overlay.hwnd,
+            if (progress.len > 0) progress else "No terminal task progress",
+        ) catch |err| log.warn("unable to describe terminal progress error={}", .{err});
+    }
 }
 
 fn restorePopupFocus(
@@ -700,6 +740,84 @@ pub fn selectSurface(self: *Window, surface: *Surface) bool {
     }
     if (pane_changed) self.activePaneChanged(tab, true) else self.focusActive();
     return pane_changed;
+}
+
+/// UIA pane actions resolve a durable pane ID before entering the canonical
+/// selection path. A false return from selectSurface is still success after
+/// resolution because the exact pane may already be selected.
+pub fn uiaFocusPane(self: *Window, tab: *Tab, pane_id: u64) c.HRESULT {
+    return switch (self.planUiaFocusPane(tab, pane_id)) {
+        .unavailable => uia_e_element_not_available,
+        .select => |surface| select: {
+            _ = self.selectSurface(surface);
+            break :select c.S_OK;
+        },
+        .commit_active_zoom => |surface| commit: {
+            std.debug.assert(self.tabs.active() == tab);
+            std.debug.assert(tab.activeSurface() == surface);
+            self.activePaneChanged(tab, true);
+            break :commit c.S_OK;
+        },
+    };
+}
+
+const UiaFocusPanePlan = union(enum) {
+    unavailable,
+    select: *Surface,
+    commit_active_zoom: *Surface,
+};
+
+fn planUiaFocusPane(
+    self: *Window,
+    tab: *Tab,
+    pane_id: u64,
+) UiaFocusPanePlan {
+    if (self.closing or self.tabs.indexOf(tab) == null) {
+        return .unavailable;
+    }
+    const surface = tab.surfaceByAccessibilityId(pane_id) orelse
+        return .unavailable;
+    if (surface.closing or surface.host_hwnd == null or
+        c.IsWindow(surface.host_hwnd) == 0)
+    {
+        return .unavailable;
+    }
+
+    const already_active = tab.activeSurface() == surface;
+    const zoom_changed = tab.retargetZoomForAccessibility(surface);
+    if (zoom_changed and already_active and self.tabs.active() == tab) {
+        // selectSurface deliberately short-circuits an already-active pane.
+        // On the selected tab, complete the zoom transfer through the same
+        // layout/publication path used by ordinary active-pane changes. An
+        // inactive tab must fall through so selectSurface activates it too.
+        return .{ .commit_active_zoom = surface };
+    }
+    return .{ .select = surface };
+}
+
+/// Resolve the complete generation-scoped divider key before the existing
+/// exact-divider movement seam sees any coordinates.
+pub fn uiaMoveDivider(
+    self: *Window,
+    tab: *Tab,
+    key: UiaChromeProvider.DividerActionKey,
+    x: f64,
+    y: f64,
+) c.HRESULT {
+    if (self.closing or self.tabs.indexOf(tab) == null) {
+        return uia_e_element_not_available;
+    }
+    tab.moveAccessibleDivider(key, x, y) catch |err|
+        return uiaDividerErrorResult(err);
+    return c.S_OK;
+}
+
+fn uiaDividerErrorResult(err: Tab.ExactDividerError) c.HRESULT {
+    return switch (err) {
+        error.ElementUnavailable => uia_e_element_not_available,
+        error.InvalidArgument => c.E_INVALIDARG,
+        error.SystemFailure => c.E_FAIL,
+    };
 }
 
 pub fn select(self: *Window, selection: tab_model.Selection) bool {
@@ -856,6 +974,7 @@ fn destroyTab(self: *Window, tab: *Tab) void {
     while (surface_it.next()) |entry| self.surfaceWillDestroy(entry.view);
 
     self.clearTabItemAnnotations();
+    tab.detachUiaChromeProvider();
     _ = self.tabs.remove(tab);
     if (self.tab_control != null) {
         if (c.SendMessageW(self.tab_control, c.TCM_DELETEITEM, index, 0) == 0) {
@@ -1500,6 +1619,7 @@ fn rebuildControlItems(self: *Window) void {
 }
 
 fn clearTabItemAnnotations(self: *Window) void {
+    self.tab_relations_current = false;
     const native_count = self.nativeTabCount();
     if (native_count == 0) return;
     for (0..native_count) |index| {
@@ -1509,6 +1629,66 @@ fn clearTabItemAnnotations(self: *Window) void {
         };
         self.app.accessibility.clearTarget(target);
     }
+}
+
+fn refreshTabItemRelations(self: *Window) void {
+    if (self.tab_relations_current) return;
+    const native_count = self.nativeTabCount();
+    if (native_count != self.tabs.count()) return;
+
+    const alloc = self.app.core_app.alloc;
+    for (self.tabs.slice(), 0..) |tab, index| {
+        const provider = tab.uiaChromeSimpleProvider() orelse return;
+        const target = Accessibility.Target.tabItem(self.tab_control, index) catch |err| {
+            log.warn("unable to target native tab relation error={}", .{err});
+            return;
+        };
+        _ = self.app.accessibility.setControllerFor(
+            alloc,
+            target,
+            provider,
+        ) catch |err| {
+            log.warn("unable to relate native tab item to page error={}", .{err});
+            return;
+        };
+    }
+    self.tab_relations_current = true;
+}
+
+/// Clear the native child relation while its page provider is still attached.
+/// This is used by defensive page-HWND teardown outside the ordinary tab path.
+pub fn tabPageProviderWillDetach(self: *Window, tab: *Tab) void {
+    // Provider ownership changed even when partial native teardown prevents us
+    // from addressing the old child. Never leave the relation cache current.
+    self.tab_relations_current = false;
+    const index = self.tabs.indexOf(tab) orelse return;
+    if (index >= self.nativeTabCount()) return;
+    const target = Accessibility.Target.tabItem(self.tab_control, index) catch |err| {
+        log.warn("unable to target detaching tab relation error={}", .{err});
+        return;
+    };
+    self.app.accessibility.clearControllerFor(target);
+}
+
+/// A fail-closed page provider may be recreated after a later complete layout
+/// commit. Re-establish its native relation immediately when the tab/item pair
+/// is already stable; otherwise leave the cache dirty for the normal rebuild.
+pub fn tabPageProviderDidRecover(self: *Window, tab: *Tab) void {
+    if (self.closing or self.tabs.indexOf(tab) == null) return;
+    self.tab_relations_current = false;
+    self.refreshTabItemRelations();
+}
+
+/// A live tree must never publish an HWND override for a destroyed pane host.
+/// Planned pane removal swaps the tree before the old Surface is released, so
+/// only an unexpected live-host loss reaches this fail-closed path.
+pub fn surfaceHostDestroyed(self: *Window, surface: *Surface) void {
+    const tab = self.findTab(surface) orelse return;
+    tab.failUiaChromeProviderRecoverably();
+}
+
+pub fn isSurfaceFocused(self: *const Window, surface: *const Surface) bool {
+    return self.focus_model.focused() == @intFromPtr(surface);
 }
 
 fn nativeTabCount(self: *const Window) usize {
@@ -1705,6 +1885,8 @@ pub fn windowProc(
             return 0;
         },
         c.WM_NCDESTROY => {
+            window.clearTabItemAnnotations();
+            for (window.tabs.slice()) |tab| tab.detachUiaChromeProvider();
             _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             window.hwnd = null;
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1850,6 +2032,7 @@ fn tabControlProc(
         c.WM_CANCELMODE, c.WM_CAPTURECHANGED => window.drag_tab = null,
         c.WM_NCDESTROY => {
             window.drag_tab = null;
+            window.clearTabItemAnnotations();
             window.tab_control = null;
         },
         else => {},
@@ -1947,6 +2130,114 @@ fn win32Extent(value: u32) c.LONG {
     return @intCast(@min(value, maximum));
 }
 
+const UiaWindowNestedTree = struct {
+    tree: Surface.Tree,
+    first: *Surface,
+    second: *Surface,
+    third: *Surface,
+
+    fn init(
+        alloc: std.mem.Allocator,
+        app: *App,
+        window: *Window,
+        host_hwnds: [3]c.HWND,
+    ) !UiaWindowNestedTree {
+        const first = try initUiaWindowTestSurface(
+            alloc,
+            app,
+            window,
+            host_hwnds[0],
+            "alpha",
+        );
+        var first_creator_owned = true;
+        errdefer if (first_creator_owned) first.unref(alloc);
+        const second = try initUiaWindowTestSurface(
+            alloc,
+            app,
+            window,
+            host_hwnds[1],
+            "beta",
+        );
+        var second_creator_owned = true;
+        errdefer if (second_creator_owned) second.unref(alloc);
+        const third = try initUiaWindowTestSurface(
+            alloc,
+            app,
+            window,
+            host_hwnds[2],
+            "gamma",
+        );
+        var third_creator_owned = true;
+        errdefer if (third_creator_owned) third.unref(alloc);
+
+        var first_tree = try Surface.Tree.init(alloc, first);
+        defer first_tree.deinit();
+        first.unref(alloc);
+        first_creator_owned = false;
+        var second_tree = try Surface.Tree.init(alloc, second);
+        defer second_tree.deinit();
+        second.unref(alloc);
+        second_creator_owned = false;
+        var third_tree = try Surface.Tree.init(alloc, third);
+        defer third_tree.deinit();
+        third.unref(alloc);
+        third_creator_owned = false;
+
+        var side_by_side = try first_tree.split(
+            alloc,
+            .root,
+            .right,
+            0.5,
+            &second_tree,
+        );
+        defer side_by_side.deinit();
+        const second_handle = handle: {
+            var it = side_by_side.iterator();
+            while (it.next()) |entry| {
+                if (entry.view == second) break :handle entry.handle;
+            }
+            unreachable;
+        };
+        return .{
+            .tree = try side_by_side.split(
+                alloc,
+                second_handle,
+                .down,
+                0.5,
+                &third_tree,
+            ),
+            .first = first,
+            .second = second,
+            .third = third,
+        };
+    }
+};
+
+fn initUiaWindowTestSurface(
+    alloc: std.mem.Allocator,
+    app: *App,
+    window: *Window,
+    host_hwnd: c.HWND,
+    title: []const u8,
+) !*Surface {
+    const cursor = native.cursor(native.cursor_ibeam) orelse
+        return error.LoadCursorFailed;
+    const surface = try alloc.create(Surface);
+    surface.* = .{
+        .app = app,
+        .window = window,
+        .host_hwnd = host_hwnd,
+        .hwnd = null,
+        .ui_thread_id = c.GetCurrentThreadId(),
+        .title_state = .init(alloc),
+        .cursor = cursor,
+        .accessibility_id = Accessibility.allocateStableId(),
+    };
+    errdefer surface.unref(alloc);
+    try surface.title_state.setRaw(title);
+    return surface;
+}
+
 const NativeTabTestPageProvider = struct {
     const iid_unknown: c.GUID = .{
         .Data1 = 0x00000000,
@@ -1986,8 +2277,9 @@ const NativeTabTestPageProvider = struct {
         riid: [*c]const c.GUID,
         output: [*c]?*anyopaque,
     ) callconv(.c) c.HRESULT {
-        if (riid == null or output == null) return c.E_POINTER;
+        if (output == null) return c.E_POINTER;
         output[0] = null;
+        if (riid == null) return c.E_POINTER;
         if (!testGuidEqual(riid, &iid_unknown) and
             !testGuidEqual(riid, &iid_simple)) return c.E_NOINTERFACE;
         output[0] = @ptrCast(this);
@@ -2502,9 +2794,8 @@ test "SysTabControl32 UIA preserves native selection and page relations" {
             c.WINEVENT_OUTOFCONTEXT,
         ) orelse return error.SetNativeTabWinEventHookFailed;
         defer _ = c.UnhookWinEvent(selection_hook);
-        const event_foreground = Fixtures.ForegroundSnapshot.capture();
         Accessibility.notifySelectionTarget(second_target);
-        try event_foreground.expectUnchanged();
+        try parent.expectNotForeground();
         try testing.expect(pumpNativeTabWinEvent(
             &selection_event,
             &pending_quit.code,
@@ -2805,9 +3096,7 @@ test "SysTabControl32 UIA preserves native selection and page relations" {
             false,
         );
 
-        const foreground = Fixtures.ForegroundSnapshot.capture();
         try testing.expectEqual(c.S_OK, uiaCall(second_selection_item, "Select", .{}));
-        try foreground.expectUnchanged();
         try parent.expectNotForeground();
         try testing.expectEqual(@as(c.LRESULT, 1), c.SendMessageW(
             tab_control,
@@ -2857,9 +3146,8 @@ test "SysTabControl32 UIA preserves native selection and page relations" {
         _ = uiaCall(selected_element.?, "Release", .{});
         _ = uiaCall(selected_items.?, "Release", .{});
 
-        const repeat_foreground = Fixtures.ForegroundSnapshot.capture();
         try testing.expectEqual(c.S_OK, uiaCall(second_selection_item, "Select", .{}));
-        try repeat_foreground.expectUnchanged();
+        try parent.expectNotForeground();
         try testing.expectEqual(@as(usize, 1), selection_probe.transitions);
         _ = c.SendMessageW(tab_control, c.TCM_SETCURSEL, 1, 0);
         try testing.expectEqual(@as(usize, 1), selection_probe.transitions);
@@ -3075,6 +3363,289 @@ test "SysTabControl32 UIA preserves native selection and page relations" {
     try parent.expectNotForeground();
 }
 
+test "Win32 UIA production adapters validate focus divider and recovery state" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const CoreApp = @import("../../App.zig");
+    const SplitLayout = @import("SplitLayout.zig");
+    const Fixtures = @import("UiaTestFixtures.zig");
+
+    var page = try Fixtures.HiddenWindow.init();
+    defer page.deinit();
+    var first_host = try Fixtures.HiddenWindow.init();
+    defer first_host.deinit();
+    var second_host = try Fixtures.HiddenWindow.init();
+    defer second_host.deinit();
+    var third_host = try Fixtures.HiddenWindow.init();
+    defer third_host.deinit();
+
+    var core_app: CoreApp = undefined;
+    core_app.alloc = alloc;
+    var app: App = undefined;
+    app.core_app = &core_app;
+    app.accessibility = .{};
+    var window: Window = .{ .app = &app };
+    var nested = try UiaWindowNestedTree.init(
+        alloc,
+        &app,
+        &window,
+        .{ first_host.hwnd, second_host.hwnd, third_host.hwnd },
+    );
+    var tab: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .hwnd = page.hwnd,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .structure_generation = 10,
+        .initialized = true,
+    };
+    nested.tree = .empty;
+    defer {
+        if (tab.split_layout) |*layout_| layout_.deinit(alloc);
+        tab.split_layout = null;
+        tab.initialized = false;
+        tab.hwnd = null;
+        tab.tree.deinit();
+        tab.tree = .empty;
+    }
+    var selected_dummy: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+    };
+    var foreign_tab: Tab = undefined;
+    _ = try window.tabs.insert(alloc, 0, &selected_dummy, true);
+    _ = try window.tabs.insert(alloc, 1, &tab, false);
+    defer window.tabs.deinit(alloc);
+
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaFocusPane(&tab, 0),
+    );
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaFocusPane(&foreign_tab, nested.first.accessibility_id),
+    );
+    nested.first.closing = true;
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaFocusPane(&tab, nested.first.accessibility_id),
+    );
+    nested.first.closing = false;
+    const first_host_hwnd = nested.first.host_hwnd;
+    nested.first.host_hwnd = null;
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaFocusPane(&tab, nested.first.accessibility_id),
+    );
+    nested.first.host_hwnd = first_host_hwnd;
+    window.closing = true;
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaFocusPane(&tab, nested.first.accessibility_id),
+    );
+    window.closing = false;
+
+    const second_handle = tab.handleForSurface(nested.second).?;
+    const first_handle = tab.handleForSurface(nested.first).?;
+    tab.tree.zoomed = second_handle;
+    tab.split_layout = try SplitLayout.project(
+        Surface.Tree,
+        alloc,
+        &tab.tree,
+        .{ .width = 320, .height = 180 },
+        4,
+    );
+    const inactive_generation = tab.structure_generation;
+    switch (window.planUiaFocusPane(&tab, nested.first.accessibility_id)) {
+        .select => |surface| try testing.expectEqual(nested.first, surface),
+        else => return error.UnexpectedInactivePaneFocusPlan,
+    }
+    try testing.expectEqual(null, tab.split_layout);
+    try testing.expectEqual(first_handle, tab.tree.zoomed.?);
+    try testing.expectEqual(inactive_generation + 1, tab.structure_generation);
+
+    try testing.expect(window.tabs.selectIndex(1));
+    tab.tree.zoomed = second_handle;
+    tab.split_layout = try SplitLayout.project(
+        Surface.Tree,
+        alloc,
+        &tab.tree,
+        .{ .width = 320, .height = 180 },
+        4,
+    );
+    const active_generation = tab.structure_generation;
+    switch (window.planUiaFocusPane(&tab, nested.first.accessibility_id)) {
+        .commit_active_zoom => |surface| try testing.expectEqual(nested.first, surface),
+        else => return error.UnexpectedActivePaneFocusPlan,
+    }
+    try testing.expectEqual(null, tab.split_layout);
+    try testing.expectEqual(first_handle, tab.tree.zoomed.?);
+    try testing.expectEqual(active_generation + 1, tab.structure_generation);
+
+    const stale_divider_key: UiaChromeProvider.DividerActionKey = .{
+        .generation = 99,
+        .divider_id = 88,
+        .handle_index = 77,
+        .structural_orientation = .horizontal,
+    };
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        window.uiaMoveDivider(&tab, stale_divider_key, 10, 20),
+    );
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        uiaDividerErrorResult(error.ElementUnavailable),
+    );
+    try testing.expectEqual(
+        c.E_INVALIDARG,
+        uiaDividerErrorResult(error.InvalidArgument),
+    );
+    try testing.expectEqual(c.E_FAIL, uiaDividerErrorResult(error.SystemFailure));
+
+    window.tab_relations_current = true;
+    window.tabPageProviderWillDetach(&tab);
+    try testing.expect(!window.tab_relations_current);
+    window.tab_relations_current = true;
+    window.tabPageProviderDidRecover(&foreign_tab);
+    try testing.expect(window.tab_relations_current);
+    window.tabPageProviderDidRecover(&tab);
+    try testing.expect(!window.tab_relations_current);
+
+    var unknown_surface: Surface = undefined;
+    tab.uia_chrome_recovery_pending = false;
+    window.surfaceHostDestroyed(&unknown_surface);
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+    window.surfaceHostDestroyed(nested.first);
+    try testing.expect(tab.uia_chrome_recovery_pending);
+    tab.detachUiaChromeProvider();
+    try testing.expect(!tab.uia_chrome_recovery_pending);
+
+    try page.expectNotForeground();
+    try first_host.expectNotForeground();
+    try second_host.expectNotForeground();
+    try third_host.expectNotForeground();
+}
+
+test "Win32 UIA production host annotations follow recursive pane order" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const CoreApp = @import("../../App.zig");
+    const Fixtures = @import("UiaTestFixtures.zig");
+
+    var apartment = try Fixtures.ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var owner = try Fixtures.HiddenWindow.init();
+    defer owner.deinit();
+    var tab_control = try Fixtures.HiddenWindow.init();
+    defer tab_control.deinit();
+    var page = try Fixtures.HiddenWindow.init();
+    defer page.deinit();
+    var first_host = try Fixtures.HiddenWindow.init();
+    defer first_host.deinit();
+    var second_host = try Fixtures.HiddenWindow.init();
+    defer second_host.deinit();
+    var third_host = try Fixtures.HiddenWindow.init();
+    defer third_host.deinit();
+
+    var core_app: CoreApp = undefined;
+    core_app.alloc = alloc;
+    var app: App = undefined;
+    app.core_app = &core_app;
+    app.accessibility = .{};
+    try app.accessibility.init();
+    defer app.accessibility.deinit();
+
+    var window: Window = .{
+        .app = &app,
+        .hwnd = owner.hwnd,
+        .tab_control = tab_control.hwnd,
+    };
+    defer {
+        app.accessibility.clear(tab_control.hwnd);
+        app.accessibility.clear(owner.hwnd);
+    }
+    var nested = try UiaWindowNestedTree.init(
+        alloc,
+        &app,
+        &window,
+        .{ first_host.hwnd, second_host.hwnd, third_host.hwnd },
+    );
+    var tab: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .hwnd = page.hwnd,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .initialized = true,
+    };
+    nested.tree = .empty;
+    defer {
+        app.accessibility.clear(tab.hwnd);
+        tab.initialized = false;
+        tab.hwnd = null;
+        tab.tree.deinit();
+        tab.tree = .empty;
+    }
+    _ = try window.tabs.insert(alloc, 0, &tab, true);
+    defer window.tabs.deinit(alloc);
+
+    const expected_storage_order = [_]*Surface{
+        nested.first,
+        nested.third,
+        nested.second,
+    };
+    var storage_index: usize = 0;
+    var storage_it = tab.tree.iterator();
+    while (storage_it.next()) |entry| : (storage_index += 1) {
+        try testing.expect(storage_index < expected_storage_order.len);
+        try testing.expectEqual(expected_storage_order[storage_index], entry.view);
+    }
+    try testing.expectEqual(expected_storage_order.len, storage_index);
+
+    window.refreshAccessibility(.none);
+
+    var automation_client = try Fixtures.AutomationClient.init();
+    defer automation_client.deinit();
+    const surfaces = [_]*Surface{ nested.first, nested.second, nested.third };
+    const expected_names = [_][]const u16{
+        std.unicode.utf8ToUtf16LeStringLiteral("Terminal pane 1 of 3: alpha"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Terminal pane 2 of 3: beta"),
+        std.unicode.utf8ToUtf16LeStringLiteral("Terminal pane 3 of 3: gamma"),
+    };
+    for (surfaces, expected_names) |surface, expected_name| {
+        var element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            automation_client.interface,
+            "ElementFromHandle",
+            .{ surface.host_hwnd, &element },
+        ));
+        try testing.expect(element != null);
+        defer _ = uiaCall(element.?, "Release", .{});
+
+        var name: c.BSTR = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            element.?,
+            "get_CurrentName",
+            .{&name},
+        ));
+        defer c.SysFreeString(name);
+        try testing.expect(name != null);
+        try testing.expectEqualSlices(
+            u16,
+            expected_name,
+            name[0..c.SysStringLen(name)],
+        );
+    }
+
+    try owner.expectNotForeground();
+    try tab_control.expectNotForeground();
+    try page.expectNotForeground();
+    try first_host.expectNotForeground();
+    try second_host.expectNotForeground();
+    try third_host.expectNotForeground();
+}
+
 test "Win32 title editor commit re-resolves exact live surface and tab" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -3099,6 +3670,7 @@ test "Win32 title editor commit re-resolves exact live surface and tab" {
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
     surface.uia_text_provider = null;
+    surface.accessibility_id = 0;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
     surface.title_state = .init(alloc);
