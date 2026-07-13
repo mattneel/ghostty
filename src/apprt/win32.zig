@@ -14,6 +14,7 @@ pub const TsfModel = @import("win32/TsfModel.zig");
 pub const TsfManager = @import("win32/TsfManager.zig");
 pub const TsfTextStore = @import("win32/TsfTextStore.zig");
 pub const UiaTextSnapshot = @import("win32/UiaTextSnapshot.zig");
+pub const UiaTextEvents = @import("win32/UiaTextEvents.zig");
 pub const UiaTextRangeModel = @import("win32/UiaTextRangeModel.zig");
 pub const UiaTextRange = @import("win32/UiaTextRange.zig");
 pub const UiaTextProvider = @import("win32/UiaTextProvider.zig");
@@ -38,6 +39,7 @@ pub const ChildExitedOverlay = @import("win32/ChildExitedOverlay.zig");
 
 test {
     _ = UiaTextSnapshot;
+    _ = UiaTextEvents;
     _ = UiaTextRangeModel;
     _ = UiaTextRange;
     _ = UiaTextProvider;

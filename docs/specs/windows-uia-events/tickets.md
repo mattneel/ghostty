@@ -59,6 +59,8 @@ no persisted format or public API.
 
 ## WUIAE-2: Pure semantic delta, bounded output, and echo model
 
+**Status**: implemented and verified (2026-07-12)
+
 **Specs**: core flows Semantic event flush, Live child-process output; tech
 plan Snapshot Delta and Output Extraction
 
@@ -82,20 +84,26 @@ plan Snapshot Delta and Output Extraction
 
 **Acceptance criteria**:
 
-- [ ] Each standard event boolean is driven by semantic old/new values.
-- [ ] Append, overwrite, soft/hard wrap, scroll, prune, alternate-screen,
+- [x] Each standard event boolean is driven by semantic old/new values.
+- [x] Append, overwrite, soft/hard wrap, scroll, prune, alternate-screen,
   empty document, and geometry-only cases are covered.
-- [ ] Output is well-formed UTF-16, at most 16 Ki units, and never a history
+- [x] Output is well-formed UTF-16, at most 16 Ki units, and never a history
   dump when row alignment is ambiguous.
-- [ ] Matching ASCII/Unicode input echo is removed; mismatch preserves output.
-- [ ] Allocation failures leave inputs/baselines owned and unchanged.
-- [ ] Pure tests pass without creating an HWND.
+- [x] Matching ASCII/Unicode input echo is removed; mismatch preserves output.
+- [x] Allocation failures leave inputs/baselines owned and unchanged.
+- [x] Pure tests pass without creating an HWND.
 
 **Verification**:
 
 - `zig build test -Dtest-filter="UIA text events"`
 - `zig build test -Dtest-filter="UIA text snapshot"`
 - `zig fmt --check src/apprt/win32/UiaTextEvents.zig`
+
+The normal Win32 test graph imports this pure module. Verification passed with
+90/90 UIA-text-event tests and 80/80 UIA-text-snapshot tests. Independent
+adversarial review additionally verified linear row matching, strong authored
+overlap anchors, bounded single-row rewrites, complete-row truncation,
+grapheme-safe partial echo suppression, and transactional allocation failure.
 
 **Rollback**: revert the isolated pure-model commit; no provider integration
 depends on it until WUIAE-3.
