@@ -36,15 +36,38 @@ unwind without creating a native window.
 
 ## WUIA-2: Range model and `ITextRangeProvider`
 
-- [ ] Add boundary-safe Character, Word, Line, Page, and Document movement.
-- [ ] Implement clone, compare, endpoint movement, expand, text, find-text,
+- [x] Add boundary-safe Character, Word, Line, Page, and Document movement.
+- [x] Implement clone, compare, endpoint movement, expand, text, find-text,
   attributes, children, and selection collection behavior.
-- [ ] Implement visible clipped physical-screen bounding rectangles.
-- [ ] Implement generation-validated Select and ScrollIntoView owner actions;
+- [x] Implement visible clipped physical-screen bounding rectangles.
+- [x] Implement generation-validated Select and ScrollIntoView owner actions;
   reject multiple selection and stale/cross-snapshot operations.
-- [ ] Cover BSTR, VARIANT, SAFEARRAY, refcount, detach, Unicode truncation,
+- [x] Cover BSTR, VARIANT, SAFEARRAY, refcount, detach, Unicode truncation,
   rectangular selection, and endpoint-crossing contracts.
-- [ ] Pass focused pure/fake-COM tests and commit.
+- [x] Pass focused pure/fake-COM tests and commit.
+
+Implemented on 2026-07-12. The pure range model keeps every endpoint on a
+terminal-grapheme or CRLF span boundary and implements Character, configured
+terminal Word, physical-row Line, viewport-sized Page, and Document units.
+Unsupported Format and Paragraph units promote upward. Complete-range and
+endpoint movement normalize, clamp, count, and collapse on crossing according
+to UIA rules; cross-snapshot comparisons and actions are rejected. Text
+truncation never returns half a surrogate, combining cell, variation sequence,
+or CRLF span. Visible wide-cell row segments are clipped to copied client bounds
+and converted to physical screen-pixel rectangles.
+
+The refcounted `ITextRangeProvider` implements every vtable slot with canonical
+IUnknown identity, clones, endpoint comparisons, Windows Unicode-insensitive
+search, truthful read-only/unsupported attributes, BSTR text, `VT_R8` rectangle
+arrays, an empty `VT_UNKNOWN` child array, single-selection rejection for
+Add/Remove, and generation-tagged Select/ScrollIntoView owner callbacks. It
+retains both its immutable snapshot and provider owner, so old ranges remain
+safe after detach while live actions return the owner's element-unavailable
+result. Pure and fake-COM tests cover soft physical lines, unit promotion,
+endpoint crossing, empty documents, wide/non-BMP/combining/variation cells,
+clipping, foreign-provider rejection, reserved UIA values, allocation failure,
+COM ownership, detach, and action forwarding. The native build and focused
+repository suites pass without creating or activating a window.
 
 ## WUIA-3: Provider identity, discovery, and lifetime
 

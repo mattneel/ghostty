@@ -615,6 +615,7 @@ pub fn add(
                 step.linkSystemLibrary("ole32");
                 step.linkSystemLibrary("oleaut32");
                 step.linkSystemLibrary("oleacc");
+                step.linkSystemLibrary("uiautomationcore");
                 step.linkSystemLibrary("d3d11");
                 step.linkSystemLibrary("dxguid");
                 step.linkSystemLibrary("d3dcompiler");

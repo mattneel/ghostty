@@ -71,6 +71,9 @@ pub const SourceCell = struct {
     row: u32,
     column: u32,
     width: u16 = 1,
+    /// True when the cell's leading codepoint belongs to Ghostty's configured
+    /// terminal word-boundary set.
+    word_boundary: bool = false,
 
     pub fn text(self: SourceCell, utf8: []const u8) []const u8 {
         return utf8[self.text_start..][0..self.text_len];
@@ -120,6 +123,7 @@ pub const Span = struct {
     width: u16,
     kind: SpanKind,
     authored: bool,
+    word_boundary: bool,
 };
 
 pub const Row = struct {
@@ -148,9 +152,38 @@ spans: []Span,
 rows: []Row,
 lines: []Line,
 visible_range: ?Range,
+visible_rows: ?RowRange,
 selection: ?Selection,
 caret: ?u32,
 geometry: Geometry,
+
+/// Refcounted ownership used by COM providers and ranges. The terminal
+/// snapshot itself remains immutable after publication.
+pub const Shared = struct {
+    ref_count: std.atomic.Value(usize) = .init(1),
+    value: UiaTextSnapshot,
+
+    pub fn create(alloc: Allocator, source: Source) Error!*Shared {
+        const self = try alloc.create(Shared);
+        errdefer alloc.destroy(self);
+        self.* = .{ .value = try UiaTextSnapshot.init(alloc, source) };
+        return self;
+    }
+
+    pub fn addRef(self: *Shared) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *Shared) void {
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous != 1) return;
+        _ = self.ref_count.load(.acquire);
+        const alloc = self.value.alloc;
+        self.value.deinit();
+        alloc.destroy(self);
+    }
+};
 
 pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
     try validateSource(source);
@@ -174,6 +207,7 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
             .rows = rows,
             .lines = try lines.toOwnedSlice(alloc),
             .visible_range = null,
+            .visible_rows = null,
             .selection = null,
             .caret = null,
             .geometry = source.geometry,
@@ -349,6 +383,7 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
         .rows = rows,
         .lines = owned_lines,
         .visible_range = visible_range,
+        .visible_rows = source.viewport,
         .selection = selection,
         .caret = caret,
         .geometry = source.geometry,
@@ -408,6 +443,7 @@ fn appendSpace(
         .width = 1,
         .kind = .cell,
         .authored = false,
+        .word_boundary = true,
     });
 }
 
@@ -444,6 +480,7 @@ fn appendCell(
         .width = cell.width,
         .kind = .cell,
         .authored = true,
+        .word_boundary = cell.word_boundary,
     });
 }
 
@@ -463,6 +500,7 @@ fn appendNewline(
         .width = 0,
         .kind = .newline,
         .authored = false,
+        .word_boundary = true,
     });
 }
 
@@ -566,11 +604,12 @@ test "UIA text snapshot uses UTF-16 units for emoji and one cell span for combin
     const cells = [_]SourceCell{
         .{ .text_start = 0, .text_len = 4, .row = 0, .column = 0, .width = 2 },
         .{ .text_start = 4, .text_len = 3, .row = 0, .column = 2 },
+        .{ .text_start = 7, .text_len = 6, .row = 0, .column = 3, .width = 2 },
     };
     var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
         .generation = 1,
-        .utf8 = "🙂e\xCC\x81",
-        .rows = &.{.{ .columns = 4 }},
+        .utf8 = "🙂e\xCC\x81❤️",
+        .rows = &.{.{ .columns = 6 }},
         .cells = &cells,
         .selection = .{
             .start = .{ .row = 0, .column = 0 },
@@ -579,10 +618,12 @@ test "UIA text snapshot uses UTF-16 units for emoji and one cell span for combin
     });
     defer snapshot.deinit();
 
-    try testing.expectEqualSlices(u16, &.{ 0xD83D, 0xDE42, 'e', 0x0301 }, snapshot.text);
+    try testing.expectEqualSlices(u16, &.{ 0xD83D, 0xDE42, 'e', 0x0301, 0x2764, 0xFE0F }, snapshot.text);
     try testing.expectEqual(Range{ .start = 0, .end = 2 }, snapshot.spans[0].range);
     try testing.expectEqual(@as(u16, 2), snapshot.spans[0].width);
     try testing.expectEqual(Range{ .start = 2, .end = 4 }, snapshot.spans[1].range);
+    try testing.expectEqual(Range{ .start = 4, .end = 6 }, snapshot.spans[2].range);
+    try testing.expectEqual(@as(u16, 2), snapshot.spans[2].width);
     try testing.expectEqual(Range{ .start = 0, .end = 4 }, snapshot.selection.?.range);
 }
 

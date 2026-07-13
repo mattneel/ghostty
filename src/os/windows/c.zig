@@ -15,6 +15,8 @@ pub const c = @cImport({
     @cInclude("oleacc.h");
     @cInclude("msctf.h");
     @cInclude("textstor.h");
+    @cInclude("UIAutomationCore.h");
+    @cInclude("UIAutomationCoreApi.h");
     @cInclude("d3d11.h");
     @cInclude("dxgi1_3.h");
     @cInclude("d3dcompiler.h");
@@ -29,6 +31,8 @@ test {
     _ = c.AccessibleObjectFromWindow;
     _ = c.ITfThreadMgr;
     _ = c.ITextStoreACP;
+    _ = c.ITextRangeProvider;
+    _ = c.UiaReturnRawElementProvider;
     _ = c.D3D11CreateDevice;
     _ = c.D3DCompile;
 }

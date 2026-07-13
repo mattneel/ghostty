@@ -14,6 +14,8 @@ pub const TsfModel = @import("win32/TsfModel.zig");
 pub const TsfManager = @import("win32/TsfManager.zig");
 pub const TsfTextStore = @import("win32/TsfTextStore.zig");
 pub const UiaTextSnapshot = @import("win32/UiaTextSnapshot.zig");
+pub const UiaTextRangeModel = @import("win32/UiaTextRangeModel.zig");
+pub const UiaTextRange = @import("win32/UiaTextRange.zig");
 pub const ScrollbarModel = @import("win32/ScrollbarModel.zig");
 pub const Scrollbar = @import("win32/Scrollbar.zig");
 pub const SearchModel = @import("win32/SearchModel.zig");
@@ -35,6 +37,8 @@ pub const ChildExitedOverlay = @import("win32/ChildExitedOverlay.zig");
 
 test {
     _ = UiaTextSnapshot;
+    _ = UiaTextRangeModel;
+    _ = UiaTextRange;
 }
 
 pub const resourcesDir = @import("../os/main.zig").resourcesDir;
