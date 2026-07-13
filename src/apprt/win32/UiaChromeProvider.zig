@@ -9,6 +9,7 @@ const UiaChromeProvider = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.uia_chrome_provider);
 const Model = @import("UiaChromeModel.zig");
 const c = @import("../../os/windows/c.zig").c;
 
@@ -70,6 +71,9 @@ const is_offscreen_property_id: c.PROPERTYID = 30022;
 const orientation_property_id: c.PROPERTYID = 30023;
 const provider_description_property_id: c.PROPERTYID = 30107;
 
+const structure_changed_event_id: c.EVENTID = 20002;
+const automation_property_changed_event_id: c.EVENTID = 20004;
+
 const group_control_type_id: c.LONG = 50026;
 const thumb_control_type_id: c.LONG = 50027;
 const pane_control_type_id: c.LONG = 50033;
@@ -87,6 +91,29 @@ const divider_class_name = std.unicode.utf8ToUtf16LeStringLiteral("GhosttySplitD
 const provider_description = std.unicode.utf8ToUtf16LeStringLiteral(
     "Ghostty Win32 UI Automation tab-page fragment provider",
 );
+
+/// Private posted-message identity for one provider allocation. A detached
+/// provider may leave a stale page message behind while a replacement provider
+/// is attached to the same HWND, so the queue token cannot be only a boolean.
+var next_event_turn_cookie: std.atomic.Value(usize) = .init(1);
+
+fn allocateEventTurnCookie() usize {
+    var current = next_event_turn_cookie.load(.monotonic);
+    while (true) {
+        if (current == 0 or current == std.math.maxInt(usize))
+            @panic("Win32 UIA chrome event-turn identity space exhausted");
+        if (next_event_turn_cookie.cmpxchgWeak(
+            current,
+            current + 1,
+            .monotonic,
+            .monotonic,
+        )) |observed| {
+            current = observed;
+            continue;
+        }
+        return current;
+    }
+}
 
 /// Pointer-free identity for one exact live split divider. The orientation is
 /// structural: horizontal means a left/right split (and therefore a vertical
@@ -113,6 +140,137 @@ pub const ActionCallbacks = struct {
     move_divider: *const fn (?*anyopaque, DividerActionKey, f64, f64) c.HRESULT,
 };
 
+/// UIAutomationCore's process-global listener and event entry points are kept
+/// behind this seam so event ordering, ownership, and failure behavior can be
+/// exercised without registering a desktop-wide UIA client.
+pub const EventSink = struct {
+    userdata: ?*anyopaque = null,
+    clients_are_listening: *const fn (?*anyopaque) bool = productionClientsAreListening,
+    raise_structure: *const fn (
+        ?*anyopaque,
+        *c.IRawElementProviderSimple,
+        c.StructureChangeType,
+        [*c]c.INT,
+        c.INT,
+    ) c.HRESULT = productionRaiseStructure,
+    raise_property: *const fn (
+        ?*anyopaque,
+        *c.IRawElementProviderSimple,
+        c.PROPERTYID,
+        c.VARIANT,
+        c.VARIANT,
+    ) c.HRESULT = productionRaiseProperty,
+    /// Chrome never raises custom focus/selection automation events. Keeping
+    /// this entry point injectable makes that negative contract observable.
+    raise_automation: *const fn (
+        ?*anyopaque,
+        *c.IRawElementProviderSimple,
+        c.EVENTID,
+    ) c.HRESULT = productionRaiseAutomation,
+    alloc_bstr: *const fn (?*anyopaque, []const u16) ?c.BSTR = productionAllocBstr,
+    free_bstr: *const fn (?*anyopaque, c.BSTR) void = productionFreeBstr,
+    safe_array_create: *const fn (?*anyopaque, c.VARTYPE, c.ULONG) ?*c.SAFEARRAY = safeArrayCreate,
+    safe_array_put: *const fn (?*anyopaque, *c.SAFEARRAY, *c.LONG, *anyopaque) c.HRESULT = safeArrayPut,
+    safe_array_destroy: *const fn (?*anyopaque, *c.SAFEARRAY) c.HRESULT = safeArrayDestroy,
+};
+
+/// Result of consuming one provider-owned posted event turn. A nested STA pump
+/// is allowed to consume a queued token while the outer flush is active; only
+/// the successful outer turn may schedule the still-dirty replacement.
+pub const EventTurnClaim = enum {
+    stale,
+    busy,
+    ready,
+};
+
+const EventKind = enum {
+    structure,
+    name,
+    bounds,
+    offscreen,
+    focus,
+};
+
+const EventSlot = struct {
+    count: u32 = 0,
+    epoch: u64 = 0,
+    baseline: ?*Model.Shared = null,
+
+    fn active(self: *const EventSlot) bool {
+        return self.count > 0;
+    }
+
+    fn matches(self: *const EventSlot, epoch: u64) bool {
+        return self.active() and self.epoch == epoch;
+    }
+
+    fn replaceBaseline(self: *EventSlot, snapshot: *Model.Shared) void {
+        if (self.baseline) |current| {
+            if (current.value.revision > snapshot.value.revision or
+                current == snapshot) return;
+        }
+        snapshot.addRef();
+        const previous = self.baseline;
+        self.baseline = snapshot;
+        if (previous) |value| value.release();
+    }
+
+    fn clearBaseline(self: *EventSlot) void {
+        if (self.baseline) |previous| {
+            self.baseline = null;
+            previous.release();
+        }
+    }
+};
+
+const EventSubscriptions = struct {
+    structure: EventSlot = .{},
+    name: EventSlot = .{},
+    bounds: EventSlot = .{},
+    offscreen: EventSlot = .{},
+    focus: EventSlot = .{},
+
+    fn count(self: EventSubscriptions) u64 {
+        return @as(u64, self.structure.count) + self.name.count +
+            self.bounds.count + self.offscreen.count + self.focus.count;
+    }
+
+    fn slot(self: *EventSubscriptions, kind: EventKind) *EventSlot {
+        return switch (kind) {
+            .structure => &self.structure,
+            .name => &self.name,
+            .bounds => &self.bounds,
+            .offscreen => &self.offscreen,
+            .focus => &self.focus,
+        };
+    }
+
+    fn clear(self: *EventSubscriptions) void {
+        inline for (std.meta.fields(EventSubscriptions)) |field| {
+            const slot_value = &@field(self, field.name);
+            slot_value.count = 0;
+            slot_value.epoch +%= 1;
+            slot_value.clearBaseline();
+        }
+    }
+};
+
+const EventSlotCapture = struct {
+    epoch: u64 = 0,
+    baseline: ?*Model.Shared = null,
+
+    fn init(slot: *const EventSlot) EventSlotCapture {
+        if (!slot.active()) return .{};
+        if (slot.baseline) |snapshot| snapshot.addRef();
+        return .{ .epoch = slot.epoch, .baseline = slot.baseline };
+    }
+
+    fn deinit(self: *EventSlotCapture) void {
+        if (self.baseline) |snapshot| snapshot.release();
+        self.* = undefined;
+    }
+};
+
 simple: c.IRawElementProviderSimple = .{ .lpVtbl = @constCast(&root_simple_vtable) },
 fragment: c.IRawElementProviderFragment = .{ .lpVtbl = @constCast(&root_fragment_vtable) },
 fragment_root: c.IRawElementProviderFragmentRoot = .{
@@ -129,14 +287,33 @@ alloc: Allocator,
 ui_thread_id: c.DWORD,
 hwnd: c.HWND,
 provider_id: u64,
+event_turn_cookie: usize,
 current: ?*Model.Shared,
 action_callbacks: ?ActionCallbacks,
+event_sink: EventSink = .{},
+event_subscriptions: EventSubscriptions = .{},
+exact_advice_observed: bool = false,
+fallback_baseline: ?*Model.Shared = null,
+fallback_epoch: u64 = 0,
+fallback_armed: bool = false,
+event_dirty: bool = false,
+event_turn_queued: bool = false,
+flushing_events: bool = false,
 detached: bool = false,
 
 pub fn create(
     alloc: Allocator,
     initial: *Model.Shared,
     action_callbacks: ActionCallbacks,
+) Allocator.Error!*UiaChromeProvider {
+    return createWithEventSink(alloc, initial, action_callbacks, .{});
+}
+
+pub fn createWithEventSink(
+    alloc: Allocator,
+    initial: *Model.Shared,
+    action_callbacks: ActionCallbacks,
+    event_sink: EventSink,
 ) Allocator.Error!*UiaChromeProvider {
     const self = try alloc.create(UiaChromeProvider);
     initial.addRef();
@@ -145,8 +322,10 @@ pub fn create(
         .ui_thread_id = c.GetCurrentThreadId(),
         .hwnd = hwndFromInt(initial.value.root.hwnd),
         .provider_id = initial.value.provider_id,
+        .event_turn_cookie = allocateEventTurnCookie(),
         .current = initial,
         .action_callbacks = action_callbacks,
+        .event_sink = event_sink,
     };
     return self;
 }
@@ -198,7 +377,64 @@ pub fn publish(self: *UiaChromeProvider, next: *Model.Shared) c.HRESULT {
     next.addRef();
     self.current = next;
     previous.release();
+    if (self.event_subscriptions.count() > 0 or self.fallback_armed)
+        self.event_dirty = true;
     return c.S_OK;
+}
+
+/// Publication itself never calls UIAutomationCore. The page schedules this
+/// dirty boundary onto a later window-message turn after committing its own
+/// revision, at which point `flushPublishedEvents` may enter external code.
+pub fn eventDeliveryPending(self: *const UiaChromeProvider) bool {
+    return self.isUiThread() and !self.detached and self.event_dirty and
+        (self.event_subscriptions.count() > 0 or self.fallback_armed);
+}
+
+/// Coalesce dirty chrome delivery onto one later page-window turn. The provider
+/// owns both the HWND and token, so a detached/replaced provider cannot let an
+/// old message consume a newer provider's work.
+pub fn schedulePublishedEventTurn(
+    self: *UiaChromeProvider,
+    message_id: c.UINT,
+) bool {
+    if (!self.eventDeliveryPending() or self.event_turn_queued or
+        self.hwnd == null or c.IsWindow(self.hwnd) == 0)
+    {
+        return false;
+    }
+    if (c.PostMessageW(
+        self.hwnd,
+        message_id,
+        @intCast(self.event_turn_cookie),
+        0,
+    ) == 0) {
+        log.warn("unable to schedule UIA chrome event flush error={d}", .{
+            c.GetLastError(),
+        });
+        return false;
+    }
+    self.event_turn_queued = true;
+    return true;
+}
+
+/// Claim the exact provider allocation represented by a posted message before
+/// entering the externally reentrant event sink. Busy nested dispatch consumes
+/// its token deliberately; the outer successful flush replaces it afterward.
+pub fn claimPublishedEventTurn(
+    self: *UiaChromeProvider,
+    cookie: c.WPARAM,
+) EventTurnClaim {
+    if (!self.isUiThread() or self.detached or !self.event_turn_queued or
+        cookie != self.event_turn_cookie)
+    {
+        return .stale;
+    }
+    self.event_turn_queued = false;
+    return if (self.flushing_events) .busy else .ready;
+}
+
+pub fn publishedEventTurnQueued(self: *const UiaChromeProvider) bool {
+    return self.isUiThread() and !self.detached and self.event_turn_queued;
 }
 
 /// Return a handled result only for the UIA root object id. All other object
@@ -210,7 +446,13 @@ pub fn wmGetObject(
 ) ?c.LRESULT {
     if (!self.isUiThread() or self.detached or lparam != c.UiaRootObjectId)
         return null;
-    return c.UiaReturnRawElementProvider(self.hwnd, wparam, lparam, &self.simple);
+    const hwnd = self.hwnd;
+    _ = providerAddRef(self);
+    const result = c.UiaReturnRawElementProvider(hwnd, wparam, lparam, &self.simple);
+    if (!self.detached and self.hwnd == hwnd and self.current != null)
+        self.armFallbackFromCurrent();
+    _ = providerRelease(self);
+    return result;
 }
 
 /// Clear all owner-visible state before asking UIAutomationCore to disconnect.
@@ -220,6 +462,10 @@ pub fn detach(self: *UiaChromeProvider) void {
     if (self.detached) return;
     self.detached = true;
     self.action_callbacks = null;
+    self.event_dirty = false;
+    self.event_turn_queued = false;
+    self.event_subscriptions.clear();
+    self.clearFallback();
     const hwnd = self.hwnd;
     self.hwnd = null;
     const previous = self.current;
@@ -250,9 +496,516 @@ fn destroy(self: *UiaChromeProvider) void {
     std.debug.assert(self.detached);
     std.debug.assert(self.current == null);
     std.debug.assert(self.hwnd == null);
+    std.debug.assert(self.event_subscriptions.count() == 0);
+    std.debug.assert(!self.event_turn_queued);
+    std.debug.assert(self.fallback_baseline == null);
+    std.debug.assert(!self.fallback_armed);
     const alloc = self.alloc;
     self.* = undefined;
     alloc.destroy(self);
+}
+
+fn armFallbackFromCurrent(self: *UiaChromeProvider) void {
+    if (self.detached or self.exact_advice_observed or self.fallback_armed or
+        self.event_subscriptions.count() > 0) return;
+    const snapshot = self.current orelse return;
+    snapshot.addRef();
+    self.fallback_baseline = snapshot;
+    self.fallback_epoch +%= 1;
+    self.fallback_armed = true;
+    self.event_dirty = false;
+}
+
+fn clearFallback(self: *UiaChromeProvider) void {
+    self.fallback_epoch +%= 1;
+    self.fallback_armed = false;
+    if (self.fallback_baseline) |previous| {
+        self.fallback_baseline = null;
+        previous.release();
+    }
+}
+
+fn observeExactAdvice(self: *UiaChromeProvider) void {
+    if (self.exact_advice_observed) return;
+    self.exact_advice_observed = true;
+    self.clearFallback();
+    self.event_dirty = false;
+}
+
+const EventBoundary = union(enum) {
+    fallback: u64,
+    exact: struct {
+        kind: EventKind,
+        epoch: u64,
+    },
+};
+
+const CapturedSlot = struct {
+    kind: EventKind,
+    active: bool,
+    capture: EventSlotCapture,
+
+    fn init(kind: EventKind, slot: *const EventSlot) CapturedSlot {
+        return .{
+            .kind = kind,
+            .active = slot.active(),
+            .capture = EventSlotCapture.init(slot),
+        };
+    }
+
+    fn deinit(self: *CapturedSlot) void {
+        self.capture.deinit();
+        self.* = undefined;
+    }
+};
+
+const OwnedVariant = struct {
+    value: c.VARIANT = std.mem.zeroes(c.VARIANT),
+    allocation: union(enum) {
+        none,
+        bstr: c.BSTR,
+        array: *c.SAFEARRAY,
+    } = .none,
+
+    fn deinit(self: *OwnedVariant, sink: EventSink) void {
+        switch (self.allocation) {
+            .none => {},
+            .bstr => |value| sink.free_bstr(sink.userdata, value),
+            .array => |value| _ = sink.safe_array_destroy(sink.userdata, value),
+        }
+        self.* = undefined;
+    }
+};
+
+const PreparedProperty = struct {
+    boundary: EventBoundary,
+    subject: Model.Subject,
+    sender: *c.IRawElementProviderSimple,
+    child: ?*ChromeElement,
+    property_id: c.PROPERTYID,
+    old_value: OwnedVariant,
+    new_value: OwnedVariant,
+
+    fn deinit(self: *PreparedProperty, sink: EventSink) void {
+        self.old_value.deinit(sink);
+        self.new_value.deinit(sink);
+        if (self.child) |child| _ = child.release();
+        self.* = undefined;
+    }
+};
+
+/// Deliver the newest published chrome boundary. All diffs and owned VARIANT
+/// payloads are prepared before any baseline advances or UIA callback runs.
+/// A failed preparation therefore leaves the prior boundary retryable.
+pub fn flushPublishedEvents(self: *UiaChromeProvider) c.HRESULT {
+    if (!self.isUiThread()) return rpc_e_wrong_thread;
+    if (self.detached) return uia_e_element_not_available;
+    if (!self.event_dirty or
+        (self.event_subscriptions.count() == 0 and !self.fallback_armed))
+    {
+        return c.S_FALSE;
+    }
+    if (self.flushing_events) return uia_e_invalid_operation;
+
+    // Every sink operation is externally reentrant, including listener probes
+    // and test-injected allocation hooks. Keep the detachable COM allocation
+    // alive until all captures and prepared senders have been released.
+    _ = providerAddRef(self);
+    defer _ = providerRelease(self);
+    self.flushing_events = true;
+    defer self.flushing_events = false;
+
+    return if (self.event_subscriptions.count() > 0)
+        self.flushAdvisedEvents()
+    else
+        self.flushFallbackEvents();
+}
+
+fn flushAdvisedEvents(self: *UiaChromeProvider) c.HRESULT {
+    var captures = [_]CapturedSlot{
+        CapturedSlot.init(.structure, &self.event_subscriptions.structure),
+        CapturedSlot.init(.name, &self.event_subscriptions.name),
+        CapturedSlot.init(.bounds, &self.event_subscriptions.bounds),
+        CapturedSlot.init(.offscreen, &self.event_subscriptions.offscreen),
+        CapturedSlot.init(.focus, &self.event_subscriptions.focus),
+    };
+    defer for (&captures) |*capture| capture.deinit();
+
+    for (captures) |capture| {
+        if (capture.active and capture.capture.baseline == null)
+            return uia_e_invalid_operation;
+    }
+
+    var target: ?*Model.Shared = null;
+    const current_hr = self.acquireCurrent(&target);
+    if (current_hr < 0) return current_hr;
+    defer target.?.release();
+
+    var properties: std.ArrayList(PreparedProperty) = .empty;
+    defer {
+        for (properties.items) |*property| property.deinit(self.event_sink);
+        properties.deinit(self.alloc);
+    }
+    var structure_boundary: ?EventBoundary = null;
+
+    for (captures) |capture| {
+        if (!capture.active) continue;
+        var delta = Model.diff(
+            self.alloc,
+            &capture.capture.baseline.?.value,
+            &target.?.value,
+            diffMask(capture.kind),
+        ) catch return c.E_OUTOFMEMORY;
+        defer delta.deinit();
+        const boundary: EventBoundary = .{ .exact = .{
+            .kind = capture.kind,
+            .epoch = capture.capture.epoch,
+        } };
+        if (delta.structure_changed) structure_boundary = boundary;
+        for (delta.properties) |change| {
+            const prepare_hr = self.appendPreparedProperty(
+                &properties,
+                capture.capture.baseline.?,
+                target.?,
+                change,
+                boundary,
+            );
+            if (prepare_hr < 0) return prepare_hr;
+        }
+    }
+
+    if (self.detached or self.current != target.?) return c.S_OK;
+    for (captures) |capture| {
+        if (!capture.active) continue;
+        const slot = self.event_subscriptions.slot(capture.kind);
+        if (slot.matches(capture.capture.epoch))
+            slot.replaceBaseline(target.?);
+    }
+    if (self.current == target.? and self.exactBaselinesMatch(target.?))
+        self.event_dirty = false;
+
+    if (structure_boundary) |boundary| {
+        if (self.boundaryMatches(boundary, target.?, .root)) {
+            const raise_hr = self.event_sink.raise_structure(
+                self.event_sink.userdata,
+                &self.simple,
+                c.StructureChangeType_ChildrenInvalidated,
+                null,
+                0,
+            );
+            if (raise_hr < 0) log.warn(
+                "StructureChanged raise failed hr=0x{X}",
+                .{@as(u32, @bitCast(raise_hr))},
+            );
+        }
+    }
+    self.raisePreparedProperties(target.?, properties.items);
+    return c.S_OK;
+}
+
+fn flushFallbackEvents(self: *UiaChromeProvider) c.HRESULT {
+    const epoch = self.fallback_epoch;
+    const baseline = self.fallback_baseline orelse {
+        if (self.fallbackMatches(epoch)) {
+            self.clearFallback();
+            self.event_dirty = false;
+        }
+        return c.S_FALSE;
+    };
+    baseline.addRef();
+    defer baseline.release();
+
+    const listening = self.event_sink.clients_are_listening(
+        self.event_sink.userdata,
+    );
+    if (!self.fallbackMatches(epoch)) return c.S_OK;
+    if (!listening) {
+        self.clearFallback();
+        self.event_dirty = false;
+        return c.S_FALSE;
+    }
+
+    var target: ?*Model.Shared = null;
+    const current_hr = self.acquireCurrent(&target);
+    if (current_hr < 0) return current_hr;
+    defer target.?.release();
+
+    var delta = Model.diff(
+        self.alloc,
+        &baseline.value,
+        &target.?.value,
+        Model.DiffMask.all,
+    ) catch return c.E_OUTOFMEMORY;
+    defer delta.deinit();
+
+    const boundary: EventBoundary = .{ .fallback = epoch };
+    var properties: std.ArrayList(PreparedProperty) = .empty;
+    defer {
+        for (properties.items) |*property| property.deinit(self.event_sink);
+        properties.deinit(self.alloc);
+    }
+    for (delta.properties) |change| {
+        const prepare_hr = self.appendPreparedProperty(
+            &properties,
+            baseline,
+            target.?,
+            change,
+            boundary,
+        );
+        if (prepare_hr < 0) return prepare_hr;
+    }
+
+    if (!self.boundaryMatches(boundary, target.?, .root)) return c.S_OK;
+    self.replaceFallbackBaseline(target.?);
+    self.event_dirty = false;
+
+    if (delta.structure_changed and
+        self.boundaryMatches(boundary, target.?, .root))
+    {
+        const raise_hr = self.event_sink.raise_structure(
+            self.event_sink.userdata,
+            &self.simple,
+            c.StructureChangeType_ChildrenInvalidated,
+            null,
+            0,
+        );
+        if (raise_hr < 0) log.warn(
+            "StructureChanged raise failed hr=0x{X}",
+            .{@as(u32, @bitCast(raise_hr))},
+        );
+    }
+    self.raisePreparedProperties(target.?, properties.items);
+    return c.S_OK;
+}
+
+fn appendPreparedProperty(
+    self: *UiaChromeProvider,
+    properties: *std.ArrayList(PreparedProperty),
+    old: *Model.Shared,
+    new: *Model.Shared,
+    change: Model.PropertyChange,
+    boundary: EventBoundary,
+) c.HRESULT {
+    var old_value: OwnedVariant = .{};
+    var hr = preparePropertyVariant(
+        self.event_sink,
+        &old.value,
+        change.subject,
+        change.property,
+        &old_value,
+    );
+    if (hr < 0) return hr;
+    var old_owned = true;
+    defer if (old_owned) old_value.deinit(self.event_sink);
+
+    var new_value: OwnedVariant = .{};
+    hr = preparePropertyVariant(
+        self.event_sink,
+        &new.value,
+        change.subject,
+        change.property,
+        &new_value,
+    );
+    if (hr < 0) return hr;
+    var new_owned = true;
+    defer if (new_owned) new_value.deinit(self.event_sink);
+
+    var child: ?*ChromeElement = null;
+    const sender = switch (change.subject) {
+        .root => &self.simple,
+        .node => |key| blk: {
+            if (new.value.resolve(key) == null) return c.E_UNEXPECTED;
+            child = ChromeElement.create(self.alloc, self, key) catch
+                return c.E_OUTOFMEMORY;
+            break :blk &child.?.simple;
+        },
+    };
+    var child_owned = child != null;
+    defer {
+        if (child_owned) _ = child.?.release();
+    }
+
+    properties.append(self.alloc, .{
+        .boundary = boundary,
+        .subject = change.subject,
+        .sender = sender,
+        .child = child,
+        .property_id = propertyId(change.property),
+        .old_value = old_value,
+        .new_value = new_value,
+    }) catch return c.E_OUTOFMEMORY;
+    old_owned = false;
+    new_owned = false;
+    child_owned = false;
+    return c.S_OK;
+}
+
+fn raisePreparedProperties(
+    self: *UiaChromeProvider,
+    target: *Model.Shared,
+    properties: []PreparedProperty,
+) void {
+    for (properties) |property| {
+        if (!self.boundaryMatches(
+            property.boundary,
+            target,
+            property.subject,
+        )) continue;
+        const raise_hr = self.event_sink.raise_property(
+            self.event_sink.userdata,
+            property.sender,
+            property.property_id,
+            property.old_value.value,
+            property.new_value.value,
+        );
+        if (raise_hr < 0) log.warn(
+            "property changed raise failed id={d} hr=0x{X}",
+            .{ property.property_id, @as(u32, @bitCast(raise_hr)) },
+        );
+    }
+}
+
+fn fallbackMatches(self: *const UiaChromeProvider, epoch: u64) bool {
+    return !self.detached and self.fallback_armed and
+        self.event_subscriptions.count() == 0 and
+        self.fallback_epoch == epoch;
+}
+
+fn boundaryMatches(
+    self: *UiaChromeProvider,
+    boundary: EventBoundary,
+    target: *Model.Shared,
+    subject: Model.Subject,
+) bool {
+    if (self.detached or self.current != target) return false;
+    switch (subject) {
+        .root => {},
+        .node => |key| if (target.value.resolve(key) == null) return false,
+    }
+    return switch (boundary) {
+        .fallback => |epoch| self.fallbackMatches(epoch),
+        .exact => |exact| self.event_subscriptions
+            .slot(exact.kind).matches(exact.epoch),
+    };
+}
+
+fn replaceFallbackBaseline(
+    self: *UiaChromeProvider,
+    snapshot: *Model.Shared,
+) void {
+    if (self.fallback_baseline) |current| {
+        if (current.value.revision > snapshot.value.revision or
+            current == snapshot) return;
+    }
+    snapshot.addRef();
+    const previous = self.fallback_baseline;
+    self.fallback_baseline = snapshot;
+    if (previous) |value| value.release();
+}
+
+fn exactBaselinesMatch(
+    self: *UiaChromeProvider,
+    snapshot: *Model.Shared,
+) bool {
+    if (self.event_subscriptions.count() == 0) return false;
+    inline for (std.meta.fields(EventSubscriptions)) |field| {
+        const slot = &@field(self.event_subscriptions, field.name);
+        if (slot.active() and slot.baseline != snapshot) return false;
+    }
+    return true;
+}
+
+fn diffMask(kind: EventKind) Model.DiffMask {
+    return switch (kind) {
+        .structure => .{ .structure = true },
+        .name => .{ .name = true },
+        .bounds => .{ .bounds = true },
+        .offscreen => .{ .offscreen = true },
+        .focus => .{ .focus = true },
+    };
+}
+
+fn propertyId(property: Model.Property) c.PROPERTYID {
+    return switch (property) {
+        .name => name_property_id,
+        .bounds => bounding_rectangle_property_id,
+        .offscreen => is_offscreen_property_id,
+        .focus => has_keyboard_focus_property_id,
+    };
+}
+
+fn preparePropertyVariant(
+    sink: EventSink,
+    model: *const Model,
+    subject: Model.Subject,
+    property: Model.Property,
+    output: *OwnedVariant,
+) c.HRESULT {
+    output.* = .{};
+    const node: ?*const Model.Node = switch (subject) {
+        .root => null,
+        .node => |key| if (model.resolve(key)) |index|
+            &model.nodes[index]
+        else
+            return c.E_UNEXPECTED,
+    };
+    switch (property) {
+        .name => {
+            const value: []const u16 = switch (subject) {
+                .root => model.root.name,
+                .node => node.?.name,
+            };
+            const allocated = sink.alloc_bstr(sink.userdata, value) orelse
+                return c.E_OUTOFMEMORY;
+            output.value.unnamed_0.unnamed_0.vt = c.VT_BSTR;
+            output.value.unnamed_0.unnamed_0.unnamed_0.bstrVal = allocated;
+            output.allocation = .{ .bstr = allocated };
+        },
+        .bounds => {
+            const rect = switch (subject) {
+                .root => model.root.bounds,
+                .node => node.?.bounds,
+            };
+            const array = sink.safe_array_create(
+                sink.userdata,
+                c.VT_R8,
+                4,
+            ) orelse return c.E_OUTOFMEMORY;
+            var transferred = false;
+            defer {
+                if (!transferred)
+                    _ = sink.safe_array_destroy(sink.userdata, array);
+            }
+            const values = [_]f64{ rect.x, rect.y, rect.width, rect.height };
+            for (values, 0..) |component, i| {
+                var index: c.LONG = @intCast(i);
+                var value = component;
+                const put_hr = sink.safe_array_put(
+                    sink.userdata,
+                    array,
+                    &index,
+                    @ptrCast(&value),
+                );
+                if (put_hr < 0) return put_hr;
+            }
+            output.value.unnamed_0.unnamed_0.vt = @intCast(c.VT_ARRAY | c.VT_R8);
+            output.value.unnamed_0.unnamed_0.unnamed_0.parray = array;
+            output.allocation = .{ .array = array };
+            transferred = true;
+        },
+        .offscreen => {
+            const value = switch (subject) {
+                .root => model.root.offscreen,
+                .node => node.?.offscreen,
+            };
+            _ = setBoolResult(&output.value, value);
+        },
+        .focus => {
+            if (node == null or node.?.kind != .pane) return c.E_UNEXPECTED;
+            _ = setBoolResult(&output.value, node.?.target.pane.focused);
+        },
+    }
+    return c.S_OK;
 }
 
 fn providerAddRef(self: *UiaChromeProvider) c.ULONG {
@@ -1120,26 +1873,151 @@ fn hwndOverrideGetOverrideProviderForHwnd(
 
 fn adviseEventAdded(
     this: [*c]c.IRawElementProviderAdviseEvents,
-    _: c.EVENTID,
-    _: [*c]c.SAFEARRAY,
+    event_id: c.EVENTID,
+    property_ids: [*c]c.SAFEARRAY,
 ) callconv(.c) c.HRESULT {
+    const self = fromAdviseEvents(this);
     var shared: ?*Model.Shared = null;
-    const hr = fromAdviseEvents(this).acquireCurrent(&shared);
+    const hr = self.acquireCurrent(&shared);
     if (hr < 0) return hr;
-    shared.?.release();
-    // WUIAC-7 adds exact listener bookkeeping and event publication.
+    defer shared.?.release();
+    self.observeExactAdvice();
+
+    var additions: AdviceCounts = .{};
+    const parse_hr = adviceCounts(event_id, property_ids, &additions);
+    if (parse_hr < 0) return parse_hr;
+    // Once UIAutomationCore calls the exact advice interface it owns event
+    // discovery for this provider allocation, even when this particular event
+    // is native-owned or outside our mapped chrome set. Never fall back to a
+    // process-global listener probe after exact advice has been observed.
+    if (additions.total() == 0) return c.S_OK;
+
+    inline for (std.meta.fields(AdviceCounts)) |field| {
+        const amount = @field(additions, field.name);
+        const slot = self.event_subscriptions.slot(
+            @field(EventKind, field.name),
+        );
+        if (amount > std.math.maxInt(u32) - slot.count)
+            return c.E_UNEXPECTED;
+    }
+
+    const first_exact = self.event_subscriptions.count() == 0;
+    if (first_exact) {
+        self.clearFallback();
+        self.event_dirty = false;
+    }
+    inline for (std.meta.fields(AdviceCounts)) |field| {
+        const amount = @field(additions, field.name);
+        if (amount != 0) {
+            const slot = self.event_subscriptions.slot(
+                @field(EventKind, field.name),
+            );
+            if (!slot.active()) {
+                slot.epoch +%= 1;
+                slot.replaceBaseline(shared.?);
+            }
+            slot.count += amount;
+        }
+    }
     return c.S_OK;
 }
 
 fn adviseEventRemoved(
     this: [*c]c.IRawElementProviderAdviseEvents,
-    _: c.EVENTID,
-    _: [*c]c.SAFEARRAY,
+    event_id: c.EVENTID,
+    property_ids: [*c]c.SAFEARRAY,
 ) callconv(.c) c.HRESULT {
+    const self = fromAdviseEvents(this);
     var shared: ?*Model.Shared = null;
-    const hr = fromAdviseEvents(this).acquireCurrent(&shared);
+    const hr = self.acquireCurrent(&shared);
     if (hr < 0) return hr;
-    shared.?.release();
+    defer shared.?.release();
+    self.observeExactAdvice();
+
+    var removals: AdviceCounts = .{};
+    const parse_hr = adviceCounts(event_id, property_ids, &removals);
+    if (parse_hr < 0) return parse_hr;
+    inline for (std.meta.fields(AdviceCounts)) |field| {
+        const amount = @field(removals, field.name);
+        if (amount != 0) {
+            const slot = self.event_subscriptions.slot(
+                @field(EventKind, field.name),
+            );
+            slot.count -|= amount;
+            if (!slot.active() and slot.baseline != null) {
+                slot.epoch +%= 1;
+                slot.clearBaseline();
+            }
+        }
+    }
+    if (self.event_subscriptions.count() == 0) self.event_dirty = false;
+    return c.S_OK;
+}
+
+const AdviceCounts = struct {
+    structure: u32 = 0,
+    name: u32 = 0,
+    bounds: u32 = 0,
+    offscreen: u32 = 0,
+    focus: u32 = 0,
+
+    fn total(self: AdviceCounts) u64 {
+        return @as(u64, self.structure) + self.name + self.bounds +
+            self.offscreen + self.focus;
+    }
+
+    fn increment(self: *AdviceCounts, kind: EventKind) c.HRESULT {
+        // A property SAFEARRAY describes one handler registration. Duplicate
+        // IDs in that borrowed array must not inflate its AddRef-like count.
+        switch (kind) {
+            .structure => self.structure = 1,
+            .name => self.name = 1,
+            .bounds => self.bounds = 1,
+            .offscreen => self.offscreen = 1,
+            .focus => self.focus = 1,
+        }
+        return c.S_OK;
+    }
+};
+
+fn adviceCounts(
+    event_id: c.EVENTID,
+    property_ids: [*c]c.SAFEARRAY,
+    output: *AdviceCounts,
+) c.HRESULT {
+    output.* = .{};
+    if (event_id == structure_changed_event_id)
+        return output.increment(.structure);
+    if (event_id != automation_property_changed_event_id or
+        property_ids == null) return c.S_OK;
+
+    var lower: c.LONG = 0;
+    var upper: c.LONG = 0;
+    var hr = c.SafeArrayGetLBound(property_ids, 1, &lower);
+    if (hr < 0) return hr;
+    hr = c.SafeArrayGetUBound(property_ids, 1, &upper);
+    if (hr < 0) return hr;
+    if (upper < lower) return c.S_OK;
+
+    var index = lower;
+    while (true) {
+        var property_id: c.PROPERTYID = 0;
+        hr = c.SafeArrayGetElement(property_ids, &index, &property_id);
+        if (hr < 0) return hr;
+        const kind: ?EventKind = switch (property_id) {
+            name_property_id => .name,
+            bounding_rectangle_property_id => .bounds,
+            is_offscreen_property_id => .offscreen,
+            has_keyboard_focus_property_id => .focus,
+            else => null,
+        };
+        if (kind) |value| {
+            hr = output.increment(value);
+            if (hr < 0) return hr;
+        }
+        if (index == upper) break;
+        index += 1;
+    }
     return c.S_OK;
 }
 
@@ -1183,6 +2061,59 @@ const SafeArrayOps = struct {
     put: *const fn (?*anyopaque, *c.SAFEARRAY, *c.LONG, *anyopaque) c.HRESULT = safeArrayPut,
     destroy: *const fn (?*anyopaque, *c.SAFEARRAY) c.HRESULT = safeArrayDestroy,
 };
+
+fn productionClientsAreListening(_: ?*anyopaque) bool {
+    return c.UiaClientsAreListening() != 0;
+}
+
+fn productionRaiseStructure(
+    _: ?*anyopaque,
+    provider: *c.IRawElementProviderSimple,
+    change_type: c.StructureChangeType,
+    runtime_id: [*c]c.INT,
+    runtime_id_len: c.INT,
+) c.HRESULT {
+    return c.UiaRaiseStructureChangedEvent(
+        provider,
+        change_type,
+        runtime_id,
+        runtime_id_len,
+    );
+}
+
+fn productionRaiseProperty(
+    _: ?*anyopaque,
+    provider: *c.IRawElementProviderSimple,
+    property_id: c.PROPERTYID,
+    old_value: c.VARIANT,
+    new_value: c.VARIANT,
+) c.HRESULT {
+    return c.UiaRaiseAutomationPropertyChangedEvent(
+        provider,
+        property_id,
+        old_value,
+        new_value,
+    );
+}
+
+fn productionRaiseAutomation(
+    _: ?*anyopaque,
+    provider: *c.IRawElementProviderSimple,
+    event_id: c.EVENTID,
+) c.HRESULT {
+    return c.UiaRaiseAutomationEvent(provider, event_id);
+}
+
+fn productionAllocBstr(_: ?*anyopaque, value: []const u16) ?c.BSTR {
+    return c.SysAllocStringLen(
+        if (value.len == 0) null else value.ptr,
+        @intCast(value.len),
+    );
+}
+
+fn productionFreeBstr(_: ?*anyopaque, value: c.BSTR) void {
+    c.SysFreeString(value);
+}
 
 fn safeArrayCreate(_: ?*anyopaque, element_type: c.VARTYPE, count: c.ULONG) ?*c.SAFEARRAY {
     return c.SafeArrayCreateVector(element_type, 0, count);
@@ -1439,6 +2370,7 @@ const UiaTextSnapshot = @import("UiaTextSnapshot.zig");
 const AutomationClient = UiaTestFixtures.AutomationClient;
 const ComApartment = UiaTestFixtures.ComApartment;
 const HiddenWindow = UiaTestFixtures.HiddenWindow;
+const PendingQuit = UiaTestFixtures.PendingQuit;
 const native = @import("native.zig");
 
 const HiddenChildWindow = struct {
@@ -1755,6 +2687,88 @@ fn testSinglePaneShared(
         },
         .nodes = &source_nodes,
         .root_node = 0,
+    });
+}
+
+const EventFocus = enum { none, first, second };
+
+const EventSnapshotOptions = struct {
+    revision: u64,
+    structure_generation: u64 = 1,
+    root_name: []const u16 = std.unicode.utf8ToUtf16LeStringLiteral("Event root old"),
+    first_name: []const u16 = std.unicode.utf8ToUtf16LeStringLiteral("Event pane one old"),
+    second_name: []const u16 = std.unicode.utf8ToUtf16LeStringLiteral("Event pane two old"),
+    root_bounds: Model.Rect = .{ .x = -500, .y = -300, .width = 400, .height = 200 },
+    first_bounds: Model.Rect = .{ .x = -480, .y = -280, .width = 178, .height = 160 },
+    second_bounds: Model.Rect = .{ .x = -298, .y = -280, .width = 178, .height = 160 },
+    root_offscreen: bool = false,
+    first_offscreen: bool = false,
+    second_offscreen: bool = false,
+    focus: EventFocus = .first,
+};
+
+fn testEventShared(
+    alloc: Allocator,
+    root_hwnd: c.HWND,
+    first_host: c.HWND,
+    second_host: c.HWND,
+    options: EventSnapshotOptions,
+) !*Model.Shared {
+    const first_focused = options.focus == .first;
+    const second_focused = options.focus == .second;
+    const group_id = options.structure_generation * 100 + 31;
+    const divider_id = options.structure_generation * 100 + 32;
+    const source_nodes = [_]Model.SourceNode{
+        .{ .pane = .{
+            .pane_id = 101,
+            .name = options.first_name,
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral("event-pane-101"),
+            .host_hwnd = @intFromPtr(first_host),
+            .bounds = options.first_bounds,
+            .offscreen = options.first_offscreen,
+            .active = first_focused,
+            .focused = first_focused,
+        } },
+        .{ .pane = .{
+            .pane_id = 202,
+            .name = options.second_name,
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral("event-pane-202"),
+            .host_hwnd = @intFromPtr(second_host),
+            .bounds = options.second_bounds,
+            .offscreen = options.second_offscreen,
+            .active = second_focused,
+            .focused = second_focused,
+        } },
+        .{ .split = .{
+            .group_id = group_id,
+            .divider_id = divider_id,
+            .handle_index = 11,
+            .orientation = .horizontal,
+            .left = 0,
+            .right = 1,
+            .group_name = std.unicode.utf8ToUtf16LeStringLiteral("Event split group"),
+            .group_automation_id = std.unicode.utf8ToUtf16LeStringLiteral("event-split-group"),
+            .divider_name = std.unicode.utf8ToUtf16LeStringLiteral("Event split divider"),
+            .divider_automation_id = std.unicode.utf8ToUtf16LeStringLiteral("event-split-divider"),
+            .bounds = .{ .x = -480, .y = -280, .width = 360, .height = 160 },
+            .divider_bounds = .{ .x = -302, .y = -280, .width = 4, .height = 160 },
+            .containing_bounds = .{ .x = -480, .y = -280, .width = 360, .height = 160 },
+            .divider_thickness = 4,
+        } },
+    };
+    return Model.Shared.create(alloc, .{
+        .provider_id = 0x1122334455667788,
+        .revision = options.revision,
+        .structure_generation = options.structure_generation,
+        .root = .{
+            .name = options.root_name,
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral("event-tab-page"),
+            .hwnd = @intFromPtr(root_hwnd),
+            .bounds = options.root_bounds,
+            .offscreen = options.root_offscreen,
+        },
+        .nodes = &source_nodes,
+        .root_node = 2,
     });
 }
 
@@ -2333,6 +3347,1586 @@ fn expectRectVariant(value: *const c.VARIANT, expected: Model.Rect) !void {
         try std.testing.expectEqual(c.S_OK, c.SafeArrayGetElement(array, &index, &actual));
         try std.testing.expectEqual(expected_value, actual);
     }
+}
+
+const RecordedVariant = struct {
+    valid: bool = true,
+    variant_type: c.VARTYPE = c.VT_EMPTY,
+    boolean: bool = false,
+    rect: [4]f64 = .{ 0, 0, 0, 0 },
+    text: [96]u16 = @splat(0),
+    text_len: usize = 0,
+
+    fn capture(value: c.VARIANT) RecordedVariant {
+        var result: RecordedVariant = .{
+            .variant_type = value.unnamed_0.unnamed_0.vt,
+        };
+        switch (value.unnamed_0.unnamed_0.vt) {
+            c.VT_BSTR => {
+                const bstr = value.unnamed_0.unnamed_0.unnamed_0.bstrVal;
+                if (bstr == null) {
+                    result.valid = false;
+                    return result;
+                }
+                const units = bstr[0..c.SysStringLen(bstr)];
+                result.text_len = @min(units.len, result.text.len);
+                @memcpy(
+                    result.text[0..result.text_len],
+                    units[0..result.text_len],
+                );
+            },
+            c.VT_BOOL => result.boolean =
+                value.unnamed_0.unnamed_0.unnamed_0.boolVal == c.VARIANT_TRUE,
+            c.VT_ARRAY | c.VT_R8 => {
+                const array = value.unnamed_0.unnamed_0.unnamed_0.parray;
+                if (array == null) {
+                    result.valid = false;
+                    return result;
+                }
+                for (&result.rect, 0..) |*component, i| {
+                    var index: c.LONG = @intCast(i);
+                    if (c.SafeArrayGetElement(array, &index, component) < 0) {
+                        result.valid = false;
+                        return result;
+                    }
+                }
+            },
+            else => result.valid = false,
+        }
+        return result;
+    }
+};
+
+const FakeChromeEvent = struct {
+    kind: enum { structure, property },
+    property_id: c.PROPERTYID = 0,
+    structure_type: c.StructureChangeType = c.StructureChangeType_ChildAdded,
+    sender_query_hr: c.HRESULT = c.E_UNEXPECTED,
+    sender_id: [96]u16 = @splat(0),
+    sender_id_len: usize = 0,
+    old_value: RecordedVariant = .{},
+    new_value: RecordedVariant = .{},
+};
+
+const FakeChromeEventSink = struct {
+    provider: ?*UiaChromeProvider = null,
+    listening: bool = true,
+    detach_on_listen: bool = false,
+    detach_on_raise: bool = false,
+    publish_on_raise: ?*Model.Shared = null,
+    reenter_flush: bool = false,
+    churn_property_advice_on_raise: ?*c.SAFEARRAY = null,
+    listener_calls: usize = 0,
+    structure_calls: usize = 0,
+    property_calls: usize = 0,
+    automation_calls: usize = 0,
+    bstr_allocations: usize = 0,
+    bstr_frees: usize = 0,
+    array_create_attempts: usize = 0,
+    array_creations: usize = 0,
+    array_destroys: usize = 0,
+    array_puts: usize = 0,
+    fail_bstr_at: ?usize = null,
+    fail_array_at: ?usize = null,
+    fail_put_at: ?usize = null,
+    fail_raise_at: ?usize = null,
+    raise_attempts: usize = 0,
+    publish_hr: c.HRESULT = c.S_OK,
+    reentrant_flush_hr: c.HRESULT = c.S_OK,
+    churn_remove_hr: c.HRESULT = c.S_OK,
+    churn_add_hr: c.HRESULT = c.S_OK,
+    overflowed: bool = false,
+    events: [48]FakeChromeEvent = undefined,
+    event_count: usize = 0,
+
+    fn eventSink(self: *FakeChromeEventSink) EventSink {
+        return .{
+            .userdata = self,
+            .clients_are_listening = clientsAreListening,
+            .raise_structure = raiseStructure,
+            .raise_property = raiseProperty,
+            .raise_automation = raiseAutomation,
+            .alloc_bstr = allocBstr,
+            .free_bstr = freeBstr,
+            .safe_array_create = createArray,
+            .safe_array_put = putArray,
+            .safe_array_destroy = destroyArray,
+        };
+    }
+
+    fn clientsAreListening(userdata: ?*anyopaque) bool {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.listener_calls += 1;
+        if (self.detach_on_listen) self.provider.?.detach();
+        return self.listening;
+    }
+
+    fn raiseStructure(
+        userdata: ?*anyopaque,
+        sender: *c.IRawElementProviderSimple,
+        change_type: c.StructureChangeType,
+        runtime_id: [*c]c.INT,
+        runtime_id_len: c.INT,
+    ) c.HRESULT {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.structure_calls += 1;
+        const raise_index = self.raise_attempts;
+        self.raise_attempts += 1;
+        if (runtime_id != null or runtime_id_len != 0) self.overflowed = true;
+        var event: FakeChromeEvent = .{
+            .kind = .structure,
+            .structure_type = change_type,
+        };
+        captureSender(sender, &event);
+        self.append(event);
+        self.onRaise();
+        return if (self.fail_raise_at == raise_index) c.E_FAIL else c.S_OK;
+    }
+
+    fn raiseProperty(
+        userdata: ?*anyopaque,
+        sender: *c.IRawElementProviderSimple,
+        property_id: c.PROPERTYID,
+        old_value: c.VARIANT,
+        new_value: c.VARIANT,
+    ) c.HRESULT {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.property_calls += 1;
+        const raise_index = self.raise_attempts;
+        self.raise_attempts += 1;
+        var event: FakeChromeEvent = .{
+            .kind = .property,
+            .property_id = property_id,
+            .old_value = RecordedVariant.capture(old_value),
+            .new_value = RecordedVariant.capture(new_value),
+        };
+        captureSender(sender, &event);
+        self.append(event);
+        self.onRaise();
+        return if (self.fail_raise_at == raise_index) c.E_FAIL else c.S_OK;
+    }
+
+    fn raiseAutomation(
+        userdata: ?*anyopaque,
+        _: *c.IRawElementProviderSimple,
+        _: c.EVENTID,
+    ) c.HRESULT {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.automation_calls += 1;
+        return c.S_OK;
+    }
+
+    fn allocBstr(userdata: ?*anyopaque, value: []const u16) ?c.BSTR {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        const index = self.bstr_allocations;
+        self.bstr_allocations += 1;
+        if (self.fail_bstr_at == index) return null;
+        return c.SysAllocStringLen(
+            if (value.len == 0) null else value.ptr,
+            @intCast(value.len),
+        );
+    }
+
+    fn freeBstr(userdata: ?*anyopaque, value: c.BSTR) void {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.bstr_frees += 1;
+        c.SysFreeString(value);
+    }
+
+    fn createArray(
+        userdata: ?*anyopaque,
+        element_type: c.VARTYPE,
+        count: c.ULONG,
+    ) ?*c.SAFEARRAY {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        const index = self.array_create_attempts;
+        self.array_create_attempts += 1;
+        if (self.fail_array_at == index) return null;
+        self.array_creations += 1;
+        return c.SafeArrayCreateVector(element_type, 0, count);
+    }
+
+    fn putArray(
+        userdata: ?*anyopaque,
+        array: *c.SAFEARRAY,
+        index: *c.LONG,
+        value: *anyopaque,
+    ) c.HRESULT {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        const call_index = self.array_puts;
+        self.array_puts += 1;
+        if (self.fail_put_at == call_index) return c.E_FAIL;
+        return c.SafeArrayPutElement(array, index, value);
+    }
+
+    fn destroyArray(userdata: ?*anyopaque, array: *c.SAFEARRAY) c.HRESULT {
+        const self: *FakeChromeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.array_destroys += 1;
+        return c.SafeArrayDestroy(array);
+    }
+
+    fn captureSender(
+        sender: *c.IRawElementProviderSimple,
+        event: *FakeChromeEvent,
+    ) void {
+        var value: c.VARIANT = std.mem.zeroes(c.VARIANT);
+        event.sender_query_hr = call(sender, "GetPropertyValue", .{
+            automation_id_property_id,
+            &value,
+        });
+        defer _ = c.VariantClear(&value);
+        if (event.sender_query_hr < 0 or
+            value.unnamed_0.unnamed_0.vt != c.VT_BSTR) return;
+        const bstr = value.unnamed_0.unnamed_0.unnamed_0.bstrVal;
+        if (bstr == null) return;
+        const units = bstr[0..c.SysStringLen(bstr)];
+        event.sender_id_len = @min(units.len, event.sender_id.len);
+        @memcpy(
+            event.sender_id[0..event.sender_id_len],
+            units[0..event.sender_id_len],
+        );
+    }
+
+    fn append(self: *FakeChromeEventSink, event: FakeChromeEvent) void {
+        if (self.event_count >= self.events.len) {
+            self.overflowed = true;
+            return;
+        }
+        self.events[self.event_count] = event;
+        self.event_count += 1;
+    }
+
+    fn onRaise(self: *FakeChromeEventSink) void {
+        if (self.churn_property_advice_on_raise) |ids| {
+            self.churn_property_advice_on_raise = null;
+            const advise = self.provider.?.adviseEventsProvider();
+            self.churn_remove_hr = call(advise, "AdviseEventRemoved", .{
+                automation_property_changed_event_id,
+                ids,
+            });
+            self.churn_add_hr = call(advise, "AdviseEventAdded", .{
+                automation_property_changed_event_id,
+                ids,
+            });
+        }
+        if (self.publish_on_raise) |next| {
+            self.publish_on_raise = null;
+            self.publish_hr = self.provider.?.publish(next);
+        }
+        if (self.reenter_flush) {
+            self.reenter_flush = false;
+            self.reentrant_flush_hr = self.provider.?.flushPublishedEvents();
+        }
+        if (self.detach_on_raise) {
+            self.detach_on_raise = false;
+            self.provider.?.detach();
+        }
+    }
+};
+
+fn propertyIdSafeArray(ids: []const c.PROPERTYID) !*c.SAFEARRAY {
+    const array = c.SafeArrayCreateVector(c.VT_I4, 0, @intCast(ids.len)) orelse
+        return error.OutOfMemory;
+    errdefer _ = c.SafeArrayDestroy(array);
+    for (ids, 0..) |property_id, i| {
+        var index: c.LONG = @intCast(i);
+        var value = property_id;
+        const hr = c.SafeArrayPutElement(array, &index, &value);
+        if (hr < 0) return error.SafeArrayPutFailed;
+    }
+    return array;
+}
+
+fn expectEventSender(event: FakeChromeEvent, expected: []const u16) !void {
+    try std.testing.expectEqual(c.S_OK, event.sender_query_hr);
+    try std.testing.expectEqualSlices(
+        u16,
+        expected,
+        event.sender_id[0..event.sender_id_len],
+    );
+}
+
+fn expectRecordedText(value: RecordedVariant, expected: []const u16) !void {
+    try std.testing.expect(value.valid);
+    try std.testing.expectEqual(@as(c.VARTYPE, c.VT_BSTR), value.variant_type);
+    try std.testing.expectEqualSlices(u16, expected, value.text[0..value.text_len]);
+}
+
+const NativeChromeEventRecord = struct {
+    property_count: std.atomic.Value(u32) = .init(0),
+    structure_count: std.atomic.Value(u32) = .init(0),
+    property_id: std.atomic.Value(c.PROPERTYID) = .init(0),
+    property_type: std.atomic.Value(c.VARTYPE) = .init(c.VT_EMPTY),
+    structure_type: std.atomic.Value(c.INT) = .init(-1),
+    invalid: std.atomic.Value(bool) = .init(false),
+
+    fn complete(self: *const NativeChromeEventRecord) bool {
+        return self.property_count.load(.acquire) >= 1 and
+            self.structure_count.load(.acquire) >= 1;
+    }
+};
+
+const NativeChromePropertyHandler = struct {
+    interface: c.IUIAutomationPropertyChangedEventHandler = .{
+        .lpVtbl = @constCast(&native_chrome_property_handler_vtable),
+    },
+    ref_count: std.atomic.Value(c.ULONG) = .init(1),
+    record: *NativeChromeEventRecord,
+
+    fn fromInterface(
+        this: [*c]c.IUIAutomationPropertyChangedEventHandler,
+    ) *NativeChromePropertyHandler {
+        return @fieldParentPtr(
+            "interface",
+            @as(*c.IUIAutomationPropertyChangedEventHandler, @ptrCast(this)),
+        );
+    }
+
+    fn queryInterface(
+        this: [*c]c.IUIAutomationPropertyChangedEventHandler,
+        riid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (riid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!guidEqual(riid, &iid_unknown) and
+            !guidEqual(riid, &c.IID_IUIAutomationPropertyChangedEventHandler))
+        {
+            return c.E_NOINTERFACE;
+        }
+        output[0] = @ptrCast(this);
+        _ = NativeChromePropertyHandler.addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(
+        this: [*c]c.IUIAutomationPropertyChangedEventHandler,
+    ) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        return self.ref_count.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(
+        this: [*c]c.IUIAutomationPropertyChangedEventHandler,
+    ) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous == 1) _ = self.ref_count.load(.acquire);
+        return previous - 1;
+    }
+
+    fn handle(
+        this: [*c]c.IUIAutomationPropertyChangedEventHandler,
+        sender: [*c]c.IUIAutomationElement,
+        property_id: c.PROPERTYID,
+        new_value: c.VARIANT,
+    ) callconv(.c) c.HRESULT {
+        const record = fromInterface(this).record;
+        if (sender == null) record.invalid.store(true, .release);
+        record.property_id.store(property_id, .release);
+        record.property_type.store(new_value.unnamed_0.unnamed_0.vt, .release);
+        _ = record.property_count.fetchAdd(1, .release);
+        return c.S_OK;
+    }
+};
+
+const NativeChromeStructureHandler = struct {
+    interface: c.IUIAutomationStructureChangedEventHandler = .{
+        .lpVtbl = @constCast(&native_chrome_structure_handler_vtable),
+    },
+    ref_count: std.atomic.Value(c.ULONG) = .init(1),
+    record: *NativeChromeEventRecord,
+
+    fn fromInterface(
+        this: [*c]c.IUIAutomationStructureChangedEventHandler,
+    ) *NativeChromeStructureHandler {
+        return @fieldParentPtr(
+            "interface",
+            @as(*c.IUIAutomationStructureChangedEventHandler, @ptrCast(this)),
+        );
+    }
+
+    fn queryInterface(
+        this: [*c]c.IUIAutomationStructureChangedEventHandler,
+        riid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (riid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!guidEqual(riid, &iid_unknown) and
+            !guidEqual(riid, &c.IID_IUIAutomationStructureChangedEventHandler))
+        {
+            return c.E_NOINTERFACE;
+        }
+        output[0] = @ptrCast(this);
+        _ = NativeChromeStructureHandler.addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(
+        this: [*c]c.IUIAutomationStructureChangedEventHandler,
+    ) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        return self.ref_count.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(
+        this: [*c]c.IUIAutomationStructureChangedEventHandler,
+    ) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous == 1) _ = self.ref_count.load(.acquire);
+        return previous - 1;
+    }
+
+    fn handle(
+        this: [*c]c.IUIAutomationStructureChangedEventHandler,
+        sender: [*c]c.IUIAutomationElement,
+        change_type: c.StructureChangeType,
+        _: [*c]c.SAFEARRAY,
+    ) callconv(.c) c.HRESULT {
+        const record = fromInterface(this).record;
+        if (sender == null) record.invalid.store(true, .release);
+        record.structure_type.store(change_type, .release);
+        _ = record.structure_count.fetchAdd(1, .release);
+        return c.S_OK;
+    }
+};
+
+const native_chrome_property_handler_vtable: c.IUIAutomationPropertyChangedEventHandlerVtbl = .{
+    .QueryInterface = NativeChromePropertyHandler.queryInterface,
+    .AddRef = NativeChromePropertyHandler.addRef,
+    .Release = NativeChromePropertyHandler.release,
+    .HandlePropertyChangedEvent = NativeChromePropertyHandler.handle,
+};
+
+const native_chrome_structure_handler_vtable: c.IUIAutomationStructureChangedEventHandlerVtbl = .{
+    .QueryInterface = NativeChromeStructureHandler.queryInterface,
+    .AddRef = NativeChromeStructureHandler.addRef,
+    .Release = NativeChromeStructureHandler.release,
+    .HandleStructureChangedEvent = NativeChromeStructureHandler.handle,
+};
+
+fn waitForNativeChromeMessages(timeout_ms: c.DWORD) void {
+    _ = c.MsgWaitForMultipleObjectsEx(
+        0,
+        null,
+        timeout_ms,
+        c.QS_ALLINPUT,
+        c.MWMO_INPUTAVAILABLE,
+    );
+}
+
+fn pumpNativeChromeEvents(
+    record: *const NativeChromeEventRecord,
+    pending_quit: *?c.INT,
+    timeout_ms: c.DWORD,
+) bool {
+    const deadline = c.GetTickCount64() + timeout_ms;
+    while (true) {
+        if (record.complete()) return c.GetTickCount64() <= deadline;
+        if (!UiaTestFixtures.pumpMessageBatch(deadline, pending_quit))
+            return false;
+        if (record.complete()) return c.GetTickCount64() <= deadline;
+        const now = c.GetTickCount64();
+        if (now > deadline) return false;
+        waitForNativeChromeMessages(@intCast(@min(deadline - now, 50)));
+    }
+}
+
+fn quiesceNativeChromeEvents(
+    record: *const NativeChromeEventRecord,
+    property_handler: *const NativeChromePropertyHandler,
+    structure_handler: *const NativeChromeStructureHandler,
+    property_target_refs: c.ULONG,
+    structure_target_refs: c.ULONG,
+    pending_quit: *?c.INT,
+    timeout_ms: c.DWORD,
+) bool {
+    const quiet_interval_ms: u64 = 100;
+    const deadline = c.GetTickCount64() + timeout_ms;
+    var last_property = record.property_count.load(.acquire);
+    var last_structure = record.structure_count.load(.acquire);
+    var quiet_since: ?u64 = null;
+    while (true) {
+        if (!UiaTestFixtures.pumpMessageBatch(deadline, pending_quit))
+            return false;
+        const now = c.GetTickCount64();
+        if (now > deadline) return false;
+        const property_count = record.property_count.load(.acquire);
+        const structure_count = record.structure_count.load(.acquire);
+        const released =
+            property_handler.ref_count.load(.acquire) == property_target_refs and
+            structure_handler.ref_count.load(.acquire) == structure_target_refs;
+        if (property_count != last_property or structure_count != last_structure) {
+            last_property = property_count;
+            last_structure = structure_count;
+            quiet_since = if (released) now else null;
+        } else if (released) {
+            const stable_since = quiet_since orelse blk: {
+                quiet_since = now;
+                break :blk now;
+            };
+            if (now - stable_since >= quiet_interval_ms) return true;
+        } else {
+            quiet_since = null;
+        }
+        const quiet_remaining = if (quiet_since) |stable_since|
+            quiet_interval_ms -| (now - stable_since)
+        else
+            quiet_interval_ms;
+        waitForNativeChromeMessages(@intCast(@min(
+            @min(deadline - now, quiet_remaining),
+            50,
+        )));
+    }
+}
+
+test "UIA chrome event advice tracks exact masks and deduplicates property ids" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    var sink: FakeChromeEventSink = .{ .listening = false };
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+
+    provider.armFallbackFromCurrent();
+    try testing.expect(provider.fallback_armed);
+    const ids = try propertyIdSafeArray(&.{
+        name_property_id,
+        name_property_id,
+        bounding_rectangle_property_id,
+        39999,
+    });
+    defer _ = c.SafeArrayDestroy(ids);
+    const advise = provider.adviseEventsProvider();
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expect(!provider.fallback_armed);
+    try testing.expectEqual(@as(u32, 1), provider.event_subscriptions.name.count);
+    try testing.expectEqual(@as(u32, 1), provider.event_subscriptions.bounds.count);
+    try testing.expect(provider.event_subscriptions.name.baseline == initial);
+    try testing.expect(provider.event_subscriptions.bounds.baseline == initial);
+
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(@as(u32, 2), provider.event_subscriptions.name.count);
+    try testing.expectEqual(@as(u32, 2), provider.event_subscriptions.bounds.count);
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventAdded", .{
+        structure_changed_event_id,
+        null,
+    }));
+    try testing.expectEqual(@as(u32, 1), provider.event_subscriptions.structure.count);
+
+    // Native focus owns AutomationFocusChanged. Chrome advice deliberately
+    // accepts only the exact HasKeyboardFocus property subscription.
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventAdded", .{
+        @as(c.EVENTID, 20005),
+        ids,
+    }));
+    try testing.expectEqual(@as(u64, 5), provider.event_subscriptions.count());
+
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventRemoved", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(@as(u32, 1), provider.event_subscriptions.name.count);
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventRemoved", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expect(provider.event_subscriptions.name.baseline == null);
+    try testing.expect(provider.event_subscriptions.bounds.baseline == null);
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventRemoved", .{
+        structure_changed_event_id,
+        null,
+    }));
+    try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
+
+    // Extra removals are idempotent and cannot underflow an AddRef-like slot.
+    try testing.expectEqual(c.S_OK, call(advise, "AdviseEventRemoved", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
+    provider.event_subscriptions.name.replaceBaseline(initial);
+    provider.event_subscriptions.name.count = std.math.maxInt(u32);
+    try testing.expectEqual(c.E_UNEXPECTED, call(advise, "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(
+        std.math.maxInt(u32),
+        provider.event_subscriptions.name.count,
+    );
+    try testing.expectEqual(@as(u32, 0), provider.event_subscriptions.bounds.count);
+    provider.event_subscriptions.name.count = 0;
+    provider.event_subscriptions.name.clearBaseline();
+    try testing.expectEqual(@as(usize, 0), sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), sink.automation_calls);
+}
+
+test "UIA chrome event batch raises exact ordered senders and owned payloads" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const next = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .structure_generation = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("Event root new"),
+            .first_name = std.unicode.utf8ToUtf16LeStringLiteral("Event pane one new"),
+            .second_name = std.unicode.utf8ToUtf16LeStringLiteral("Event pane two new"),
+            .root_bounds = .{ .x = -510, .y = -310, .width = 420, .height = 220 },
+            .first_bounds = .{ .x = -490, .y = -290, .width = 188, .height = 170 },
+            .second_bounds = .{ .x = -298, .y = -290, .width = 188, .height = 170 },
+            .first_offscreen = true,
+            .focus = .second,
+        },
+    );
+    defer next.release();
+
+    // Before WM_GETOBJECT discovery or exact advice, publication is a strict
+    // zero-work fast path: no listener probe, diff allocation, payload, child
+    // sender, or raise. A fail-at-zero allocator makes the diff part explicit.
+    {
+        var undiscovered_sink: FakeChromeEventSink = .{};
+        const undiscovered = try createWithEventSink(
+            testing.allocator,
+            initial,
+            testNoopActionCallbacks(),
+            undiscovered_sink.eventSink(),
+        );
+        undiscovered_sink.provider = undiscovered;
+        defer undiscovered.release();
+        defer undiscovered.detach();
+        var no_alloc = testing.FailingAllocator.init(
+            testing.allocator,
+            .{ .fail_index = 0 },
+        );
+        undiscovered.alloc = no_alloc.allocator();
+        try testing.expectEqual(c.S_OK, undiscovered.publish(next));
+        try testing.expect(!undiscovered.eventDeliveryPending());
+        try testing.expectEqual(c.S_FALSE, undiscovered.flushPublishedEvents());
+        try testing.expect(!no_alloc.has_induced_failure);
+        try testing.expectEqual(@as(usize, 0), undiscovered_sink.listener_calls);
+        try testing.expectEqual(@as(usize, 0), undiscovered_sink.bstr_allocations);
+        try testing.expectEqual(@as(usize, 0), undiscovered_sink.array_creations);
+        try testing.expectEqual(@as(usize, 0), undiscovered_sink.event_count);
+        undiscovered.alloc = testing.allocator;
+    }
+
+    var sink: FakeChromeEventSink = .{ .listening = false };
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+    const ids = try propertyIdSafeArray(&.{
+        name_property_id,
+        bounding_rectangle_property_id,
+        is_offscreen_property_id,
+        has_keyboard_focus_property_id,
+    });
+    defer _ = c.SafeArrayDestroy(ids);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        structure_changed_event_id,
+        null,
+    }));
+
+    try testing.expectEqual(c.S_OK, provider.publish(next));
+    try testing.expect(provider.eventDeliveryPending());
+    try testing.expectEqual(@as(usize, 0), sink.event_count);
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expectEqual(c.S_FALSE, provider.flushPublishedEvents());
+    try testing.expect(!provider.eventDeliveryPending());
+    try testing.expectEqual(@as(usize, 0), sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), sink.automation_calls);
+    try testing.expect(!sink.overflowed);
+    try testing.expectEqual(@as(usize, 1), sink.structure_calls);
+    try testing.expectEqual(c.StructureChangeType_ChildrenInvalidated, sink.events[0].structure_type);
+    try expectEventSender(
+        sink.events[0],
+        std.unicode.utf8ToUtf16LeStringLiteral("event-tab-page"),
+    );
+
+    const expected_ids = [_]c.PROPERTYID{
+        name_property_id,
+        name_property_id,
+        name_property_id,
+        bounding_rectangle_property_id,
+        bounding_rectangle_property_id,
+        bounding_rectangle_property_id,
+        is_offscreen_property_id,
+        has_keyboard_focus_property_id,
+        has_keyboard_focus_property_id,
+    };
+    try testing.expectEqual(expected_ids.len + 1, sink.event_count);
+    for (expected_ids, 1..) |property_id, index| {
+        try testing.expectEqual(.property, sink.events[index].kind);
+        try testing.expectEqual(property_id, sink.events[index].property_id);
+        try testing.expect(sink.events[index].old_value.valid);
+        try testing.expect(sink.events[index].new_value.valid);
+    }
+    const root_id = std.unicode.utf8ToUtf16LeStringLiteral("event-tab-page");
+    const first_id = std.unicode.utf8ToUtf16LeStringLiteral("event-pane-101");
+    const second_id = std.unicode.utf8ToUtf16LeStringLiteral("event-pane-202");
+    try expectEventSender(sink.events[1], root_id);
+    try expectEventSender(sink.events[2], first_id);
+    try expectEventSender(sink.events[3], second_id);
+    try expectRecordedText(
+        sink.events[1].old_value,
+        std.unicode.utf8ToUtf16LeStringLiteral("Event root old"),
+    );
+    try expectRecordedText(
+        sink.events[1].new_value,
+        std.unicode.utf8ToUtf16LeStringLiteral("Event root new"),
+    );
+    try expectEventSender(sink.events[4], root_id);
+    try expectEventSender(sink.events[5], first_id);
+    try expectEventSender(sink.events[6], second_id);
+    try testing.expectEqualSlices(
+        f64,
+        &.{ -500, -300, 400, 200 },
+        &sink.events[4].old_value.rect,
+    );
+    try testing.expectEqualSlices(
+        f64,
+        &.{ -510, -310, 420, 220 },
+        &sink.events[4].new_value.rect,
+    );
+    try expectEventSender(sink.events[7], first_id);
+    try testing.expect(!sink.events[7].old_value.boolean);
+    try testing.expect(sink.events[7].new_value.boolean);
+    try expectEventSender(sink.events[8], first_id);
+    try testing.expect(sink.events[8].old_value.boolean);
+    try testing.expect(!sink.events[8].new_value.boolean);
+    try expectEventSender(sink.events[9], second_id);
+    try testing.expect(!sink.events[9].old_value.boolean);
+    try testing.expect(sink.events[9].new_value.boolean);
+    try testing.expectEqual(sink.bstr_allocations, sink.bstr_frees);
+    try testing.expectEqual(sink.array_creations, sink.array_destroys);
+    inline for (std.meta.fields(EventSubscriptions)) |field| {
+        const slot = &@field(provider.event_subscriptions, field.name);
+        if (slot.active()) try testing.expect(slot.baseline == next);
+    }
+}
+
+test "UIA chrome event preparation is transactional and callbacks are reentrant safe" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const second = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("second"),
+            .root_bounds = .{ .x = -501, .y = -300, .width = 400, .height = 200 },
+        },
+    );
+    defer second.release();
+    const third = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 3,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("third"),
+            .root_bounds = .{ .x = -502, .y = -300, .width = 400, .height = 200 },
+        },
+    );
+    defer third.release();
+
+    var sink: FakeChromeEventSink = .{};
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+    const ids = try propertyIdSafeArray(&.{
+        name_property_id,
+        bounding_rectangle_property_id,
+    });
+    defer _ = c.SafeArrayDestroy(ids);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(c.S_OK, provider.publish(second));
+
+    sink.fail_bstr_at = 1;
+    try testing.expectEqual(c.E_OUTOFMEMORY, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 0), sink.event_count);
+    try testing.expect(provider.event_subscriptions.name.baseline == initial);
+    try testing.expect(provider.event_subscriptions.bounds.baseline == initial);
+    try testing.expect(provider.eventDeliveryPending());
+    try testing.expectEqual(@as(usize, 1), sink.bstr_frees);
+
+    sink.fail_bstr_at = null;
+    sink.fail_array_at = sink.array_create_attempts;
+    try testing.expectEqual(c.E_OUTOFMEMORY, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 0), sink.event_count);
+    try testing.expect(provider.event_subscriptions.name.baseline == initial);
+    try testing.expect(provider.event_subscriptions.bounds.baseline == initial);
+    try testing.expectEqual(sink.array_creations, sink.array_destroys);
+
+    sink.fail_array_at = null;
+    sink.fail_put_at = sink.array_puts;
+    try testing.expectEqual(c.E_FAIL, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 0), sink.event_count);
+    try testing.expect(provider.event_subscriptions.name.baseline == initial);
+    try testing.expect(provider.event_subscriptions.bounds.baseline == initial);
+    try testing.expectEqual(sink.array_creations, sink.array_destroys);
+
+    sink.fail_put_at = null;
+    sink.publish_on_raise = third;
+    sink.reenter_flush = true;
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expectEqual(c.S_OK, sink.publish_hr);
+    try testing.expectEqual(uia_e_invalid_operation, sink.reentrant_flush_hr);
+    try testing.expect(provider.current == third);
+    try testing.expect(provider.eventDeliveryPending());
+    // The reentrant publication invalidates the outer target before its Bounds
+    // event. A later flush compares the advanced revision-2 baseline to 3.
+    try testing.expectEqual(@as(usize, 1), sink.event_count);
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 3), sink.event_count);
+    try testing.expectEqual(sink.bstr_allocations - 1, sink.bstr_frees);
+    // One failed BSTR allocation has no matching free; every successful one
+    // and every SAFEARRAY is released before the flush returns.
+    try testing.expectEqual(sink.array_creations, sink.array_destroys);
+    try testing.expectEqual(@as(usize, 0), sink.automation_calls);
+
+    const fourth = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 4,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("fourth"),
+            .root_bounds = .{ .x = -503, .y = -300, .width = 400, .height = 200 },
+        },
+    );
+    defer fourth.release();
+    try testing.expectEqual(c.S_OK, provider.publish(fourth));
+    sink.detach_on_raise = true;
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expect(provider.detached);
+    try testing.expectEqual(sink.array_creations, sink.array_destroys);
+}
+
+test "UIA chrome event sink failure advances baseline without duplicate delivery" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const next = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("raise failure"),
+        },
+    );
+    defer next.release();
+    var sink: FakeChromeEventSink = .{ .fail_raise_at = 0 };
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+    const ids = try propertyIdSafeArray(&.{name_property_id});
+    defer _ = c.SafeArrayDestroy(ids);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(c.S_OK, provider.publish(next));
+    // UIAutomationCore raise failures are diagnostic only. Publication and
+    // the exact subscription boundary already committed transactionally.
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 1), sink.raise_attempts);
+    try testing.expectEqual(@as(usize, 1), sink.event_count);
+    try testing.expect(provider.event_subscriptions.name.baseline == next);
+    try testing.expect(!provider.eventDeliveryPending());
+    try testing.expectEqual(c.S_FALSE, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 1), sink.raise_attempts);
+    try testing.expectEqual(sink.bstr_allocations, sink.bstr_frees);
+}
+
+test "UIA chrome event reentrant child removal drops stale prepared senders" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const changed = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .first_name = std.unicode.utf8ToUtf16LeStringLiteral("first changed"),
+            .second_name = std.unicode.utf8ToUtf16LeStringLiteral("second changed"),
+        },
+    );
+    defer changed.release();
+    const removed = try testSinglePaneShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        3,
+        1,
+        101,
+    );
+    defer removed.release();
+    var sink: FakeChromeEventSink = .{ .publish_on_raise = removed };
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+    const ids = try propertyIdSafeArray(&.{name_property_id});
+    defer _ = c.SafeArrayDestroy(ids);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        ids,
+    }));
+    try testing.expectEqual(c.S_OK, provider.publish(changed));
+    const refs_before = provider.ref_count.load(.acquire);
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expectEqual(c.S_OK, sink.publish_hr);
+    try testing.expect(provider.current == removed);
+    try testing.expect(provider.eventDeliveryPending());
+    // Pane 202 had a fully owned prepared sender and BSTR pair, but the
+    // reentrant model removed it before delivery. Only Pane 101 was raised.
+    try testing.expectEqual(@as(usize, 1), sink.event_count);
+    try expectEventSender(
+        sink.events[0],
+        std.unicode.utf8ToUtf16LeStringLiteral("event-pane-101"),
+    );
+    try testing.expectEqual(refs_before, provider.ref_count.load(.acquire));
+    try testing.expectEqual(sink.bstr_allocations, sink.bstr_frees);
+}
+
+test "UIA chrome event advice churn invalidates only the replaced slot" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const next = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("root changed"),
+            .first_name = std.unicode.utf8ToUtf16LeStringLiteral("first changed"),
+            .second_name = std.unicode.utf8ToUtf16LeStringLiteral("second changed"),
+            .root_bounds = .{ .x = -510, .y = -300, .width = 400, .height = 200 },
+            .first_bounds = .{ .x = -481, .y = -280, .width = 178, .height = 160 },
+            .second_bounds = .{ .x = -297, .y = -280, .width = 178, .height = 160 },
+        },
+    );
+    defer next.release();
+    const all_ids = try propertyIdSafeArray(&.{
+        name_property_id,
+        bounding_rectangle_property_id,
+    });
+    defer _ = c.SafeArrayDestroy(all_ids);
+    const name_ids = try propertyIdSafeArray(&.{name_property_id});
+    defer _ = c.SafeArrayDestroy(name_ids);
+    var sink: FakeChromeEventSink = .{
+        .churn_property_advice_on_raise = name_ids,
+    };
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        automation_property_changed_event_id,
+        all_ids,
+    }));
+    const old_name_epoch = provider.event_subscriptions.name.epoch;
+    const old_bounds_epoch = provider.event_subscriptions.bounds.epoch;
+    try testing.expectEqual(c.S_OK, provider.publish(next));
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expectEqual(c.S_OK, sink.churn_remove_hr);
+    try testing.expectEqual(c.S_OK, sink.churn_add_hr);
+    try testing.expect(provider.event_subscriptions.name.epoch != old_name_epoch);
+    try testing.expectEqual(old_bounds_epoch, provider.event_subscriptions.bounds.epoch);
+    try testing.expect(provider.event_subscriptions.name.baseline == next);
+    try testing.expect(provider.event_subscriptions.bounds.baseline == next);
+    try testing.expectEqual(@as(usize, 4), sink.event_count);
+    try testing.expectEqual(name_property_id, sink.events[0].property_id);
+    for (sink.events[1..4]) |event|
+        try testing.expectEqual(bounding_rectangle_property_id, event.property_id);
+    try testing.expectEqual(sink.bstr_allocations, sink.bstr_frees);
+    try testing.expectEqual(sink.array_creations, sink.array_destroys);
+}
+
+test "UIA chrome event unknown advice permanently suppresses fallback work" {
+    const testing = std.testing;
+    const native_owned_event_id: c.EVENTID = 20005;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const second = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("unknown advice two"),
+        },
+    );
+    defer second.release();
+    const third = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 3,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("unknown advice three"),
+        },
+    );
+    defer third.release();
+
+    var add_sink: FakeChromeEventSink = .{};
+    const add_provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        add_sink.eventSink(),
+    );
+    add_sink.provider = add_provider;
+    defer add_provider.release();
+    defer add_provider.detach();
+    add_provider.armFallbackFromCurrent();
+    try testing.expect(add_provider.fallback_armed);
+    try testing.expectEqual(c.S_OK, call(
+        add_provider.adviseEventsProvider(),
+        "AdviseEventAdded",
+        .{ native_owned_event_id, @as([*c]c.SAFEARRAY, null) },
+    ));
+    try testing.expect(add_provider.exact_advice_observed);
+    try testing.expect(!add_provider.fallback_armed);
+    add_provider.armFallbackFromCurrent();
+    try testing.expect(!add_provider.fallback_armed);
+    var add_no_alloc = testing.FailingAllocator.init(
+        testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    add_provider.alloc = add_no_alloc.allocator();
+    try testing.expectEqual(c.S_OK, add_provider.publish(second));
+    try testing.expect(!add_provider.eventDeliveryPending());
+    try testing.expectEqual(c.S_FALSE, add_provider.flushPublishedEvents());
+    try testing.expectEqual(c.S_OK, call(
+        add_provider.adviseEventsProvider(),
+        "AdviseEventRemoved",
+        .{ native_owned_event_id, @as([*c]c.SAFEARRAY, null) },
+    ));
+    try testing.expectEqual(c.S_OK, add_provider.publish(third));
+    try testing.expectEqual(c.S_FALSE, add_provider.flushPublishedEvents());
+    try testing.expect(!add_no_alloc.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), add_sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), add_sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 0), add_sink.array_create_attempts);
+    try testing.expectEqual(@as(usize, 0), add_sink.event_count);
+    add_provider.alloc = testing.allocator;
+
+    var remove_sink: FakeChromeEventSink = .{};
+    const remove_provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        remove_sink.eventSink(),
+    );
+    remove_sink.provider = remove_provider;
+    defer remove_provider.release();
+    defer remove_provider.detach();
+    remove_provider.armFallbackFromCurrent();
+    try testing.expectEqual(c.S_OK, remove_provider.publish(second));
+    try testing.expect(remove_provider.eventDeliveryPending());
+    try testing.expectEqual(c.S_OK, call(
+        remove_provider.adviseEventsProvider(),
+        "AdviseEventRemoved",
+        .{ native_owned_event_id, @as([*c]c.SAFEARRAY, null) },
+    ));
+    try testing.expect(remove_provider.exact_advice_observed);
+    try testing.expect(!remove_provider.fallback_armed);
+    try testing.expect(!remove_provider.eventDeliveryPending());
+    remove_provider.armFallbackFromCurrent();
+    try testing.expect(!remove_provider.fallback_armed);
+    var remove_no_alloc = testing.FailingAllocator.init(
+        testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    remove_provider.alloc = remove_no_alloc.allocator();
+    try testing.expectEqual(c.S_FALSE, remove_provider.flushPublishedEvents());
+    try testing.expectEqual(c.S_OK, remove_provider.publish(third));
+    try testing.expectEqual(c.S_FALSE, remove_provider.flushPublishedEvents());
+    try testing.expect(!remove_no_alloc.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), remove_sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), remove_sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 0), remove_sink.array_create_attempts);
+    try testing.expectEqual(@as(usize, 0), remove_sink.event_count);
+    remove_provider.alloc = testing.allocator;
+}
+
+test "UIA chrome event fallback listener probe safely disarms or detaches" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{ .revision = 1 },
+    );
+    defer initial.release();
+    const next = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral("fallback next"),
+        },
+    );
+    defer next.release();
+
+    var sink: FakeChromeEventSink = .{ .listening = false };
+    const provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+    defer provider.release();
+    defer provider.detach();
+    provider.armFallbackFromCurrent();
+    try testing.expectEqual(c.S_OK, provider.publish(next));
+    const provider_refs = provider.ref_count.load(.acquire);
+    try testing.expectEqual(c.S_FALSE, provider.flushPublishedEvents());
+    try testing.expectEqual(@as(usize, 1), sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 0), sink.array_creations);
+    try testing.expectEqual(@as(usize, 0), sink.structure_calls);
+    try testing.expectEqual(@as(usize, 0), sink.property_calls);
+    // No child sender survives or is even created on the false-listener path;
+    // the temporary flush self-retain returns to the exact prior count.
+    try testing.expectEqual(provider_refs, provider.ref_count.load(.acquire));
+    try testing.expect(!provider.fallback_armed);
+    try testing.expect(!provider.eventDeliveryPending());
+
+    var detach_sink: FakeChromeEventSink = .{
+        .listening = true,
+        .detach_on_listen = true,
+    };
+    const detach_provider = try createWithEventSink(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+        detach_sink.eventSink(),
+    );
+    detach_sink.provider = detach_provider;
+    defer detach_provider.release();
+    defer detach_provider.detach();
+    detach_provider.armFallbackFromCurrent();
+    try testing.expectEqual(c.S_OK, detach_provider.publish(next));
+    try testing.expectEqual(c.S_OK, detach_provider.flushPublishedEvents());
+    try testing.expect(detach_provider.detached);
+    try testing.expectEqual(@as(usize, 0), detach_sink.event_count);
+}
+
+test "UIA chrome event native property and structure subscriptions receive exact batch" {
+    const testing = std.testing;
+    var pending_quit: PendingQuit = .{};
+    defer pending_quit.deinit();
+    var apartment = try ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var window = try HiddenWindow.init();
+    defer window.deinit();
+    try window.expectNotForeground();
+    var first_host = try HiddenChildWindow.init(window.hwnd);
+    defer first_host.deinit();
+    var second_host = try HiddenChildWindow.init(window.hwnd);
+    defer second_host.deinit();
+
+    const initial = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 1,
+            .root_bounds = .{ .x = -32_000, .y = -32_000, .width = 400, .height = 200 },
+            .root_offscreen = true,
+            .focus = .none,
+        },
+    );
+    defer initial.release();
+    const next = try testEventShared(
+        testing.allocator,
+        window.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        .{
+            .revision = 2,
+            .structure_generation = 2,
+            .root_name = std.unicode.utf8ToUtf16LeStringLiteral(
+                "Native chrome event root",
+            ),
+            .root_bounds = .{ .x = -32_000, .y = -32_000, .width = 400, .height = 200 },
+            .root_offscreen = true,
+            .focus = .none,
+        },
+    );
+    defer next.release();
+    const provider = try create(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    try testing.expect(c.SetWindowSubclass(
+        window.hwnd,
+        providerTestSubclassProc,
+        17,
+        @intFromPtr(provider),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(
+        window.hwnd,
+        providerTestSubclassProc,
+        17,
+    );
+
+    var automation_client = try AutomationClient.init();
+    defer automation_client.deinit();
+    const automation = automation_client.interface;
+    var element: ?*c.IUIAutomationElement = null;
+    try testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
+        window.hwnd,
+        &element,
+    }));
+    try testing.expect(element != null);
+    defer _ = call(element.?, "Release", .{});
+    try window.expectNotForeground();
+
+    const native_state = state: {
+        const record = try testing.allocator.create(NativeChromeEventRecord);
+        errdefer testing.allocator.destroy(record);
+        record.* = .{};
+        const property_handler = try testing.allocator.create(
+            NativeChromePropertyHandler,
+        );
+        errdefer testing.allocator.destroy(property_handler);
+        property_handler.* = .{ .record = record };
+        const structure_handler = try testing.allocator.create(
+            NativeChromeStructureHandler,
+        );
+        errdefer testing.allocator.destroy(structure_handler);
+        structure_handler.* = .{ .record = record };
+        break :state .{
+            .record = record,
+            .property_handler = property_handler,
+            .structure_handler = structure_handler,
+        };
+    };
+    const record = native_state.record;
+    const property_handler = native_state.property_handler;
+    const structure_handler = native_state.structure_handler;
+    var property_handler_owned = true;
+    var structure_handler_owned = true;
+    var property_registered = false;
+    var structure_registered = false;
+    var cleanup_required = true;
+    defer if (cleanup_required) {
+        if (structure_registered) {
+            _ = call(automation, "RemoveStructureChangedEventHandler", .{
+                element.?,
+                &structure_handler.interface,
+            });
+            structure_registered = false;
+        }
+        if (property_registered) {
+            _ = call(automation, "RemovePropertyChangedEventHandler", .{
+                element.?,
+                &property_handler.interface,
+            });
+            property_registered = false;
+        }
+        // Never free callback storage until UIAutomationCore has released its
+        // exact references and remained quiet for a bounded interval.
+        if (quiesceNativeChromeEvents(
+            record,
+            property_handler,
+            structure_handler,
+            @intFromBool(property_handler_owned),
+            @intFromBool(structure_handler_owned),
+            &pending_quit.code,
+            3_000,
+        )) {
+            var property_refs = property_handler.ref_count.load(.acquire);
+            var structure_refs = structure_handler.ref_count.load(.acquire);
+            if (property_handler_owned) {
+                property_handler_owned = false;
+                property_refs = call(&property_handler.interface, "Release", .{});
+            }
+            if (structure_handler_owned) {
+                structure_handler_owned = false;
+                structure_refs = call(&structure_handler.interface, "Release", .{});
+            }
+            if (property_refs == 0 and structure_refs == 0) {
+                testing.allocator.destroy(structure_handler);
+                testing.allocator.destroy(property_handler);
+                testing.allocator.destroy(record);
+            }
+        }
+    };
+
+    var property_id: c.PROPERTYID = name_property_id;
+    try testing.expectEqual(c.S_OK, call(
+        automation,
+        "AddPropertyChangedEventHandlerNativeArray",
+        .{
+            element.?,
+            c.TreeScope_Element,
+            null,
+            &property_handler.interface,
+            &property_id,
+            1,
+        },
+    ));
+    property_registered = true;
+    try testing.expectEqual(c.S_OK, call(automation, "AddStructureChangedEventHandler", .{
+        element.?,
+        c.TreeScope_Element,
+        null,
+        &structure_handler.interface,
+    }));
+    structure_registered = true;
+    try testing.expectEqual(@as(u32, 1), provider.event_subscriptions.name.count);
+    try testing.expectEqual(@as(u32, 1), provider.event_subscriptions.structure.count);
+    try testing.expect(provider.event_subscriptions.name.baseline == initial);
+    try testing.expect(provider.event_subscriptions.structure.baseline == initial);
+    try window.expectNotForeground();
+
+    try testing.expectEqual(c.S_OK, provider.publish(next));
+    try testing.expectEqual(c.S_OK, provider.flushPublishedEvents());
+    try testing.expect(pumpNativeChromeEvents(
+        record,
+        &pending_quit.code,
+        3_000,
+    ));
+    try window.expectNotForeground();
+
+    try testing.expectEqual(c.S_OK, call(automation, "RemoveStructureChangedEventHandler", .{
+        element.?,
+        &structure_handler.interface,
+    }));
+    structure_registered = false;
+    try testing.expectEqual(c.S_OK, call(automation, "RemovePropertyChangedEventHandler", .{
+        element.?,
+        &property_handler.interface,
+    }));
+    property_registered = false;
+    try testing.expect(quiesceNativeChromeEvents(
+        record,
+        property_handler,
+        structure_handler,
+        1,
+        1,
+        &pending_quit.code,
+        3_000,
+    ));
+    try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
+    try testing.expectEqual(@as(c.ULONG, 1), property_handler.ref_count.load(.acquire));
+    try testing.expectEqual(@as(c.ULONG, 1), structure_handler.ref_count.load(.acquire));
+    try testing.expect(!record.invalid.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), record.property_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), record.structure_count.load(.acquire));
+    try testing.expectEqual(name_property_id, record.property_id.load(.acquire));
+    try testing.expectEqual(@as(c.VARTYPE, c.VT_BSTR), record.property_type.load(.acquire));
+    try testing.expectEqual(
+        @as(c.INT, c.StructureChangeType_ChildrenInvalidated),
+        record.structure_type.load(.acquire),
+    );
+    try window.expectNotForeground();
+
+    property_handler_owned = false;
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        call(&property_handler.interface, "Release", .{}),
+    );
+    structure_handler_owned = false;
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        call(&structure_handler.interface, "Release", .{}),
+    );
+    testing.allocator.destroy(structure_handler);
+    testing.allocator.destroy(property_handler);
+    testing.allocator.destroy(record);
+    cleanup_required = false;
 }
 
 test "UIA chrome native ControllerFor maps production page roots" {

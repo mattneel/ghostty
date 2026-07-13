@@ -361,7 +361,7 @@ same commit and leaves the prior annotated HWND hierarchy.
 
 ---
 
-## WUIAC-7: Publish Exact Chrome Events
+## WUIAC-7: Publish Exact Chrome Events ✅
 
 **Specs**: `core-flows.md` Flow 5; `tech-plan.md` §Event Mapping
 **Files**: `src/apprt/win32/UiaChromeModel.zig`,
@@ -396,15 +396,15 @@ every raise safe under detach/removal/reentrant query.
 
 **Acceptance Criteria**:
 
-- [ ] Reentrant event query observes the newly published complete snapshot.
-- [ ] Add/remove/zoom/restore/name/resize/DPI changes produce exact deduplicated
+- [x] Reentrant event query observes the newly published complete snapshot.
+- [x] Add/remove/zoom/restore/name/resize/DPI changes produce exact deduplicated
   sender/event/property values.
-- [ ] Native tab selection and renderer focus events are not raised twice.
-- [ ] Sink failure, snapshot OOM, detach during raise, and child removal retain
+- [x] Native tab selection and renderer focus events are not raised twice.
+- [x] Sink failure, snapshot OOM, detach during raise, and child removal retain
   valid baselines and balanced refs.
-- [ ] No-listener changes allocate no BSTR/SAFEARRAY/child provider and raise no
+- [x] No-listener changes allocate no BSTR/SAFEARRAY/child provider and raise no
   event.
-- [ ] Hidden native subscriptions quiesce with exact handler reference cleanup.
+- [x] Hidden native subscriptions quiesce with exact handler reference cleanup.
 
 **Verification**:
 

@@ -24,6 +24,7 @@ const uia_e_element_not_available: c.HRESULT = @bitCast(@as(
     c.UIA_E_ELEMENTNOTAVAILABLE,
 ));
 const uia_chrome_retry_message: c.UINT = c.WM_APP + 1;
+const uia_chrome_event_message: c.UINT = c.WM_APP + 2;
 
 const root_automation_id_prefix = "ghostty-tab-page";
 const pane_automation_id_prefix = "ghostty-terminal-pane";
@@ -314,12 +315,19 @@ fn finishUiaChromePublication(
     if (hr == c.S_OK) {
         self.uia_chrome_revision = revision;
         self.uia_chrome_retry_posted = false;
+        self.scheduleUiaChromeEventTurn();
     } else if (hr < 0) {
         log.warn("unable to publish UIA chrome snapshot hr=0x{x}", .{
             @as(u32, @bitCast(hr)),
         });
         if (schedule_retry) self.scheduleUiaChromeRefreshRetry();
     }
+}
+
+pub fn scheduleUiaChromeEventTurn(self: *Tab) void {
+    if (!self.initialized) return;
+    const provider = self.uia_chrome_provider orelse return;
+    _ = provider.schedulePublishedEventTurn(uia_chrome_event_message);
 }
 
 fn scheduleUiaChromeRefreshRetry(self: *Tab) void {
@@ -1797,6 +1805,30 @@ pub fn windowProc(
         }
         return 0;
     }
+    if (message == uia_chrome_event_message) {
+        const provider = tab.uia_chrome_provider orelse return 0;
+        provider.addRef();
+        defer provider.release();
+        switch (provider.claimPublishedEventTurn(wparam)) {
+            .stale, .busy => return 0,
+            .ready => {},
+        }
+        // Accessibility composition can enter COM before its complete native
+        // and UIA state has committed. The provider token was consumed above;
+        // the outermost Window boundary schedules the still-dirty replacement.
+        if (tab.window.uiaChromeEventDeliveryDeferred()) return 0;
+        // From this external boundary onward the sink may synchronously close
+        // the page and free Tab. Use only the independently retained provider.
+        const hr = provider.flushPublishedEvents();
+        if (hr >= 0) {
+            _ = provider.schedulePublishedEventTurn(
+                uia_chrome_event_message,
+            );
+        } else log.warn("unable to flush UIA chrome events hr=0x{x}", .{
+            @as(u32, @bitCast(hr)),
+        });
+        return 0;
+    }
     if (message == c.WM_GETOBJECT) {
         if (tab.uia_chrome_provider) |provider| {
             if (provider.wmGetObject(wparam, lparam)) |result| return result;
@@ -2017,6 +2049,467 @@ fn dispatchUiaChromeRetryMessages(hwnd: c.HWND) usize {
     }
     return dispatched;
 }
+
+/// Remove exactly one deferred chrome-event turn for deterministic tests.
+/// Reentrant publication is expected to post a second message only after the
+/// first one enters the injected sink, so draining the whole queue would hide
+/// that ordering boundary.
+fn takeUiaChromeEventMessage(hwnd: c.HWND) ?c.MSG {
+    var message: c.MSG = undefined;
+    if (c.PeekMessageW(
+        &message,
+        hwnd,
+        uia_chrome_event_message,
+        uia_chrome_event_message,
+        c.PM_REMOVE,
+    ) == 0) return null;
+    return message;
+}
+
+fn hasUiaChromeEventMessage(hwnd: c.HWND) bool {
+    var message: c.MSG = undefined;
+    return c.PeekMessageW(
+        &message,
+        hwnd,
+        uia_chrome_event_message,
+        uia_chrome_event_message,
+        c.PM_NOREMOVE,
+    ) != 0;
+}
+
+fn createChromeEventNamePropertyArray() !*c.SAFEARRAY {
+    const array = c.SafeArrayCreateVector(c.VT_I4, 0, 1) orelse
+        return error.OutOfMemory;
+    errdefer _ = c.SafeArrayDestroy(array);
+    var index: c.LONG = 0;
+    var property_id: c.PROPERTYID = 30005;
+    if (c.SafeArrayPutElement(array, &index, &property_id) < 0)
+        return error.SafeArrayPutFailed;
+    return array;
+}
+
+const ChromeEventTestSink = struct {
+    tab: *Tab,
+    provider: *UiaChromeProvider,
+    expected_name: []const u16,
+    reentrant_next: ?*UiaChromeModel.Shared = null,
+    reentrant_publish_hr: c.HRESULT = c.S_FALSE,
+    clients_queries: usize = 0,
+    structure_raises: usize = 0,
+    property_raises: usize = 0,
+    automation_raises: usize = 0,
+    bstr_allocation_attempts: usize = 0,
+    bstr_frees: usize = 0,
+    fail_bstr_allocation: bool = false,
+    observations: usize = 0,
+    observed_revisions: [4]u64 = [_]u64{0} ** 4,
+    observed_names: [4]bool = [_]bool{false} ** 4,
+    query_hr: c.HRESULT = c.S_OK,
+
+    fn eventSink(self: *ChromeEventTestSink) UiaChromeProvider.EventSink {
+        return .{
+            .userdata = self,
+            .clients_are_listening = clientsAreListening,
+            .raise_structure = raiseStructure,
+            .raise_property = raiseProperty,
+            .raise_automation = raiseAutomation,
+            .alloc_bstr = allocBstr,
+            .free_bstr = freeBstr,
+        };
+    }
+
+    fn fromUserdata(userdata: ?*anyopaque) *ChromeEventTestSink {
+        return @ptrCast(@alignCast(userdata.?));
+    }
+
+    fn clientsAreListening(userdata: ?*anyopaque) bool {
+        const self = fromUserdata(userdata);
+        self.clients_queries += 1;
+        return true;
+    }
+
+    fn raiseStructure(
+        userdata: ?*anyopaque,
+        sender: *c.IRawElementProviderSimple,
+        _: c.StructureChangeType,
+        _: [*c]c.INT,
+        _: c.INT,
+    ) c.HRESULT {
+        const self = fromUserdata(userdata);
+        self.structure_raises += 1;
+        self.observe(sender);
+        return c.S_OK;
+    }
+
+    fn raiseProperty(
+        userdata: ?*anyopaque,
+        sender: *c.IRawElementProviderSimple,
+        _: c.PROPERTYID,
+        _: c.VARIANT,
+        _: c.VARIANT,
+    ) c.HRESULT {
+        const self = fromUserdata(userdata);
+        self.property_raises += 1;
+        self.observe(sender);
+        return c.S_OK;
+    }
+
+    fn raiseAutomation(
+        userdata: ?*anyopaque,
+        sender: *c.IRawElementProviderSimple,
+        _: c.EVENTID,
+    ) c.HRESULT {
+        const self = fromUserdata(userdata);
+        self.automation_raises += 1;
+        self.observe(sender);
+        return c.S_OK;
+    }
+
+    fn allocBstr(
+        userdata: ?*anyopaque,
+        value: []const u16,
+    ) ?c.BSTR {
+        const self = fromUserdata(userdata);
+        self.bstr_allocation_attempts += 1;
+        if (self.fail_bstr_allocation) return null;
+        return c.SysAllocStringLen(
+            if (value.len == 0) null else value.ptr,
+            @intCast(value.len),
+        );
+    }
+
+    fn freeBstr(userdata: ?*anyopaque, value: c.BSTR) void {
+        const self = fromUserdata(userdata);
+        self.bstr_frees += 1;
+        c.SysFreeString(value);
+    }
+
+    fn observe(
+        self: *ChromeEventTestSink,
+        sender: *c.IRawElementProviderSimple,
+    ) void {
+        const index = self.observations;
+        self.observations += 1;
+        if (index < self.observed_revisions.len) {
+            self.observed_revisions[index] = self.tab.uia_chrome_revision;
+
+            var value: c.VARIANT = std.mem.zeroes(c.VARIANT);
+            const hr = tabTestComCall(
+                sender,
+                "GetPropertyValue",
+                .{ @as(c.PROPERTYID, 30005), &value },
+            );
+            self.query_hr = hr;
+            if (hr >= 0 and value.unnamed_0.unnamed_0.vt == c.VT_BSTR) {
+                const name = value.unnamed_0.unnamed_0.unnamed_0.bstrVal;
+                if (name != null) {
+                    const len: usize = @intCast(c.SysStringLen(name));
+                    self.observed_names[index] = std.mem.eql(
+                        u16,
+                        name[0..len],
+                        self.expected_name,
+                    );
+                }
+            }
+            _ = c.VariantClear(&value);
+        }
+
+        const next = self.reentrant_next orelse return;
+        self.reentrant_next = null;
+        const revision = next.value.revision;
+        const hr = self.provider.publish(next);
+        self.reentrant_publish_hr = hr;
+        self.tab.finishUiaChromePublication(hr, revision, false);
+    }
+};
+
+/// A stronger reentrancy fixture for the page WndProc boundary. The sink owns
+/// no storage inside Tab, so it can destroy the page and poison/free the exact
+/// heap allocation that the outer message dispatch originally resolved.
+const DestroyingChromeEventTestSink = struct {
+    alloc: std.mem.Allocator,
+    tab: ?*Tab = null,
+    provider: ?*UiaChromeProvider = null,
+    page: c.HWND = null,
+    reentrant_next: ?*UiaChromeModel.Shared = null,
+    reentrant_publish_hr: c.HRESULT = c.S_FALSE,
+    nested_dispatches: usize = 0,
+    nested_turn_consumed: bool = false,
+    structure_raises: usize = 0,
+    unexpected_raises: usize = 0,
+    destroy_succeeded: bool = false,
+    detached_before_free: bool = false,
+    tab_freed: bool = false,
+
+    fn eventSink(
+        self: *DestroyingChromeEventTestSink,
+    ) UiaChromeProvider.EventSink {
+        return .{
+            .userdata = self,
+            .clients_are_listening = clientsAreListening,
+            .raise_structure = raiseStructure,
+            .raise_property = raiseProperty,
+            .raise_automation = raiseAutomation,
+        };
+    }
+
+    fn fromUserdata(userdata: ?*anyopaque) *DestroyingChromeEventTestSink {
+        return @ptrCast(@alignCast(userdata.?));
+    }
+
+    fn clientsAreListening(_: ?*anyopaque) bool {
+        return true;
+    }
+
+    fn raiseStructure(
+        userdata: ?*anyopaque,
+        _: *c.IRawElementProviderSimple,
+        _: c.StructureChangeType,
+        _: [*c]c.INT,
+        _: c.INT,
+    ) c.HRESULT {
+        const self = fromUserdata(userdata);
+        self.structure_raises += 1;
+        const tab = self.tab orelse return c.E_UNEXPECTED;
+        if (self.reentrant_next) |next| {
+            self.reentrant_next = null;
+            const provider = self.provider orelse return c.E_UNEXPECTED;
+            const revision = next.value.revision;
+            const hr = provider.publish(next);
+            self.reentrant_publish_hr = hr;
+            tab.finishUiaChromePublication(hr, revision, false);
+            var nested = takeUiaChromeEventMessage(self.page) orelse
+                return c.E_UNEXPECTED;
+            self.nested_dispatches += 1;
+            _ = c.DispatchMessageW(&nested);
+            self.nested_turn_consumed =
+                !hasUiaChromeEventMessage(self.page) and
+                !provider.publishedEventTurnQueued();
+            return c.S_OK;
+        }
+        if (self.page == null or c.DestroyWindow(self.page) == 0)
+            return c.E_FAIL;
+        self.destroy_succeeded = true;
+        self.detached_before_free = tab.hwnd == null and
+            tab.uia_chrome_provider == null;
+
+        // WM_NCDESTROY has returned and cleared GWLP_USERDATA, so no native
+        // owner can legally reacquire this pointer. Poisoning before free makes
+        // any post-flush WndProc dereference fail deterministically in Debug.
+        tab.initialized = false;
+        tab.* = undefined;
+        self.tab = null;
+        self.alloc.destroy(tab);
+        self.tab_freed = true;
+        return c.S_OK;
+    }
+
+    fn raiseProperty(
+        userdata: ?*anyopaque,
+        _: *c.IRawElementProviderSimple,
+        _: c.PROPERTYID,
+        _: c.VARIANT,
+        _: c.VARIANT,
+    ) c.HRESULT {
+        fromUserdata(userdata).unexpected_raises += 1;
+        return c.E_UNEXPECTED;
+    }
+
+    fn raiseAutomation(
+        userdata: ?*anyopaque,
+        _: *c.IRawElementProviderSimple,
+        _: c.EVENTID,
+    ) c.HRESULT {
+        fromUserdata(userdata).unexpected_raises += 1;
+        return c.E_UNEXPECTED;
+    }
+};
+
+fn chromeEventTestFocusPane(_: ?*anyopaque, _: u64) c.HRESULT {
+    return c.S_OK;
+}
+
+fn chromeEventTestMoveDivider(
+    _: ?*anyopaque,
+    _: UiaChromeProvider.DividerActionKey,
+    _: f64,
+    _: f64,
+) c.HRESULT {
+    return c.S_OK;
+}
+
+fn createChromeEventTestSnapshot(
+    alloc: std.mem.Allocator,
+    page: c.HWND,
+    host: c.HWND,
+    provider_id: u64,
+    revision: u64,
+    pane_id: u64,
+    name: []const u16,
+) !*UiaChromeModel.Shared {
+    const nodes = [_]UiaChromeModel.SourceNode{
+        .{ .pane = .{
+            .pane_id = pane_id,
+            .name = std.unicode.utf8ToUtf16LeStringLiteral("Terminal pane"),
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                "event-terminal-pane",
+            ),
+            .host_hwnd = @intFromPtr(host),
+            .bounds = .{ .x = -32_000, .y = -32_000, .width = 80, .height = 20 },
+            .offscreen = true,
+            .active = true,
+        } },
+    };
+    return UiaChromeModel.Shared.create(alloc, .{
+        .provider_id = provider_id,
+        .revision = revision,
+        .structure_generation = 1,
+        .root = .{
+            .name = name,
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                "event-tab-page",
+            ),
+            .hwnd = @intFromPtr(page),
+            .bounds = .{ .x = -32_000, .y = -32_000, .width = 80, .height = 20 },
+            .offscreen = true,
+        },
+        .nodes = &nodes,
+        .root_node = 0,
+    });
+}
+
+const ChromeEventTabFixture = struct {
+    alloc: std.mem.Allocator,
+    apartment: @import("UiaTestFixtures.zig").ComApartment,
+    owner: @import("UiaTestFixtures.zig").HiddenWindow,
+    classes: NativeProductionChromeClasses,
+    core_app: @import("../../App.zig"),
+    app: App,
+    window: Window,
+    tab: Tab,
+    page: c.HWND,
+    sink: ChromeEventTestSink,
+
+    fn init(
+        alloc: std.mem.Allocator,
+        initial_name: []const u16,
+        initial_pane_id: u64,
+    ) !*ChromeEventTabFixture {
+        const self = try alloc.create(ChromeEventTabFixture);
+        errdefer alloc.destroy(self);
+        self.alloc = alloc;
+        self.apartment = try @import("UiaTestFixtures.zig").ComApartment.init(
+            .require_sta,
+        );
+        errdefer self.apartment.deinit();
+        self.owner = try @import("UiaTestFixtures.zig").HiddenWindow.init();
+        errdefer self.owner.deinit();
+        self.classes = try NativeProductionChromeClasses.init();
+        errdefer self.classes.deinit();
+
+        self.core_app = undefined;
+        self.core_app.alloc = alloc;
+        self.app = undefined;
+        self.app.core_app = &self.core_app;
+        self.window = .{
+            .app = &self.app,
+            .hwnd = self.owner.hwnd,
+        };
+        self.tab = .{
+            .window = &self.window,
+            .title_alloc = alloc,
+            .uia_chrome_provider_id = Accessibility.allocateStableId(),
+        };
+        self.page = try self.classes.createPage(self.owner.hwnd, &self.tab);
+        errdefer if (c.IsWindow(self.page) != 0) {
+            _ = c.DestroyWindow(self.page);
+        };
+        self.tab.initialized = true;
+
+        const initial = try createChromeEventTestSnapshot(
+            alloc,
+            self.page,
+            self.owner.hwnd,
+            self.tab.uia_chrome_provider_id,
+            1,
+            initial_pane_id,
+            initial_name,
+        );
+        defer initial.release();
+        self.sink = .{
+            .tab = &self.tab,
+            .provider = undefined,
+            .expected_name = initial_name,
+        };
+        const provider = try UiaChromeProvider.createWithEventSink(
+            alloc,
+            initial,
+            .{
+                .userdata = null,
+                .focus_pane = chromeEventTestFocusPane,
+                .move_divider = chromeEventTestMoveDivider,
+            },
+            self.sink.eventSink(),
+        );
+        self.sink.provider = provider;
+        self.tab.uia_chrome_provider = provider;
+        self.tab.uia_chrome_revision = 1;
+
+        const subscribe_hr = tabTestComCall(
+            provider.adviseEventsProvider(),
+            "AdviseEventAdded",
+            .{ @as(c.EVENTID, 20002), @as([*c]c.SAFEARRAY, null) },
+        );
+        if (subscribe_hr < 0) return error.SubscribeChromeStructureEventFailed;
+        return self;
+    }
+
+    fn deinit(self: *ChromeEventTabFixture) void {
+        while (takeUiaChromeEventMessage(self.page)) |_| {}
+        if (self.page != null and c.IsWindow(self.page) != 0)
+            _ = c.DestroyWindow(self.page);
+        if (self.tab.uia_chrome_provider != null)
+            self.tab.detachUiaChromeProvider();
+        self.tab.initialized = false;
+        self.window.tabs.deinit(self.alloc);
+        self.classes.deinit();
+        self.owner.deinit();
+        self.apartment.deinit();
+        const alloc = self.alloc;
+        self.* = undefined;
+        alloc.destroy(self);
+    }
+
+    fn snapshot(
+        self: *ChromeEventTabFixture,
+        revision: u64,
+        pane_id: u64,
+        name: []const u16,
+    ) !*UiaChromeModel.Shared {
+        return createChromeEventTestSnapshot(
+            self.alloc,
+            self.page,
+            self.owner.hwnd,
+            self.tab.uia_chrome_provider_id,
+            revision,
+            pane_id,
+            name,
+        );
+    }
+
+    fn publish(
+        self: *ChromeEventTabFixture,
+        next: *UiaChromeModel.Shared,
+    ) c.HRESULT {
+        const hr = self.sink.provider.publish(next);
+        self.tab.finishUiaChromePublication(
+            hr,
+            next.value.revision,
+            false,
+        );
+        return hr;
+    }
+};
 
 fn initNativeProductionTestSurface(
     alloc: std.mem.Allocator,
@@ -3307,6 +3800,431 @@ test "Win32 Tab builds hidden zoom chrome from production tree and HWND geometry
     try testing.expect(!tab.uia_chrome_recovery_pending);
     try testing.expect(c.GetForegroundWindow() != owner.hwnd);
     try testing.expect(c.GetForegroundWindow() != page.hwnd);
+}
+
+test "UIA chrome event publication commits the Tab revision before page flush" {
+    const testing = std.testing;
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const published_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Published page",
+    );
+    const fixture = try ChromeEventTabFixture.init(
+        testing.allocator,
+        initial_name,
+        101,
+    );
+    defer fixture.deinit();
+    const published = try fixture.snapshot(2, 202, published_name);
+    defer published.release();
+    fixture.sink.expected_name = published_name;
+
+    try testing.expectEqual(c.S_OK, fixture.publish(published));
+    try testing.expectEqual(@as(u64, 2), fixture.tab.uia_chrome_revision);
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expectEqual(@as(usize, 0), fixture.sink.structure_raises);
+
+    var message = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    _ = c.DispatchMessageW(&message);
+
+    try testing.expectEqual(@as(usize, 1), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.observations);
+    try testing.expectEqual(@as(u64, 2), fixture.sink.observed_revisions[0]);
+    try testing.expect(fixture.sink.observed_names[0]);
+    try testing.expectEqual(c.S_OK, fixture.sink.query_hr);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.clients_queries);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.property_raises);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.automation_raises);
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(!fixture.sink.provider.eventDeliveryPending());
+    try fixture.owner.expectNotForeground();
+}
+
+test "UIA chrome event same-turn publications coalesce to the final delta" {
+    const testing = std.testing;
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const intermediate_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Intermediate page",
+    );
+    const final_name = std.unicode.utf8ToUtf16LeStringLiteral("Final page");
+    const fixture = try ChromeEventTabFixture.init(
+        testing.allocator,
+        initial_name,
+        101,
+    );
+    defer fixture.deinit();
+    const intermediate = try fixture.snapshot(2, 202, intermediate_name);
+    defer intermediate.release();
+    const final = try fixture.snapshot(3, 303, final_name);
+    defer final.release();
+    fixture.sink.expected_name = final_name;
+
+    try testing.expectEqual(c.S_OK, fixture.publish(intermediate));
+    try testing.expectEqual(c.S_OK, fixture.publish(final));
+    try testing.expectEqual(@as(u64, 3), fixture.tab.uia_chrome_revision);
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+
+    var message = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    _ = c.DispatchMessageW(&message);
+
+    try testing.expectEqual(@as(usize, 1), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.observations);
+    try testing.expectEqual(@as(u64, 3), fixture.sink.observed_revisions[0]);
+    try testing.expect(fixture.sink.observed_names[0]);
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    try fixture.owner.expectNotForeground();
+}
+
+test "UIA chrome event Window composition defers nested page dispatch" {
+    const testing = std.testing;
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const published_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Composed page",
+    );
+    const fixture = try ChromeEventTabFixture.init(
+        testing.allocator,
+        initial_name,
+        101,
+    );
+    defer fixture.deinit();
+    _ = try fixture.window.tabs.insert(
+        testing.allocator,
+        0,
+        &fixture.tab,
+        true,
+    );
+    const published = try fixture.snapshot(2, 202, published_name);
+    defer published.release();
+    fixture.sink.expected_name = published_name;
+
+    var outer = fixture.window.deferUiaChromeEventDelivery();
+    defer outer.deinit();
+    var inner = fixture.window.deferUiaChromeEventDelivery();
+    defer inner.deinit();
+    try testing.expect(fixture.window.uiaChromeEventDeliveryDeferred());
+    try testing.expectEqual(c.S_OK, fixture.publish(published));
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+
+    // This dispatch stands in for an STA message pump entered by a native
+    // accessibility composition callback. It consumes the provider token but
+    // cannot expose the partially composed transaction.
+    var nested = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingNestedChromeEventMessage;
+    _ = c.DispatchMessageW(&nested);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.structure_raises);
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(fixture.sink.provider.eventDeliveryPending());
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+
+    inner.deinit();
+    try testing.expect(fixture.window.uiaChromeEventDeliveryDeferred());
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    outer.deinit();
+    try testing.expect(!fixture.window.uiaChromeEventDeliveryDeferred());
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+
+    var committed = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingCommittedChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    _ = c.DispatchMessageW(&committed);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(u64, 2), fixture.sink.observed_revisions[0]);
+    try testing.expect(fixture.sink.observed_names[0]);
+    try testing.expect(!fixture.sink.provider.eventDeliveryPending());
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try fixture.owner.expectNotForeground();
+}
+
+test "UIA chrome event failed turn waits for an ordinary publication" {
+    const testing = std.testing;
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const failed_name = std.unicode.utf8ToUtf16LeStringLiteral("Failed turn");
+    const recovered_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Recovered turn",
+    );
+    const fixture = try ChromeEventTabFixture.init(
+        testing.allocator,
+        initial_name,
+        101,
+    );
+    defer fixture.deinit();
+    const name_ids = try createChromeEventNamePropertyArray();
+    defer _ = c.SafeArrayDestroy(name_ids);
+    try testing.expectEqual(c.S_OK, tabTestComCall(
+        fixture.sink.provider.adviseEventsProvider(),
+        "AdviseEventAdded",
+        .{ @as(c.EVENTID, 20004), name_ids },
+    ));
+    const failed = try fixture.snapshot(2, 202, failed_name);
+    defer failed.release();
+    fixture.sink.fail_bstr_allocation = true;
+    try testing.expectEqual(c.S_OK, fixture.publish(failed));
+    var failed_turn = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingFailedChromeEventMessage;
+    _ = c.DispatchMessageW(&failed_turn);
+
+    try testing.expectEqual(@as(usize, 0), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.property_raises);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.bstr_allocation_attempts);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.bstr_frees);
+    try testing.expect(fixture.sink.provider.eventDeliveryPending());
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+
+    const recovered = try fixture.snapshot(3, 303, recovered_name);
+    defer recovered.release();
+    fixture.sink.fail_bstr_allocation = false;
+    fixture.sink.expected_name = recovered_name;
+    try testing.expectEqual(c.S_OK, fixture.publish(recovered));
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+    var recovered_turn = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingRecoveredChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    _ = c.DispatchMessageW(&recovered_turn);
+
+    try testing.expectEqual(@as(usize, 1), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.property_raises);
+    try testing.expectEqual(@as(usize, 3), fixture.sink.bstr_allocation_attempts);
+    try testing.expectEqual(@as(usize, 2), fixture.sink.bstr_frees);
+    try testing.expectEqual(@as(usize, 2), fixture.sink.observations);
+    try testing.expect(fixture.sink.observed_names[0]);
+    try testing.expect(fixture.sink.observed_names[1]);
+    try testing.expect(!fixture.sink.provider.eventDeliveryPending());
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    try fixture.owner.expectNotForeground();
+}
+
+test "UIA chrome event reentrant publication queues a distinct next turn" {
+    const testing = std.testing;
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const first_name = std.unicode.utf8ToUtf16LeStringLiteral("First turn");
+    const second_name = std.unicode.utf8ToUtf16LeStringLiteral("Second turn");
+    const fixture = try ChromeEventTabFixture.init(
+        testing.allocator,
+        initial_name,
+        101,
+    );
+    defer fixture.deinit();
+    const first = try fixture.snapshot(2, 202, first_name);
+    defer first.release();
+    const second = try fixture.snapshot(3, 303, second_name);
+    defer second.release();
+    fixture.sink.expected_name = first_name;
+    fixture.sink.reentrant_next = second;
+
+    try testing.expectEqual(c.S_OK, fixture.publish(first));
+    var first_message = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingFirstChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    _ = c.DispatchMessageW(&first_message);
+
+    try testing.expectEqual(c.S_OK, fixture.sink.reentrant_publish_hr);
+    try testing.expectEqual(@as(u64, 3), fixture.tab.uia_chrome_revision);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(u64, 2), fixture.sink.observed_revisions[0]);
+    try testing.expect(fixture.sink.observed_names[0]);
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+
+    var second_message = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingSecondChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    fixture.sink.expected_name = second_name;
+    _ = c.DispatchMessageW(&second_message);
+
+    try testing.expectEqual(@as(usize, 2), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(usize, 2), fixture.sink.observations);
+    try testing.expectEqual(@as(u64, 3), fixture.sink.observed_revisions[1]);
+    try testing.expect(fixture.sink.observed_names[1]);
+    try testing.expect(!fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(!hasUiaChromeEventMessage(fixture.page));
+    try fixture.owner.expectNotForeground();
+}
+
+test "UIA chrome event page teardown cancels a stale queued flush" {
+    const testing = std.testing;
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const published_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Never delivered page",
+    );
+    const fixture = try ChromeEventTabFixture.init(
+        testing.allocator,
+        initial_name,
+        101,
+    );
+    defer fixture.deinit();
+    const published = try fixture.snapshot(2, 202, published_name);
+    defer published.release();
+    fixture.sink.expected_name = published_name;
+
+    try testing.expectEqual(c.S_OK, fixture.publish(published));
+    var stale_message = takeUiaChromeEventMessage(fixture.page) orelse
+        return error.MissingChromeEventMessage;
+    try testing.expect(fixture.sink.provider.publishedEventTurnQueued());
+    try testing.expect(c.DestroyWindow(fixture.page) != 0);
+    try testing.expect(fixture.tab.hwnd == null);
+    try testing.expect(fixture.tab.uia_chrome_provider == null);
+
+    _ = c.DispatchMessageW(&stale_message);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.structure_raises);
+    try testing.expectEqual(@as(usize, 0), fixture.sink.observations);
+    try fixture.owner.expectNotForeground();
+}
+
+test "UIA chrome event nested pump replaces busy turn before safe Tab free" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const CoreApp = @import("../../App.zig");
+    const Fixtures = @import("UiaTestFixtures.zig");
+    const initial_name = std.unicode.utf8ToUtf16LeStringLiteral("Initial page");
+    const published_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Outer turn",
+    );
+    const closing_name = std.unicode.utf8ToUtf16LeStringLiteral(
+        "Nested final turn",
+    );
+
+    var apartment = try Fixtures.ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var owner = try Fixtures.HiddenWindow.init();
+    defer owner.deinit();
+    var classes = try NativeProductionChromeClasses.init();
+    defer classes.deinit();
+
+    var core_app: CoreApp = undefined;
+    core_app.alloc = alloc;
+    var app: App = undefined;
+    app.core_app = &core_app;
+    var window: Window = .{
+        .app = &app,
+        .hwnd = owner.hwnd,
+    };
+    defer window.tabs.deinit(alloc);
+
+    var sink: DestroyingChromeEventTestSink = .{ .alloc = alloc };
+    defer if (sink.tab) |tab| {
+        if (sink.page != null and c.IsWindow(sink.page) != 0)
+            _ = c.DestroyWindow(sink.page);
+        if (tab.uia_chrome_provider != null)
+            tab.detachUiaChromeProvider();
+        tab.initialized = false;
+        tab.* = undefined;
+        alloc.destroy(tab);
+        sink.tab = null;
+    };
+
+    const tab = try alloc.create(Tab);
+    sink.tab = tab;
+    tab.* = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .uia_chrome_provider_id = Accessibility.allocateStableId(),
+    };
+    const page = try classes.createPage(owner.hwnd, tab);
+    sink.page = page;
+    tab.initialized = true;
+
+    const initial = try createChromeEventTestSnapshot(
+        alloc,
+        page,
+        owner.hwnd,
+        tab.uia_chrome_provider_id,
+        1,
+        101,
+        initial_name,
+    );
+    defer initial.release();
+    const provider = try UiaChromeProvider.createWithEventSink(
+        alloc,
+        initial,
+        .{
+            .userdata = null,
+            .focus_pane = chromeEventTestFocusPane,
+            .move_divider = chromeEventTestMoveDivider,
+        },
+        sink.eventSink(),
+    );
+    tab.uia_chrome_provider = provider;
+    tab.uia_chrome_revision = 1;
+    sink.provider = provider;
+    try testing.expectEqual(c.S_OK, tabTestComCall(
+        provider.adviseEventsProvider(),
+        "AdviseEventAdded",
+        .{ @as(c.EVENTID, 20002), @as([*c]c.SAFEARRAY, null) },
+    ));
+
+    const simple = provider.simpleProvider();
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        tabTestComCall(simple, "AddRef", .{}),
+    );
+    var provider_hold = true;
+    defer if (provider_hold) {
+        _ = tabTestComCall(simple, "Release", .{});
+    };
+
+    const published = try createChromeEventTestSnapshot(
+        alloc,
+        page,
+        owner.hwnd,
+        tab.uia_chrome_provider_id,
+        2,
+        202,
+        published_name,
+    );
+    defer published.release();
+    const closing = try createChromeEventTestSnapshot(
+        alloc,
+        page,
+        owner.hwnd,
+        tab.uia_chrome_provider_id,
+        3,
+        303,
+        closing_name,
+    );
+    defer closing.release();
+    sink.reentrant_next = closing;
+    const publish_hr = provider.publish(published);
+    try testing.expectEqual(c.S_OK, publish_hr);
+    tab.finishUiaChromePublication(publish_hr, 2, false);
+    try testing.expect(provider.publishedEventTurnQueued());
+
+    var message = takeUiaChromeEventMessage(page) orelse
+        return error.MissingChromeEventMessage;
+    _ = c.DispatchMessageW(&message);
+
+    try testing.expectEqual(@as(usize, 1), sink.structure_raises);
+    try testing.expectEqual(c.S_OK, sink.reentrant_publish_hr);
+    try testing.expectEqual(@as(usize, 1), sink.nested_dispatches);
+    try testing.expect(sink.nested_turn_consumed);
+    try testing.expect(!sink.tab_freed);
+    try testing.expect(sink.tab != null);
+    try testing.expect(provider.publishedEventTurnQueued());
+    var replacement = takeUiaChromeEventMessage(page) orelse
+        return error.MissingReplacementChromeEventMessage;
+    try testing.expect(!hasUiaChromeEventMessage(page));
+    _ = c.DispatchMessageW(&replacement);
+
+    try testing.expectEqual(@as(usize, 2), sink.structure_raises);
+    try testing.expectEqual(@as(usize, 0), sink.unexpected_raises);
+    try testing.expect(sink.destroy_succeeded);
+    try testing.expect(sink.detached_before_free);
+    try testing.expect(sink.tab_freed);
+    try testing.expect(sink.tab == null);
+    try testing.expect(c.IsWindow(page) == 0);
+    try testing.expect(!hasUiaChromeEventMessage(page));
+    try testing.expect(!provider.publishedEventTurnQueued());
+    try testing.expect(provider.wmGetObject(0, c.UiaRootObjectId) == null);
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        tabTestComCall(simple, "Release", .{}),
+    );
+    provider_hold = false;
+    try owner.expectNotForeground();
 }
 
 test "Win32 Tab UIA chrome native production lifecycle composes and detaches" {

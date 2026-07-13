@@ -33,7 +33,18 @@ const uia_e_element_not_available: c.HRESULT = @bitCast(
 );
 
 const Tabs = tab_model.Model(*Tab);
-const AccessibilityEvent = enum { none, name, reorder, selection, state };
+const AccessibilityEvent = enum { none, name, reorder, selection, pane, state };
+const NativeTabAccessibilitySignal = enum { selection, state };
+
+fn nativeTabAccessibilitySignal(
+    event: AccessibilityEvent,
+) ?NativeTabAccessibilitySignal {
+    return switch (event) {
+        .selection => .selection,
+        .state => .state,
+        .none, .name, .reorder, .pane => null,
+    };
+}
 const NamedControl = struct {
     hwnd: c.HWND,
     name: []const u8,
@@ -55,6 +66,10 @@ drag_tab: ?*Tab = null,
 /// ControllerFor is rebuilt only after native child order or provider
 /// ownership changes, never for ordinary pane/name/geometry refreshes.
 tab_relations_current: bool = false,
+/// Nestable native/MSAA/UIA composition transaction. Chrome snapshots may be
+/// published inside this boundary, but their externally reentrant event turns
+/// cannot run until the outermost transaction has committed every layer.
+uia_chrome_event_deferral_depth: usize = 0,
 fullscreen: bool = false,
 windowed_style: c.DWORD = 0,
 windowed_ex_style: c.DWORD = 0,
@@ -343,7 +358,43 @@ pub fn canFocusSurface(self: *const Window, surface: *const Surface) bool {
         tab.isSurfaceStructurallyVisible(surface);
 }
 
+pub const UiaChromeEventDeferral = struct {
+    window: *Window,
+    active: bool = true,
+
+    pub fn deinit(self: *UiaChromeEventDeferral) void {
+        if (!self.active) return;
+        self.active = false;
+        self.window.endUiaChromeEventDeferral();
+    }
+};
+
+/// Hold exact chrome events behind a complete accessibility composition turn.
+/// The explicit guard keeps future sibling composition sites on the same
+/// nestable transaction boundary instead of duplicating depth bookkeeping.
+pub fn deferUiaChromeEventDelivery(self: *Window) UiaChromeEventDeferral {
+    self.uia_chrome_event_deferral_depth = std.math.add(
+        usize,
+        self.uia_chrome_event_deferral_depth,
+        1,
+    ) catch @panic("Win32 UIA chrome event deferral depth exhausted");
+    return .{ .window = self };
+}
+
+pub fn uiaChromeEventDeliveryDeferred(self: *const Window) bool {
+    return self.uia_chrome_event_deferral_depth > 0;
+}
+
+fn endUiaChromeEventDeferral(self: *Window) void {
+    std.debug.assert(self.uia_chrome_event_deferral_depth > 0);
+    self.uia_chrome_event_deferral_depth -= 1;
+    if (self.uia_chrome_event_deferral_depth != 0) return;
+    for (self.tabs.slice()) |tab| tab.scheduleUiaChromeEventTurn();
+}
+
 fn invalidateAccessibilityGeometry(self: *Window) void {
+    var event_deferral = self.deferUiaChromeEventDelivery();
+    defer event_deferral.deinit();
     for (self.tabs.slice()) |tab| {
         tab.refreshUiaChromeSnapshot();
         var it = tab.tree.iterator();
@@ -373,9 +424,11 @@ fn refreshUiaTextNames(self: *Window) void {
 
 fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
     if (self.hwnd == null or c.IsWindow(self.hwnd) == 0) return;
+    var event_deferral = self.deferUiaChromeEventDelivery();
+    defer event_deferral.deinit();
     switch (event) {
         .none, .name, .reorder => self.refreshUiaTextNames(),
-        .selection, .state => {},
+        .selection, .pane, .state => {},
     }
     for (self.tabs.slice()) |tab| tab.refreshUiaChromeSnapshot();
     if (!self.app.accessibility.available()) return;
@@ -515,6 +568,29 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
 
     self.refreshTabItemRelations();
 
+    if (nativeTabAccessibilitySignal(event)) |signal| {
+        switch (signal) {
+            .selection => if (self.tabs.activeIndex()) |tab_index| {
+                if (tab_index < native_tab_count) {
+                    if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
+                        Accessibility.notifySelectionTarget(target)
+                    else |err|
+                        log.warn("unable to target native tab item error={}", .{err});
+                }
+            },
+            .state => {
+                for (0..@min(self.tabs.count(), native_tab_count)) |tab_index| {
+                    if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
+                        Accessibility.notifyStateChangedTarget(target)
+                    else |err| {
+                        log.warn("unable to target native tab item error={}", .{err});
+                        break;
+                    }
+                }
+            },
+        }
+    }
+
     switch (event) {
         .none => {},
         .name => {
@@ -527,31 +603,24 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
                 }
                 var it = tab.tree.iterator();
                 while (it.next()) |entry| {
-                    Accessibility.notifyNameChanged(entry.view.host_hwnd);
+                    // HwndOverride maps the host HWND to the page fragment's
+                    // Pane. Its exact UIA Name event is published from the
+                    // immutable chrome diff; forwarding the legacy host event
+                    // would make UIAutomationCore report the same sender twice.
                     Accessibility.notifyNameChanged(entry.view.hwnd);
                 }
             }
         },
         .reorder => Accessibility.notifyReorder(self.tab_control),
-        .selection => if (self.tabs.activeIndex()) |tab_index| {
-            if (tab_index < native_tab_count) {
-                if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
-                    Accessibility.notifySelectionTarget(target)
-                else |err|
-                    log.warn("unable to target native tab item error={}", .{err});
-            }
-        },
-        .state => {
-            for (self.tabs.slice(), 0..) |tab, tab_index| {
-                if (tab_index < native_tab_count) {
-                    if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
-                        Accessibility.notifyStateChangedTarget(target)
-                    else |err|
-                        log.warn("unable to target native tab item error={}", .{err});
-                }
+        .selection => {},
+        .pane, .state => {
+            for (self.tabs.slice()) |tab| {
                 var it = tab.tree.iterator();
                 while (it.next()) |entry| {
-                    Accessibility.notifyStateChanged(entry.view.host_hwnd);
+                    // The overridden host is represented by the custom Pane
+                    // and receives exact Offscreen/HasKeyboardFocus changes
+                    // from its page provider. The renderer HWND remains a
+                    // native child and keeps its own legacy state signal.
                     Accessibility.notifyStateChanged(entry.view.hwnd);
                 }
             }
@@ -851,7 +920,6 @@ pub fn newSplit(
     tab.setParentVisible(self.tabs.active() == tab and
         c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
     self.activePaneChanged(tab, false);
-    self.refreshAccessibility(.reorder);
     if (self.tabs.active() == tab) surface.focusTarget();
     return surface;
 }
@@ -953,7 +1021,6 @@ pub fn destroySurface(self: *Window, surface: *Surface) void {
         tab.setParentVisible(self.tabs.active() == tab and
             c.IsWindowVisible(self.hwnd) != 0 and c.IsIconic(self.hwnd) == 0);
         self.activePaneChanged(tab, false);
-        self.refreshAccessibility(.reorder);
         if (self.tabs.active() == tab) successor.focusTarget();
         return;
     }
@@ -1472,7 +1539,9 @@ fn activePaneChanged(self: *Window, tab: *Tab, focus: bool) void {
     tab.layout();
     self.updateWindowTitle();
     self.refreshTabOverview();
-    self.refreshAccessibility(.selection);
+    // The native TabItem selection did not change. Refresh pane annotations
+    // and chrome events without emitting a spurious native selection signal.
+    self.refreshAccessibility(.pane);
     if (focus) self.focusActive();
 }
 
@@ -2581,6 +2650,20 @@ fn pumpNativeTabWinEvent(
         );
     }
     return c.GetTickCount64() <= deadline;
+}
+
+test "UIA chrome event pane refresh never signals native tab selection" {
+    const testing = std.testing;
+
+    try testing.expectEqual(
+        NativeTabAccessibilitySignal.selection,
+        nativeTabAccessibilitySignal(.selection).?,
+    );
+    try testing.expectEqual(
+        NativeTabAccessibilitySignal.state,
+        nativeTabAccessibilitySignal(.state).?,
+    );
+    try testing.expectEqual(null, nativeTabAccessibilitySignal(.pane));
 }
 
 test "SysTabControl32 UIA preserves native selection and page relations" {

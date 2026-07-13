@@ -523,10 +523,8 @@ fn childAt(self: *const UiaChromeModel, range: Range, offset: u32) ?Element {
 
 pub const Property = enum {
     name,
-    automation_id,
     bounds,
     offscreen,
-    enabled,
     focus,
 };
 
@@ -551,52 +549,126 @@ pub const Diff = struct {
     }
 };
 
+/// Selects only the signals that the caller has listeners for. An empty mask,
+/// or a structure-only mask, performs no allocation.
+pub const DiffMask = packed struct(u5) {
+    structure: bool = false,
+    name: bool = false,
+    bounds: bool = false,
+    offscreen: bool = false,
+    focus: bool = false,
+
+    pub const all: DiffMask = .{
+        .structure = true,
+        .name = true,
+        .bounds = true,
+        .offscreen = true,
+        .focus = true,
+    };
+
+    fn wantsProperties(self: DiffMask) bool {
+        return self.name or self.bounds or self.offscreen or self.focus;
+    }
+};
+
 /// Compute post-publication signals from two complete immutable values. On
 /// allocation failure no partial Diff escapes and both snapshots are untouched.
+/// Property changes are grouped in deterministic signal order: name, bounds,
+/// offscreen, then focus loss followed by focus gain. Within each property,
+/// the root precedes retained nodes in the old snapshot's visual DFS order.
 pub fn diff(
     alloc: Allocator,
     old: *const UiaChromeModel,
     new: *const UiaChromeModel,
+    mask: DiffMask,
 ) Allocator.Error!Diff {
     var properties: std.ArrayList(PropertyChange) = .empty;
     defer properties.deinit(alloc);
 
-    if (!std.mem.eql(u16, old.root.name, new.root.name))
-        try properties.append(alloc, .{ .subject = .root, .property = .name });
-    if (!std.mem.eql(u16, old.root.automation_id, new.root.automation_id))
-        try properties.append(alloc, .{ .subject = .root, .property = .automation_id });
-    if (!old.root.bounds.eql(new.root.bounds))
-        try properties.append(alloc, .{ .subject = .root, .property = .bounds });
-    if (old.root.offscreen != new.root.offscreen)
-        try properties.append(alloc, .{ .subject = .root, .property = .offscreen });
+    var new_index: std.AutoHashMapUnmanaged(NodeKey, u32) = .empty;
+    defer new_index.deinit(alloc);
+    if (mask.wantsProperties()) {
+        try new_index.ensureTotalCapacity(alloc, @intCast(new.nodes.len));
+        for (new.nodes, 0..) |_, index| {
+            const result = new_index.getOrPutAssumeCapacity(
+                new.nodeKey(@intCast(index)),
+            );
+            std.debug.assert(!result.found_existing);
+            result.value_ptr.* = @intCast(index);
+        }
+    }
 
-    for (old.nodes, 0..) |old_node, old_index| {
-        const key = old.nodeKey(@intCast(old_index));
-        const new_index = new.resolve(key) orelse continue;
-        const new_node = new.nodes[new_index];
-        const subject: Subject = .{ .node = key };
-        if (!std.mem.eql(u16, old_node.name, new_node.name))
-            try properties.append(alloc, .{ .subject = subject, .property = .name });
-        if (!std.mem.eql(u16, old_node.automation_id, new_node.automation_id))
-            try properties.append(alloc, .{ .subject = subject, .property = .automation_id });
-        if (!old_node.bounds.eql(new_node.bounds))
-            try properties.append(alloc, .{ .subject = subject, .property = .bounds });
-        if (old_node.offscreen != new_node.offscreen)
-            try properties.append(alloc, .{ .subject = subject, .property = .offscreen });
-        if (old_node.enabled != new_node.enabled)
-            try properties.append(alloc, .{ .subject = subject, .property = .enabled });
-        if (old_node.kind == .pane and
-            old_node.target.pane.focused != new_node.target.pane.focused)
-        {
-            try properties.append(alloc, .{ .subject = subject, .property = .focus });
+    if (mask.name) {
+        if (!std.mem.eql(u16, old.root.name, new.root.name))
+            try properties.append(alloc, .{ .subject = .root, .property = .name });
+        for (old.nodes, 0..) |old_node, old_node_index| {
+            if (old_node.kind == .divider) continue;
+            const key = old.nodeKey(@intCast(old_node_index));
+            const retained_index = new_index.get(key) orelse continue;
+            if (!std.mem.eql(u16, old_node.name, new.nodes[retained_index].name))
+                try properties.append(alloc, .{
+                    .subject = .{ .node = key },
+                    .property = .name,
+                });
+        }
+    }
+
+    if (mask.bounds) {
+        if (!old.root.bounds.eql(new.root.bounds))
+            try properties.append(alloc, .{ .subject = .root, .property = .bounds });
+        for (old.nodes, 0..) |old_node, old_node_index| {
+            const key = old.nodeKey(@intCast(old_node_index));
+            const retained_index = new_index.get(key) orelse continue;
+            if (!old_node.bounds.eql(new.nodes[retained_index].bounds))
+                try properties.append(alloc, .{
+                    .subject = .{ .node = key },
+                    .property = .bounds,
+                });
+        }
+    }
+
+    if (mask.offscreen) {
+        if (old.root.offscreen != new.root.offscreen)
+            try properties.append(alloc, .{ .subject = .root, .property = .offscreen });
+        for (old.nodes, 0..) |old_node, old_node_index| {
+            const key = old.nodeKey(@intCast(old_node_index));
+            const retained_index = new_index.get(key) orelse continue;
+            if (old_node.offscreen != new.nodes[retained_index].offscreen)
+                try properties.append(alloc, .{
+                    .subject = .{ .node = key },
+                    .property = .offscreen,
+                });
+        }
+    }
+
+    if (mask.focus) {
+        // Losing focus is published before gaining focus so a client never
+        // observes two retained panes as focused while consuming the batch.
+        inline for (.{ true, false }) |old_focused| {
+            for (old.nodes, 0..) |old_node, old_node_index| {
+                if (old_node.kind != .pane or
+                    old_node.target.pane.focused != old_focused)
+                {
+                    continue;
+                }
+                const key = old.nodeKey(@intCast(old_node_index));
+                const retained_index = new_index.get(key) orelse continue;
+                const new_focused = new.nodes[retained_index].target.pane.focused;
+                if (new_focused == old_focused) continue;
+                try properties.append(alloc, .{
+                    .subject = .{ .node = key },
+                    .property = .focus,
+                });
+            }
         }
     }
 
     return .{
         .alloc = alloc,
-        .structure_changed = old.provider_id != new.provider_id or
-            old.root.hwnd != new.root.hwnd or
-            !navigableGraphEql(old, new),
+        .structure_changed = mask.structure and
+            (old.provider_id != new.provider_id or
+                old.root.hwnd != new.root.hwnd or
+                !navigableGraphEql(old, new)),
         .properties = try properties.toOwnedSlice(alloc),
     };
 }
@@ -1028,6 +1100,22 @@ fn nestedSource(
     };
 }
 
+fn twoPaneSource(nodes: []const SourceNode, generation: u64) Source {
+    return .{
+        .provider_id = 0xFEDCBA9876543210,
+        .revision = 7,
+        .structure_generation = generation,
+        .root = .{
+            .name = test_root_name,
+            .automation_id = test_root_id,
+            .hwnd = 99,
+            .bounds = .{ .x = -200, .y = -100, .width = 300, .height = 200 },
+        },
+        .nodes = nodes,
+        .root_node = 2,
+    };
+}
+
 fn testGroupId(generation: u64, handle_index: u32) u64 {
     return (generation << 32) | handle_index;
 }
@@ -1048,12 +1136,45 @@ fn adversarialNodes(generation: u64) [5]SourceNode {
     };
 }
 
+fn twoPaneNodes(generation: u64) [3]SourceNode {
+    return .{
+        testPane(101, test_pane_a_name, .{ .x = -200, .y = -100, .width = 149, .height = 100 }),
+        testPane(202, test_pane_b_name, .{ .x = -49, .y = -100, .width = 149, .height = 100 }),
+        testSplit(testGroupId(generation, 3), testDividerId(generation, 3), 3, .horizontal, 0, 1, .{ .x = -200, .y = -100, .width = 300, .height = 100 }, .{ .x = -51, .y = -100, .width = 2, .height = 100 }),
+    };
+}
+
 fn expectNode(element: ?Element) !u32 {
     const value = element orelse return error.TestExpectedEqual;
     return switch (value) {
         .root => error.TestExpectedEqual,
         .node => |index| index,
     };
+}
+
+fn testPropertyChange(
+    kind: NodeKind,
+    id: u64,
+    generation: ?u64,
+    property: Property,
+) PropertyChange {
+    return .{
+        .subject = .{ .node = .{
+            .kind = kind,
+            .id = id,
+            .generation = generation,
+        } },
+        .property = property,
+    };
+}
+
+fn expectPropertyChanges(
+    expected: []const PropertyChange,
+    actual: []const PropertyChange,
+) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |expected_change, actual_change|
+        try testing.expectEqualDeep(expected_change, actual_change);
 }
 
 test "UIA chrome model nested visual order and navigation" {
@@ -1256,57 +1377,210 @@ test "UIA chrome model focus runtime IDs Unicode and negative zero geometry" {
     try testing.expect(!model.nodes[pane_c_index].bounds.contains(0, 0));
 }
 
-test "UIA chrome model diff is value based and transactional" {
+test "UIA chrome model diff emits mapped retained properties in deterministic order" {
+    const generation = 30;
+    const changed_root_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed tab");
+    const changed_group_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed group");
+    const changed_pane_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed pane");
+    const ignored_id = std.unicode.utf8ToUtf16LeStringLiteral("changed-id");
+    const ignored_divider_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed divider");
+
     var old_nodes = adversarialNodes(30);
     var new_nodes = adversarialNodes(30);
     old_nodes[1].pane.active = true;
     old_nodes[1].pane.focused = true;
     new_nodes[2].pane.active = true;
     new_nodes[2].pane.focused = true;
-    new_nodes[1].pane.name = std.unicode.utf8ToUtf16LeStringLiteral("Renamed \u{1F642}");
+    new_nodes[4].split.group_name = changed_group_name;
+    new_nodes[4].split.bounds.y += 3;
+    new_nodes[1].pane.name = changed_pane_name;
+    new_nodes[1].pane.automation_id = ignored_id;
+    new_nodes[1].pane.enabled = false;
+    new_nodes[3].split.divider_name = ignored_divider_name;
+    new_nodes[3].split.divider_automation_id = ignored_id;
+    new_nodes[3].split.divider_bounds.x += 1;
     new_nodes[2].pane.bounds.x += 2;
+    new_nodes[0].pane.offscreen = true;
 
-    var old = try UiaChromeModel.init(testing.allocator, nestedSource(&old_nodes, 30, null));
+    const old_source = nestedSource(&old_nodes, generation, null);
+    var new_source = nestedSource(&new_nodes, generation, null);
+    new_source.root.name = changed_root_name;
+    new_source.root.automation_id = ignored_id;
+    new_source.root.bounds.x += 1;
+
+    var old = try UiaChromeModel.init(testing.allocator, old_source);
     defer old.deinit();
-    var new = try UiaChromeModel.init(testing.allocator, nestedSource(&new_nodes, 30, null));
+    var new = try UiaChromeModel.init(testing.allocator, new_source);
     defer new.deinit();
-    var changes = try diff(testing.allocator, &old, &new);
+    var changes = try diff(testing.allocator, &old, &new, .all);
     defer changes.deinit();
 
     try testing.expect(!changes.structure_changed);
-    var names: usize = 0;
-    var bounds: usize = 0;
-    var focus: usize = 0;
-    for (changes.properties) |change| switch (change.property) {
-        .name => names += 1,
-        .bounds => bounds += 1,
-        .focus => focus += 1,
-        else => {},
+    const expected = [_]PropertyChange{
+        .{ .subject = .root, .property = .name },
+        testPropertyChange(.split_group, testGroupId(generation, 4), generation, .name),
+        testPropertyChange(.pane, 101, null, .name),
+        .{ .subject = .root, .property = .bounds },
+        testPropertyChange(.split_group, testGroupId(generation, 4), generation, .bounds),
+        testPropertyChange(.divider, testDividerId(generation, 3), generation, .bounds),
+        testPropertyChange(.pane, 202, null, .bounds),
+        testPropertyChange(.pane, 303, null, .offscreen),
+        testPropertyChange(.pane, 101, null, .focus),
+        testPropertyChange(.pane, 202, null, .focus),
     };
-    try testing.expectEqual(@as(usize, 1), names);
-    try testing.expectEqual(@as(usize, 1), bounds);
-    try testing.expectEqual(@as(usize, 2), focus);
+    try expectPropertyChanges(&expected, changes.properties);
+}
 
-    var identical = try diff(testing.allocator, &new, &new);
+test "UIA chrome model diff mask allocates and reports only requested signals" {
+    const generation = 34;
+    const changed_root_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed tab");
+    const changed_pane_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed pane");
+    var old_nodes = adversarialNodes(generation);
+    var new_nodes = adversarialNodes(generation);
+    old_nodes[1].pane.active = true;
+    old_nodes[1].pane.focused = true;
+    new_nodes[2].pane.active = true;
+    new_nodes[2].pane.focused = true;
+    new_nodes[1].pane.name = changed_pane_name;
+    const old_source = nestedSource(&old_nodes, generation, null);
+    var new_source = nestedSource(&new_nodes, generation, null);
+    new_source.provider_id += 1;
+    new_source.root.name = changed_root_name;
+
+    var old = try UiaChromeModel.init(testing.allocator, old_source);
+    defer old.deinit();
+    var new = try UiaChromeModel.init(testing.allocator, new_source);
+    defer new.deinit();
+
+    var no_alloc = testing.FailingAllocator.init(
+        testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    var none = try diff(no_alloc.allocator(), &old, &new, .{});
+    defer none.deinit();
+    try testing.expect(!none.structure_changed);
+    try expectPropertyChanges(&.{}, none.properties);
+
+    var structure_no_alloc = testing.FailingAllocator.init(
+        testing.allocator,
+        .{ .fail_index = 0 },
+    );
+    var structure = try diff(
+        structure_no_alloc.allocator(),
+        &old,
+        &new,
+        .{ .structure = true },
+    );
+    defer structure.deinit();
+    try testing.expect(structure.structure_changed);
+    try expectPropertyChanges(&.{}, structure.properties);
+
+    var names = try diff(testing.allocator, &old, &new, .{ .name = true });
+    defer names.deinit();
+    try testing.expect(!names.structure_changed);
+    const expected_names = [_]PropertyChange{
+        .{ .subject = .root, .property = .name },
+        testPropertyChange(.pane, 101, null, .name),
+    };
+    try expectPropertyChanges(&expected_names, names.properties);
+
+    var focus = try diff(testing.allocator, &old, &new, .{ .focus = true });
+    defer focus.deinit();
+    try testing.expect(!focus.structure_changed);
+    const expected_focus = [_]PropertyChange{
+        testPropertyChange(.pane, 101, null, .focus),
+        testPropertyChange(.pane, 202, null, .focus),
+    };
+    try expectPropertyChanges(&expected_focus, focus.properties);
+}
+
+test "UIA chrome model diff deduplicates no-op and unmapped metadata churn" {
+    const generation = 35;
+    const changed_id = std.unicode.utf8ToUtf16LeStringLiteral("changed-id");
+    const changed_divider_name = std.unicode.utf8ToUtf16LeStringLiteral("Changed divider");
+    const source_nodes = adversarialNodes(generation);
+    var changed_nodes = adversarialNodes(generation);
+    changed_nodes[1].pane.automation_id = changed_id;
+    changed_nodes[1].pane.enabled = false;
+    changed_nodes[3].split.group_automation_id = changed_id;
+    changed_nodes[3].split.enabled = false;
+    changed_nodes[3].split.divider_name = changed_divider_name;
+    changed_nodes[3].split.divider_automation_id = changed_id;
+
+    const old_source = nestedSource(&source_nodes, generation, null);
+    var new_source = nestedSource(&changed_nodes, generation, null);
+    new_source.revision += 1;
+    new_source.root.automation_id = changed_id;
+    var old = try UiaChromeModel.init(testing.allocator, old_source);
+    defer old.deinit();
+    var new = try UiaChromeModel.init(testing.allocator, new_source);
+    defer new.deinit();
+
+    var identical = try diff(testing.allocator, &old, &old, .all);
     defer identical.deinit();
     try testing.expect(!identical.structure_changed);
-    try testing.expectEqual(@as(usize, 0), identical.properties.len);
+    try expectPropertyChanges(&.{}, identical.properties);
 
-    var zoom_nodes = adversarialNodes(31);
-    zoom_nodes[2].pane.focused = true;
+    var unmapped = try diff(testing.allocator, &old, &new, .all);
+    defer unmapped.deinit();
+    try testing.expect(!unmapped.structure_changed);
+    try expectPropertyChanges(&.{}, unmapped.properties);
+}
+
+test "UIA chrome model diff detects split and pane add remove exactly once" {
+    const two_nodes = twoPaneNodes(40);
+    const three_nodes = adversarialNodes(41);
+    var two = try UiaChromeModel.init(testing.allocator, twoPaneSource(&two_nodes, 40));
+    defer two.deinit();
+    var three = try UiaChromeModel.init(testing.allocator, nestedSource(&three_nodes, 41, null));
+    defer three.deinit();
+
+    var added = try diff(testing.allocator, &two, &three, .all);
+    defer added.deinit();
+    try testing.expect(added.structure_changed);
+    try expectPropertyChanges(&.{}, added.properties);
+
+    var removed = try diff(testing.allocator, &three, &two, .all);
+    defer removed.deinit();
+    try testing.expect(removed.structure_changed);
+    try expectPropertyChanges(&.{}, removed.properties);
+}
+
+test "UIA chrome model diff zoom and restore visible membership" {
+    var normal_nodes = adversarialNodes(50);
+    normal_nodes[2].pane.active = true;
+    normal_nodes[2].pane.focused = true;
+    var zoom_nodes = adversarialNodes(51);
     zoom_nodes[2].pane.active = true;
-    zoom_nodes[1].pane.name = new_nodes[1].pane.name;
-    zoom_nodes[2].pane.bounds.x += 2;
-    var zoomed = try UiaChromeModel.init(testing.allocator, nestedSource(&zoom_nodes, 31, 202));
+    zoom_nodes[2].pane.focused = true;
+    var restore_nodes = adversarialNodes(52);
+    restore_nodes[2].pane.active = true;
+    restore_nodes[2].pane.focused = true;
+
+    var normal = try UiaChromeModel.init(testing.allocator, nestedSource(&normal_nodes, 50, null));
+    defer normal.deinit();
+    var zoomed = try UiaChromeModel.init(testing.allocator, nestedSource(&zoom_nodes, 51, 202));
     defer zoomed.deinit();
-    var zoom_changes = try diff(testing.allocator, &new, &zoomed);
+    var restored = try UiaChromeModel.init(testing.allocator, nestedSource(&restore_nodes, 52, null));
+    defer restored.deinit();
+
+    var zoom_changes = try diff(testing.allocator, &normal, &zoomed, .all);
     defer zoom_changes.deinit();
     try testing.expect(zoom_changes.structure_changed);
-    var hidden_offscreen: usize = 0;
-    for (zoom_changes.properties) |change| {
-        if (change.property == .offscreen) hidden_offscreen += 1;
-    }
-    try testing.expectEqual(@as(usize, 2), hidden_offscreen);
+    const hidden = [_]PropertyChange{
+        testPropertyChange(.pane, 101, null, .offscreen),
+        testPropertyChange(.pane, 303, null, .offscreen),
+    };
+    try expectPropertyChanges(&hidden, zoom_changes.properties);
+
+    var restore_changes = try diff(testing.allocator, &zoomed, &restored, .all);
+    defer restore_changes.deinit();
+    try testing.expect(restore_changes.structure_changed);
+    const revealed = [_]PropertyChange{
+        testPropertyChange(.pane, 101, null, .offscreen),
+        testPropertyChange(.pane, 303, null, .offscreen),
+    };
+    try expectPropertyChanges(&revealed, restore_changes.properties);
 }
 
 test "UIA chrome model rejects malformed and overflowing source" {
@@ -1393,21 +1667,54 @@ test "UIA chrome model allocation failures do not leak or publish partial state"
     try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{});
 }
 
-test "UIA chrome model diff allocation failures do not leak" {
-    const source_nodes = adversarialNodes(11);
+test "UIA chrome model diff is transactional at every allocation failure" {
+    var source_nodes = adversarialNodes(11);
+    source_nodes[1].pane.active = true;
+    source_nodes[1].pane.focused = true;
     var old = try UiaChromeModel.init(testing.allocator, nestedSource(&source_nodes, 11, null));
     defer old.deinit();
     var changed_nodes = adversarialNodes(11);
+    changed_nodes[2].pane.active = true;
+    changed_nodes[2].pane.focused = true;
     changed_nodes[1].pane.name = std.unicode.utf8ToUtf16LeStringLiteral("changed");
     changed_nodes[2].pane.bounds.x += 1;
+    changed_nodes[0].pane.offscreen = true;
     var new = try UiaChromeModel.init(testing.allocator, nestedSource(&changed_nodes, 11, null));
     defer new.deinit();
 
     const Harness = struct {
+        fn expectInputsUnchanged(a: *const UiaChromeModel, b: *const UiaChromeModel) !void {
+            const old_a = a.resolve(.{ .kind = .pane, .id = 101, .generation = null }).?;
+            const new_a = b.resolve(.{ .kind = .pane, .id = 101, .generation = null }).?;
+            const new_b = b.resolve(.{ .kind = .pane, .id = 202, .generation = null }).?;
+            const new_c = b.resolve(.{ .kind = .pane, .id = 303, .generation = null }).?;
+            try testing.expectEqualSlices(u16, test_pane_a_name, a.nodes[old_a].name);
+            try testing.expect(a.nodes[old_a].target.pane.focused);
+            try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("changed"), b.nodes[new_a].name);
+            try testing.expect(!b.nodes[new_a].target.pane.focused);
+            try testing.expect(b.nodes[new_b].target.pane.focused);
+            try testing.expectEqual(@as(f64, -48), b.nodes[new_b].bounds.x);
+            try testing.expect(b.nodes[new_c].offscreen);
+        }
+
         fn run(alloc: Allocator, a: *const UiaChromeModel, b: *const UiaChromeModel) !void {
-            var result = try diff(alloc, a, b);
+            var result = diff(alloc, a, b, .all) catch |err| {
+                try expectInputsUnchanged(a, b);
+                return err;
+            };
             defer result.deinit();
+            try expectInputsUnchanged(a, b);
+            try testing.expect(!result.structure_changed);
+            const expected = [_]PropertyChange{
+                testPropertyChange(.pane, 101, null, .name),
+                testPropertyChange(.pane, 202, null, .bounds),
+                testPropertyChange(.pane, 303, null, .offscreen),
+                testPropertyChange(.pane, 101, null, .focus),
+                testPropertyChange(.pane, 202, null, .focus),
+            };
+            try expectPropertyChanges(&expected, result.properties);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{ &old, &new });
+    try Harness.expectInputsUnchanged(&old, &new);
 }
