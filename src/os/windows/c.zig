@@ -46,6 +46,16 @@ test {
     _ = c.UIA_LiveSettingPropertyId;
     _ = c.ProviderOptions_UseComThreading;
     _ = c.IUIAutomation;
+    _ = c.IUIAutomation5;
+    _ = c.IUIAutomationEventHandler;
+    _ = c.IUIAutomationNotificationEventHandler;
+    _ = c.IUIAutomationTextPattern;
+    _ = c.IUIAutomationTextRange;
+    _ = c.IID_IUIAutomation5;
+    _ = c.IID_IUIAutomationEventHandler;
+    _ = c.IID_IUIAutomationNotificationEventHandler;
+    _ = c.IID_IUIAutomationTextPattern;
+    _ = c.CLSID_CUIAutomation8;
     _ = c.D3D11CreateDevice;
     _ = c.D3DCompile;
 }

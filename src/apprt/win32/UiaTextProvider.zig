@@ -122,21 +122,56 @@ event_baseline: ?*Snapshot.Shared = null,
 echo_fifo: UiaTextEvents.EchoFifo,
 event_sink: EventSink = .{},
 events_armed: bool = false,
+fallback_epoch: u64 = 0,
 flushing_events: bool = false,
+notification_suppressed: bool = true,
 event_subscriptions: EventSubscriptions = .{},
 detached: bool = false,
 
-const EventSubscriptions = struct {
-    text: u32 = 0,
-    selection: u32 = 0,
-    layout: u32 = 0,
-    notification: u32 = 0,
+const EventSlot = struct {
+    count: u32 = 0,
+    epoch: u64 = 0,
+    baseline: ?*Snapshot.Shared = null,
 
-    fn count(self: EventSubscriptions) u64 {
-        return @as(u64, self.text) + self.selection + self.layout + self.notification;
+    fn active(self: *const EventSlot) bool {
+        return self.count > 0;
     }
 
-    fn slot(self: *EventSubscriptions, event_id: c.EVENTID) ?*u32 {
+    fn matches(self: *const EventSlot, epoch: u64) bool {
+        return self.active() and self.epoch == epoch;
+    }
+
+    fn replaceBaseline(self: *EventSlot, snapshot: *Snapshot.Shared) void {
+        if (self.baseline) |current| {
+            if (current.value.generation > snapshot.value.generation) return;
+            if (current == snapshot) return;
+        }
+        snapshot.addRef();
+        const previous = self.baseline;
+        self.baseline = snapshot;
+        if (previous) |value| value.release();
+    }
+
+    fn clearBaseline(self: *EventSlot) void {
+        if (self.baseline) |previous| {
+            self.baseline = null;
+            previous.release();
+        }
+    }
+};
+
+const EventSubscriptions = struct {
+    text: EventSlot = .{},
+    selection: EventSlot = .{},
+    layout: EventSlot = .{},
+    notification: EventSlot = .{},
+
+    fn count(self: EventSubscriptions) u64 {
+        return @as(u64, self.text.count) + self.selection.count +
+            self.layout.count + self.notification.count;
+    }
+
+    fn slot(self: *EventSubscriptions, event_id: c.EVENTID) ?*EventSlot {
         return switch (event_id) {
             text_changed_event_id => &self.text,
             text_selection_changed_event_id => &self.selection,
@@ -144,6 +179,33 @@ const EventSubscriptions = struct {
             notification_event_id => &self.notification,
             else => null,
         };
+    }
+
+    fn clearBaselines(self: *EventSubscriptions) void {
+        self.text.clearBaseline();
+        self.selection.clearBaseline();
+        self.layout.clearBaseline();
+        self.notification.clearBaseline();
+    }
+};
+
+const EventSlotCapture = struct {
+    epoch: u64 = 0,
+    baseline: ?*Snapshot.Shared = null,
+
+    fn init(slot: *const EventSlot) EventSlotCapture {
+        if (!slot.active()) return .{};
+        const baseline = slot.baseline;
+        if (baseline) |snapshot| snapshot.addRef();
+        return .{
+            .epoch = slot.epoch,
+            .baseline = baseline,
+        };
+    }
+
+    fn deinit(self: *EventSlotCapture) void {
+        if (self.baseline) |snapshot| snapshot.release();
+        self.* = undefined;
     }
 };
 
@@ -234,8 +296,43 @@ pub fn wmGetObject(
 /// the Text document and its standard events remain unchanged.
 pub fn recordInputEcho(self: *UiaTextProvider, input: []const u16) !void {
     self.assertUiThread();
-    if (self.detached or !self.events_armed) return;
+    if (!self.inputEchoEnabled()) return;
     try self.echo_fifo.record(input);
+}
+
+/// Whether the native input path should spend any work preparing echo state.
+/// Keeping this gate at the provider preserves the no-discovered-client input
+/// fast path as well as the output fast path.
+pub fn inputEchoEnabled(self: *const UiaTextProvider) bool {
+    self.assertUiThread();
+    if (!self.eventCollectionEnabled()) return false;
+    const advised = self.event_subscriptions.count();
+    return if (advised > 0)
+        self.event_subscriptions.notification.active()
+    else
+        self.event_baseline != null;
+}
+
+/// Whether native geometry/activity work can produce an observable event.
+/// Snapshot generation remains a core concern and advances independently.
+pub fn eventCollectionEnabled(self: *const UiaTextProvider) bool {
+    self.assertUiThread();
+    return !self.detached and self.events_armed;
+}
+
+/// Mark the native focus/visibility state before its accessibility batch is
+/// flushed. Inactivity suppresses live speech immediately, including when the
+/// corresponding snapshot cannot be built. Reactivation alone is not enough
+/// to resume speech: a coherent focused and visible event baseline must first
+/// publish so output accumulated while inactive cannot be announced on restore.
+pub fn setNotificationActivity(
+    self: *UiaTextProvider,
+    focused: bool,
+    visible: bool,
+) void {
+    self.assertUiThread();
+    if (self.detached) return;
+    if (!focused or !visible) self.notification_suppressed = true;
 }
 
 /// Flush one coalesced batch of accessibility reasons. Snapshot construction,
@@ -246,7 +343,6 @@ pub fn accessibilityChanged(
     self: *UiaTextProvider,
     batch: AccessibilityEvent.Batch,
 ) c.HRESULT {
-    const reasons = batch.reasons;
     self.assertUiThread();
     if (self.detached) return uia_e_element_not_available;
     if (!self.events_armed) return c.S_FALSE;
@@ -259,23 +355,31 @@ pub fn accessibilityChanged(
     self.flushing_events = true;
     defer self.flushing_events = false;
 
-    const advised = self.event_subscriptions.count() > 0;
-    if (!advised) {
-        const globally_listening = self.event_sink.clients_are_listening(
-            self.event_sink.userdata,
-        );
-        if (self.detached or !self.events_armed) return uia_e_element_not_available;
-        if (!globally_listening or self.event_baseline == null) {
-            // IRawElementProviderAdviseEvents counts are the exact per-provider
-            // subscription contract. The process-global fallback is safe only
-            // when an ordinary client query already established the old
-            // snapshot; otherwise a first post-discovery mutation cannot be
-            // compared truthfully and must not become its own baseline.
-            self.setEventsArmed(false);
-            return c.S_FALSE;
-        }
+    return if (self.event_subscriptions.count() > 0)
+        self.accessibilityChangedAdvised(batch)
+    else
+        self.accessibilityChangedFallback(batch);
+}
+
+fn accessibilityChangedFallback(
+    self: *UiaTextProvider,
+    batch: AccessibilityEvent.Batch,
+) c.HRESULT {
+    const reasons = batch.reasons;
+    const fallback_epoch = self.fallback_epoch;
+    const globally_listening = self.event_sink.clients_are_listening(
+        self.event_sink.userdata,
+    );
+    if (self.detached) return uia_e_element_not_available;
+    if (!self.fallbackMatches(fallback_epoch)) return c.S_OK;
+    if (!globally_listening or self.event_baseline == null) {
+        // IRawElementProviderAdviseEvents counts are the exact per-provider
+        // subscription contract. The process-global fallback is safe only
+        // when an ordinary client query already established the old snapshot;
+        // otherwise a first mutation cannot become its own event baseline.
+        self.setEventsArmed(false);
+        return c.S_FALSE;
     }
-    if (self.detached or !self.events_armed) return uia_e_element_not_available;
 
     var current: ?*Snapshot.Shared = null;
     const snapshot_hr = self.buildSnapshotAtGeneration(batch.generation, &current);
@@ -294,11 +398,177 @@ pub fn accessibilityChanged(
 
     const suppression = self.echo_fifo.planSuppression(delta.output);
     const spoken = delta.output[suppression.omit..];
-    const announce = reasons.output and spoken.len > 0 and
+    const announce = !self.notification_suppressed and
+        reasons.output and spoken.len > 0 and
         previous.value.geometry.focused and
         previous.value.geometry.visible and
         current.?.value.geometry.focused and
         current.?.value.geometry.visible;
+
+    var display: c.BSTR = null;
+    var activity: c.BSTR = null;
+    // Allocate before publication so allocation failure remains transactional.
+    // The immediate native activity latch is revalidated after the standard
+    // callbacks, immediately before live speech is emitted.
+    if (announce) {
+        display = self.event_sink.alloc_bstr(self.event_sink.userdata, spoken) orelse
+            return c.E_OUTOFMEMORY;
+        activity = self.event_sink.alloc_bstr(
+            self.event_sink.userdata,
+            terminal_output_activity,
+        ) orelse {
+            self.event_sink.free_bstr(self.event_sink.userdata, display);
+            return c.E_OUTOFMEMORY;
+        };
+    }
+    defer if (display != null)
+        self.event_sink.free_bstr(self.event_sink.userdata, display);
+    defer if (activity != null)
+        self.event_sink.free_bstr(self.event_sink.userdata, activity);
+
+    if (self.detached) return uia_e_element_not_available;
+    if (!self.fallbackMatches(fallback_epoch)) return c.S_OK;
+
+    self.publishEventSnapshot(current.?);
+    self.echo_fifo.commitSuppression(suppression);
+
+    if (reasons.text and delta.text_changed) {
+        const hr = self.event_sink.raise_automation(
+            self.event_sink.userdata,
+            &self.simple,
+            text_changed_event_id,
+        );
+        if (hr < 0) log.warn("TextChanged raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+        if (!self.fallbackMatches(fallback_epoch)) return c.S_OK;
+    }
+    if (reasons.selection and delta.selection_changed) {
+        const hr = self.event_sink.raise_automation(
+            self.event_sink.userdata,
+            &self.simple,
+            text_selection_changed_event_id,
+        );
+        if (hr < 0) log.warn("TextSelectionChanged raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+        if (!self.fallbackMatches(fallback_epoch)) return c.S_OK;
+    }
+    if (reasons.visible and delta.visible_changed) {
+        const hr = self.event_sink.raise_automation(
+            self.event_sink.userdata,
+            &self.simple,
+            layout_invalidated_event_id,
+        );
+        if (hr < 0) log.warn("LayoutInvalidated raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+        if (!self.fallbackMatches(fallback_epoch)) return c.S_OK;
+    }
+    // Standard UIA callbacks may synchronously hide or unfocus the Surface.
+    if (announce and !self.notification_suppressed) {
+        const hr = self.event_sink.raise_notification(
+            self.event_sink.userdata,
+            &self.simple,
+            c.NotificationKind_ActionCompleted,
+            c.NotificationProcessing_All,
+            display,
+            activity,
+        );
+        if (hr < 0) log.warn("notification raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+    }
+    return c.S_OK;
+}
+
+fn accessibilityChangedAdvised(
+    self: *UiaTextProvider,
+    batch: AccessibilityEvent.Batch,
+) c.HRESULT {
+    const reasons = batch.reasons;
+    var text_slot = EventSlotCapture.init(&self.event_subscriptions.text);
+    defer text_slot.deinit();
+    var selection_slot = EventSlotCapture.init(&self.event_subscriptions.selection);
+    defer selection_slot.deinit();
+    var layout_slot = EventSlotCapture.init(&self.event_subscriptions.layout);
+    defer layout_slot.deinit();
+    var notification_slot = EventSlotCapture.init(
+        &self.event_subscriptions.notification,
+    );
+    defer notification_slot.deinit();
+
+    if ((self.event_subscriptions.text.active() and text_slot.baseline == null) or
+        (self.event_subscriptions.selection.active() and selection_slot.baseline == null) or
+        (self.event_subscriptions.layout.active() and layout_slot.baseline == null) or
+        (self.event_subscriptions.notification.active() and notification_slot.baseline == null))
+    {
+        return uia_e_invalid_operation;
+    }
+
+    var current: ?*Snapshot.Shared = null;
+    const snapshot_hr = self.buildSnapshotAtGeneration(batch.generation, &current);
+    if (snapshot_hr < 0) return snapshot_hr;
+    defer current.?.release();
+    const snapshot = current.?;
+
+    var text_changed = false;
+    if (reasons.text) if (text_slot.baseline) |previous| {
+        var delta = UiaTextEvents.compare(
+            self.alloc,
+            &previous.value,
+            &snapshot.value,
+            .{},
+        ) catch return c.E_OUTOFMEMORY;
+        defer delta.deinit();
+        text_changed = delta.text_changed;
+    };
+
+    var selection_changed = false;
+    if (reasons.selection) if (selection_slot.baseline) |previous| {
+        var delta = UiaTextEvents.compare(
+            self.alloc,
+            &previous.value,
+            &snapshot.value,
+            .{},
+        ) catch return c.E_OUTOFMEMORY;
+        defer delta.deinit();
+        selection_changed = delta.selection_changed;
+    };
+
+    var layout_changed = false;
+    if (reasons.visible) if (layout_slot.baseline) |previous| {
+        var delta = UiaTextEvents.compare(
+            self.alloc,
+            &previous.value,
+            &snapshot.value,
+            .{},
+        ) catch return c.E_OUTOFMEMORY;
+        defer delta.deinit();
+        layout_changed = delta.visible_changed;
+    };
+
+    const notification_relevant =
+        (reasons.text or reasons.output or reasons.visible) and
+        notification_slot.baseline != null;
+    var notification_delta: ?UiaTextEvents.Delta = null;
+    defer if (notification_delta) |*delta| delta.deinit();
+    var suppression: UiaTextEvents.EchoFifo.Suppression = .{
+        .omit = 0,
+        .consume = 0,
+        .clear = false,
+    };
+    var announce = false;
+    var spoken: []const u16 = &.{};
+    if (notification_relevant) {
+        const previous = notification_slot.baseline.?;
+        notification_delta = UiaTextEvents.compare(
+            self.alloc,
+            &previous.value,
+            &snapshot.value,
+            .{ .output = reasons.output },
+        ) catch return c.E_OUTOFMEMORY;
+        suppression = self.echo_fifo.planSuppression(notification_delta.?.output);
+        spoken = notification_delta.?.output[suppression.omit..];
+        announce = !self.notification_suppressed and
+            reasons.output and spoken.len > 0 and
+            previous.value.geometry.focused and
+            previous.value.geometry.visible and
+            snapshot.value.geometry.focused and
+            snapshot.value.geometry.visible;
+    }
 
     var display: c.BSTR = null;
     var activity: c.BSTR = null;
@@ -318,12 +588,36 @@ pub fn accessibilityChanged(
     defer if (activity != null)
         self.event_sink.free_bstr(self.event_sink.userdata, activity);
 
-    if (self.detached or !self.events_armed) return uia_e_element_not_available;
+    if (self.detached) return uia_e_element_not_available;
+    // Exact advice removed during BSTR allocation deliberately abandons this
+    // old boundary. It is not a transactional failure for Surface to restore.
+    if (!self.events_armed) return c.S_OK;
+    self.publishCachedSnapshot(snapshot);
+    if (reasons.text and
+        self.event_subscriptions.text.matches(text_slot.epoch))
+    {
+        self.event_subscriptions.text.replaceBaseline(snapshot);
+    }
+    if (reasons.selection and
+        self.event_subscriptions.selection.matches(selection_slot.epoch))
+    {
+        self.event_subscriptions.selection.replaceBaseline(snapshot);
+    }
+    if (reasons.visible and
+        self.event_subscriptions.layout.matches(layout_slot.epoch))
+    {
+        self.event_subscriptions.layout.replaceBaseline(snapshot);
+    }
+    const notification_published = notification_relevant and
+        self.event_subscriptions.notification.matches(notification_slot.epoch);
+    if (notification_published) {
+        self.event_subscriptions.notification.replaceBaseline(snapshot);
+        self.updateNotificationSuppression(snapshot);
+    }
 
-    self.publishEventSnapshot(current.?);
-    self.echo_fifo.commitSuppression(suppression);
-
-    if (reasons.text and delta.text_changed) {
+    if (text_changed and
+        self.event_subscriptions.text.matches(text_slot.epoch))
+    {
         const hr = self.event_sink.raise_automation(
             self.event_sink.userdata,
             &self.simple,
@@ -332,7 +626,9 @@ pub fn accessibilityChanged(
         if (hr < 0) log.warn("TextChanged raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
         if (self.detached) return c.S_OK;
     }
-    if (reasons.selection and delta.selection_changed) {
+    if (selection_changed and
+        self.event_subscriptions.selection.matches(selection_slot.epoch))
+    {
         const hr = self.event_sink.raise_automation(
             self.event_sink.userdata,
             &self.simple,
@@ -341,7 +637,9 @@ pub fn accessibilityChanged(
         if (hr < 0) log.warn("TextSelectionChanged raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
         if (self.detached) return c.S_OK;
     }
-    if (reasons.visible and delta.visible_changed) {
+    if (layout_changed and
+        self.event_subscriptions.layout.matches(layout_slot.epoch))
+    {
         const hr = self.event_sink.raise_automation(
             self.event_sink.userdata,
             &self.simple,
@@ -350,7 +648,13 @@ pub fn accessibilityChanged(
         if (hr < 0) log.warn("LayoutInvalidated raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
         if (self.detached) return c.S_OK;
     }
-    if (announce) {
+
+    // Standard callbacks can replace the notification subscription and clear
+    // its echo state. Commit only for the exact boundary used to plan it.
+    const notification_matches = notification_published and
+        self.event_subscriptions.notification.matches(notification_slot.epoch);
+    if (notification_matches) self.echo_fifo.commitSuppression(suppression);
+    if (announce and notification_matches and !self.notification_suppressed) {
         const hr = self.event_sink.raise_notification(
             self.event_sink.userdata,
             &self.simple,
@@ -364,9 +668,16 @@ pub fn accessibilityChanged(
     return c.S_OK;
 }
 
+fn fallbackMatches(self: *const UiaTextProvider, epoch: u64) bool {
+    return !self.detached and self.events_armed and
+        self.event_subscriptions.count() == 0 and
+        self.fallback_epoch == epoch;
+}
+
 fn setEventsArmed(self: *UiaTextProvider, armed: bool) void {
     if (self.events_armed == armed) return;
     self.events_armed = armed;
+    self.fallback_epoch +%= 1;
     if (armed) {
         if (self.event_baseline) |previous| {
             self.event_baseline = null;
@@ -375,6 +686,7 @@ fn setEventsArmed(self: *UiaTextProvider, armed: bool) void {
         self.primeEventBaselineFromCache();
     } else {
         self.echo_fifo.clear();
+        self.notification_suppressed = true;
     }
     if (self.callbacks.set_events_armed) |callback| {
         callback(self.callbacks.userdata, armed);
@@ -385,18 +697,29 @@ fn setEventsArmed(self: *UiaTextProvider, armed: bool) void {
 /// calls AdviseEventAdded synchronously while registering a handler, so changes
 /// completed before this returns belong to the baseline while later changes
 /// are represented by armed core reason batches.
-fn primeEventSubscription(self: *UiaTextProvider) c.HRESULT {
+fn primeEventSubscription(
+    self: *UiaTextProvider,
+    slot: *EventSlot,
+    notification: bool,
+) c.HRESULT {
     var current: ?*Snapshot.Shared = null;
     const hr = self.buildCurrentSnapshot(&current);
     if (hr < 0) return hr;
     defer current.?.release();
     if (self.detached or !self.events_armed) return uia_e_element_not_available;
-    self.publishEventSnapshot(current.?);
+    self.publishCachedSnapshot(current.?);
+    slot.epoch +%= 1;
+    slot.replaceBaseline(current.?);
+    if (notification) {
+        self.echo_fifo.clear();
+        self.updateNotificationSuppression(current.?);
+    }
     return c.S_OK;
 }
 
 fn primeEventBaselineFromCache(self: *UiaTextProvider) void {
-    if (!self.events_armed or self.detached or self.event_baseline != null) return;
+    if (!self.events_armed or self.detached or
+        self.event_subscriptions.count() > 0 or self.event_baseline != null) return;
     const cached = self.cached_snapshot orelse return;
     var generation: u64 = 0;
     if (self.callbacks.generation(self.callbacks.userdata, &generation) < 0 or
@@ -406,6 +729,7 @@ fn primeEventBaselineFromCache(self: *UiaTextProvider) void {
     }
     cached.addRef();
     self.event_baseline = cached;
+    self.updateNotificationSuppression(cached);
 }
 
 /// Construct or retain a snapshot at the currently observed generation
@@ -531,14 +855,42 @@ fn publishEventSnapshot(
     self: *UiaTextProvider,
     snapshot: *Snapshot.Shared,
 ) void {
+    self.publishCachedSnapshot(snapshot);
+    if (self.event_baseline) |current| {
+        if (current.value.generation > snapshot.value.generation) return;
+        if (current != snapshot) {
+            snapshot.addRef();
+            self.event_baseline = snapshot;
+            current.release();
+        }
+    } else {
+        snapshot.addRef();
+        self.event_baseline = snapshot;
+    }
+    self.updateNotificationSuppression(snapshot);
+}
+
+/// Publish query cache state without allowing a reentrant newer snapshot to be
+/// overwritten by the outer event batch that triggered the callback.
+fn publishCachedSnapshot(
+    self: *UiaTextProvider,
+    snapshot: *Snapshot.Shared,
+) void {
+    if (self.cached_snapshot) |current| {
+        if (current.value.generation >= snapshot.value.generation) return;
+    }
     snapshot.addRef();
-    snapshot.addRef();
-    const previous_cache = self.cached_snapshot;
-    const previous_baseline = self.event_baseline;
+    const previous = self.cached_snapshot;
     self.cached_snapshot = snapshot;
-    self.event_baseline = snapshot;
-    if (previous_cache) |previous| previous.release();
-    if (previous_baseline) |previous| previous.release();
+    if (previous) |value| value.release();
+}
+
+fn updateNotificationSuppression(
+    self: *UiaTextProvider,
+    snapshot: *const Snapshot.Shared,
+) void {
+    self.notification_suppressed =
+        !snapshot.value.geometry.focused or !snapshot.value.geometry.visible;
 }
 
 /// Disconnect Surface ownership before HWND/core teardown. Retained ranges
@@ -547,6 +899,7 @@ pub fn detach(self: *UiaTextProvider) void {
     self.assertUiThread();
     if (self.detached) return;
     self.setEventsArmed(false);
+    self.event_subscriptions.clearBaselines();
     self.event_subscriptions = .{};
     self.detached = true;
     const hwnd = self.hwnd;
@@ -606,9 +959,13 @@ fn acquireSnapshot(
         if (generation_hr < 0) return generation_hr;
         if (self.cached_snapshot) |cached| {
             if (cached.value.generation == generation) {
-                if (self.events_armed and self.event_baseline == null) {
+                if (self.events_armed and
+                    self.event_subscriptions.count() == 0 and
+                    self.event_baseline == null)
+                {
                     cached.addRef();
                     self.event_baseline = cached;
+                    self.updateNotificationSuppression(cached);
                 }
                 cached.addRef();
                 output.* = cached;
@@ -640,9 +997,13 @@ fn acquireSnapshot(
         if (candidate.value.generation == current_generation) {
             if (self.cached_snapshot) |previous| previous.release();
             self.cached_snapshot = candidate;
-            if (self.events_armed and self.event_baseline == null) {
+            if (self.events_armed and
+                self.event_subscriptions.count() == 0 and
+                self.event_baseline == null)
+            {
                 candidate.addRef();
                 self.event_baseline = candidate;
+                self.updateNotificationSuppression(candidate);
             }
             candidate.addRef();
             output.* = candidate;
@@ -817,18 +1178,24 @@ fn adviseEventAdded(
     const self = fromAdviseEvents(this);
     self.assertUiThread();
     if (self.detached) return uia_e_element_not_available;
-    const count = self.event_subscriptions.slot(event_id) orelse return c.S_OK;
-    if (count.* == std.math.maxInt(u32)) return c.E_UNEXPECTED;
+    const slot = self.event_subscriptions.slot(event_id) orelse return c.S_OK;
+    if (slot.count == std.math.maxInt(u32)) return c.E_UNEXPECTED;
 
-    if (self.event_subscriptions.count() == 0 or !self.events_armed) {
-        self.setEventsArmed(true);
-        const hr = self.primeEventSubscription();
+    if (!slot.active()) {
+        const first_exact_subscription = self.event_subscriptions.count() == 0;
+        if (!self.events_armed) self.setEventsArmed(true);
+        const notification = event_id == notification_event_id;
+        const hr = self.primeEventSubscription(slot, notification);
         if (hr < 0) {
-            self.setEventsArmed(false);
+            if (first_exact_subscription) self.setEventsArmed(false);
             return hr;
         }
+        slot.count = 1;
+        self.fallback_epoch +%= 1;
+        if (first_exact_subscription and !notification) self.echo_fifo.clear();
+        return c.S_OK;
     }
-    count.* += 1;
+    slot.count += 1;
     return c.S_OK;
 }
 
@@ -840,9 +1207,18 @@ fn adviseEventRemoved(
     const self = fromAdviseEvents(this);
     self.assertUiThread();
     if (self.detached) return uia_e_element_not_available;
-    const count = self.event_subscriptions.slot(event_id) orelse return c.S_OK;
-    if (count.* == 0) return c.S_OK;
-    count.* -= 1;
+    const slot = self.event_subscriptions.slot(event_id) orelse return c.S_OK;
+    if (!slot.active()) return c.S_OK;
+    slot.count -= 1;
+    if (slot.count > 0) return c.S_OK;
+
+    slot.epoch +%= 1;
+    slot.clearBaseline();
+    self.fallback_epoch +%= 1;
+    if (event_id == notification_event_id) {
+        self.echo_fifo.clear();
+        self.notification_suppressed = true;
+    }
     if (self.event_subscriptions.count() == 0) self.setEventsArmed(false);
     return c.S_OK;
 }
@@ -1627,6 +2003,16 @@ const FakeEventSink = struct {
     detach_on_listen: bool = false,
     release_surface_ref: bool = false,
     fail_raises: bool = false,
+    deactivate_notification_on_automation: bool = false,
+    churn_subscription_on_automation: bool = false,
+    churn_subscription_event_id: c.EVENTID = text_changed_event_id,
+    subscription_churn_succeeded: bool = false,
+    churn_subscription_on_bstr: bool = false,
+    readd_subscription_on_bstr: bool = true,
+    churn_owner: ?*EventTestOwner = null,
+    churn_utf8: []const u8 = "",
+    replacement_echo: []const u16 = &.{},
+    prepublication_churn_succeeded: bool = false,
 
     fn eventSink(self: *FakeEventSink) EventSink {
         return .{
@@ -1665,6 +2051,29 @@ const FakeEventSink = struct {
         const owner = fromSimple(provider);
         _ = providerAddRef(owner);
         defer _ = providerRelease(owner);
+        if (self.deactivate_notification_on_automation) {
+            self.deactivate_notification_on_automation = false;
+            owner.setNotificationActivity(false, false);
+        }
+        if (self.churn_subscription_on_automation) {
+            self.churn_subscription_on_automation = false;
+            const removed = call(owner.adviseEventsProvider(), "AdviseEventRemoved", .{
+                self.churn_subscription_event_id,
+                null,
+            });
+            const added = call(owner.adviseEventsProvider(), "AdviseEventAdded", .{
+                self.churn_subscription_event_id,
+                null,
+            });
+            const echo_recorded = echo: {
+                if (self.replacement_echo.len == 0) break :echo true;
+                if (added != c.S_OK) break :echo false;
+                owner.recordInputEcho(self.replacement_echo) catch break :echo false;
+                break :echo true;
+            };
+            self.subscription_churn_succeeded =
+                removed == c.S_OK and added == c.S_OK and echo_recorded;
+        }
         self.onRaise(owner);
         return if (self.fail_raises) c.E_FAIL else c.S_OK;
     }
@@ -1729,6 +2138,31 @@ const FakeEventSink = struct {
 
     fn allocBstr(userdata: ?*anyopaque, value: []const u16) ?c.BSTR {
         const self: *FakeEventSink = @ptrCast(@alignCast(userdata.?));
+        if (self.churn_subscription_on_bstr) {
+            self.churn_subscription_on_bstr = false;
+            const provider = self.provider.?;
+            const removed = call(provider.adviseEventsProvider(), "AdviseEventRemoved", .{
+                self.churn_subscription_event_id,
+                null,
+            });
+            const owner = self.churn_owner.?;
+            owner.generation_value += 1;
+            owner.utf8 = self.churn_utf8;
+            if (self.readd_subscription_on_bstr) {
+                const added = call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+                    self.churn_subscription_event_id,
+                    null,
+                });
+                const echo_recorded = echo: {
+                    provider.recordInputEcho(self.replacement_echo) catch break :echo false;
+                    break :echo true;
+                };
+                self.prepublication_churn_succeeded =
+                    removed == c.S_OK and added == c.S_OK and echo_recorded;
+            } else {
+                self.prepublication_churn_succeeded = removed == c.S_OK;
+            }
+        }
         const index = self.bstr_allocations;
         self.bstr_allocations += 1;
         if (self.fail_bstr_at == index) return null;
@@ -1744,6 +2178,304 @@ const FakeEventSink = struct {
         c.SysFreeString(value);
     }
 };
+
+/// Shared callback state for the native UI Automation subscription regression.
+/// UIAutomationCore may deliver client callbacks on a COM worker or marshal
+/// them back through the test STA, so every payload write is synchronized and
+/// the completion counters use release/acquire ordering.
+const NativeEventRecord = struct {
+    mutex: std.Thread.Mutex = .{},
+    standard_ids: [8]c.EVENTID = undefined,
+    standard_count: std.atomic.Value(u32) = .init(0),
+    notification_count: std.atomic.Value(u32) = .init(0),
+    overflowed: std.atomic.Value(bool) = .init(false),
+    notification_kind: c.NotificationKind = c.NotificationKind_ActionCompleted,
+    notification_processing: c.NotificationProcessing = c.NotificationProcessing_All,
+    display: [128]u16 = undefined,
+    display_len: usize = 0,
+    activity: [128]u16 = undefined,
+    activity_len: usize = 0,
+
+    fn recordStandard(self: *NativeEventRecord, event_id: c.EVENTID) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const index = self.standard_count.load(.monotonic);
+        if (index >= self.standard_ids.len) {
+            self.overflowed.store(true, .release);
+            return;
+        }
+        self.standard_ids[index] = event_id;
+        self.standard_count.store(index + 1, .release);
+    }
+
+    fn recordNotification(
+        self: *NativeEventRecord,
+        kind: c.NotificationKind,
+        processing: c.NotificationProcessing,
+        display: c.BSTR,
+        activity: c.BSTR,
+    ) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.notification_kind = kind;
+        self.notification_processing = processing;
+        const display_units = if (display == null)
+            &[_]u16{}
+        else
+            display[0..c.SysStringLen(display)];
+        self.display_len = @min(display_units.len, self.display.len);
+        @memcpy(self.display[0..self.display_len], display_units[0..self.display_len]);
+        const activity_units = if (activity == null)
+            &[_]u16{}
+        else
+            activity[0..c.SysStringLen(activity)];
+        self.activity_len = @min(activity_units.len, self.activity.len);
+        @memcpy(self.activity[0..self.activity_len], activity_units[0..self.activity_len]);
+        _ = self.notification_count.fetchAdd(1, .release);
+    }
+
+    fn complete(self: *const NativeEventRecord) bool {
+        return self.standard_count.load(.acquire) >= 3 and
+            self.notification_count.load(.acquire) >= 1;
+    }
+};
+
+const NativeAutomationEventHandler = struct {
+    interface: c.IUIAutomationEventHandler = .{
+        .lpVtbl = @constCast(&native_automation_event_handler_vtable),
+    },
+    ref_count: std.atomic.Value(c.ULONG) = .init(1),
+    record: *NativeEventRecord,
+
+    fn fromInterface(this: [*c]c.IUIAutomationEventHandler) *NativeAutomationEventHandler {
+        return @fieldParentPtr(
+            "interface",
+            @as(*c.IUIAutomationEventHandler, @ptrCast(this)),
+        );
+    }
+
+    fn queryInterface(
+        this: [*c]c.IUIAutomationEventHandler,
+        riid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (riid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!guidEqual(riid, &iid_unknown) and
+            !guidEqual(riid, &c.IID_IUIAutomationEventHandler))
+        {
+            return c.E_NOINTERFACE;
+        }
+        output[0] = @ptrCast(this);
+        _ = NativeAutomationEventHandler.addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(this: [*c]c.IUIAutomationEventHandler) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        return self.ref_count.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(this: [*c]c.IUIAutomationEventHandler) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous == 1) _ = self.ref_count.load(.acquire);
+        return previous - 1;
+    }
+
+    fn handle(
+        this: [*c]c.IUIAutomationEventHandler,
+        _: [*c]c.IUIAutomationElement,
+        event_id: c.EVENTID,
+    ) callconv(.c) c.HRESULT {
+        fromInterface(this).record.recordStandard(event_id);
+        return c.S_OK;
+    }
+};
+
+const NativeNotificationEventHandler = struct {
+    interface: c.IUIAutomationNotificationEventHandler = .{
+        .lpVtbl = @constCast(&native_notification_event_handler_vtable),
+    },
+    ref_count: std.atomic.Value(c.ULONG) = .init(1),
+    record: *NativeEventRecord,
+
+    fn fromInterface(this: [*c]c.IUIAutomationNotificationEventHandler) *NativeNotificationEventHandler {
+        return @fieldParentPtr(
+            "interface",
+            @as(*c.IUIAutomationNotificationEventHandler, @ptrCast(this)),
+        );
+    }
+
+    fn queryInterface(
+        this: [*c]c.IUIAutomationNotificationEventHandler,
+        riid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (riid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!guidEqual(riid, &iid_unknown) and
+            !guidEqual(riid, &c.IID_IUIAutomationNotificationEventHandler))
+        {
+            return c.E_NOINTERFACE;
+        }
+        output[0] = @ptrCast(this);
+        _ = NativeNotificationEventHandler.addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(this: [*c]c.IUIAutomationNotificationEventHandler) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        return self.ref_count.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(this: [*c]c.IUIAutomationNotificationEventHandler) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous == 1) _ = self.ref_count.load(.acquire);
+        return previous - 1;
+    }
+
+    fn handle(
+        this: [*c]c.IUIAutomationNotificationEventHandler,
+        _: [*c]c.IUIAutomationElement,
+        kind: c.NotificationKind,
+        processing: c.NotificationProcessing,
+        display: c.BSTR,
+        activity: c.BSTR,
+    ) callconv(.c) c.HRESULT {
+        fromInterface(this).record.recordNotification(
+            kind,
+            processing,
+            display,
+            activity,
+        );
+        return c.S_OK;
+    }
+};
+
+const native_automation_event_handler_vtable: c.IUIAutomationEventHandlerVtbl = .{
+    .QueryInterface = NativeAutomationEventHandler.queryInterface,
+    .AddRef = NativeAutomationEventHandler.addRef,
+    .Release = NativeAutomationEventHandler.release,
+    .HandleAutomationEvent = NativeAutomationEventHandler.handle,
+};
+
+const native_notification_event_handler_vtable: c.IUIAutomationNotificationEventHandlerVtbl = .{
+    .QueryInterface = NativeNotificationEventHandler.queryInterface,
+    .AddRef = NativeNotificationEventHandler.addRef,
+    .Release = NativeNotificationEventHandler.release,
+    .HandleNotificationEvent = NativeNotificationEventHandler.handle,
+};
+
+const native_message_batch_limit = 64;
+
+/// Pump a bounded batch and report whether dispatch stayed within the caller's
+/// deadline. Bounding the batch prevents an unrelated steady message source
+/// from turning a nominally timed native regression into an unbounded drain.
+fn pumpNativeMessageBatch(deadline: u64, pending_quit: *?c.INT) bool {
+    if (pending_quit.* != null) return false;
+    var message: c.MSG = undefined;
+    var count: usize = 0;
+    while (count < native_message_batch_limit) {
+        if (c.GetTickCount64() > deadline) return false;
+        if (c.PeekMessageW(&message, null, 0, 0, c.PM_REMOVE) == 0) break;
+        if (message.message == c.WM_QUIT) {
+            pending_quit.* = @bitCast(@as(c.UINT, @truncate(message.wParam)));
+            return false;
+        }
+        _ = c.TranslateMessage(&message);
+        _ = c.DispatchMessageW(&message);
+        count += 1;
+    }
+    return c.GetTickCount64() <= deadline;
+}
+
+fn pumpNativeEvents(
+    record: *const NativeEventRecord,
+    pending_quit: *?c.INT,
+    timeout_ms: c.DWORD,
+) bool {
+    const deadline = c.GetTickCount64() + timeout_ms;
+    while (true) {
+        if (record.complete()) return c.GetTickCount64() <= deadline;
+        if (!pumpNativeMessageBatch(deadline, pending_quit)) return false;
+        if (record.complete()) return c.GetTickCount64() <= deadline;
+        const now = c.GetTickCount64();
+        if (now > deadline) return false;
+        const remaining: c.DWORD = @intCast(@min(deadline - now, 50));
+        _ = c.MsgWaitForMultipleObjectsEx(
+            0,
+            null,
+            remaining,
+            c.QS_ALLINPUT,
+            c.MWMO_INPUTAVAILABLE,
+        );
+    }
+}
+
+/// Drain callbacks that UIAutomationCore may still have in flight after the
+/// client removes its handlers. Counts must remain unchanged and both handler
+/// references must reach the caller's expected ownership counts for a full
+/// quiet interval before exact delivery assertions or destruction are safe.
+fn quiesceNativeEvents(
+    record: *const NativeEventRecord,
+    automation_handler: *const NativeAutomationEventHandler,
+    notification_handler: *const NativeNotificationEventHandler,
+    automation_target_refs: c.ULONG,
+    notification_target_refs: c.ULONG,
+    pending_quit: *?c.INT,
+    timeout_ms: c.DWORD,
+) bool {
+    const quiet_interval_ms: u64 = 100;
+    const deadline = c.GetTickCount64() + timeout_ms;
+    var last_standard = record.standard_count.load(.acquire);
+    var last_notification = record.notification_count.load(.acquire);
+    var quiet_since: ?u64 = null;
+
+    while (true) {
+        if (!pumpNativeMessageBatch(deadline, pending_quit)) return false;
+
+        const now = c.GetTickCount64();
+        if (now > deadline) return false;
+        const standard = record.standard_count.load(.acquire);
+        const notification = record.notification_count.load(.acquire);
+        const handlers_released =
+            automation_handler.ref_count.load(.acquire) == automation_target_refs and
+            notification_handler.ref_count.load(.acquire) == notification_target_refs;
+        if (standard != last_standard or notification != last_notification) {
+            last_standard = standard;
+            last_notification = notification;
+            quiet_since = if (handlers_released) now else null;
+        } else if (handlers_released) {
+            const stable_since = quiet_since orelse blk: {
+                quiet_since = now;
+                break :blk now;
+            };
+            if (now - stable_since >= quiet_interval_ms) return true;
+        } else {
+            quiet_since = null;
+        }
+
+        const quiet_remaining = if (quiet_since) |stable_since|
+            quiet_interval_ms -| (now - stable_since)
+        else
+            quiet_interval_ms;
+        const remaining: c.DWORD = @intCast(@min(
+            @min(deadline - now, quiet_remaining),
+            50,
+        ));
+        _ = c.MsgWaitForMultipleObjectsEx(
+            0,
+            null,
+            remaining,
+            c.QS_ALLINPUT,
+            c.MWMO_INPUTAVAILABLE,
+        );
+    }
+}
 
 fn testWindow() !c.HWND {
     const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
@@ -1824,9 +2556,9 @@ test "UIA text provider exposes canonical Simple Text Text2 and event-advice ide
     if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
         return error.CoInitializeFailed;
     defer if (initialized >= 0) c.CoUninitialize();
-    const foreground_before = c.GetForegroundWindow();
     const hwnd = try testWindow();
     defer _ = c.DestroyWindow(hwnd);
+    try testing.expect(c.GetForegroundWindow() != hwnd);
     var owner: TestOwner = .{ .alloc = testing.allocator };
     const provider = try UiaTextProvider.create(
         testing.allocator,
@@ -1908,7 +2640,7 @@ test "UIA text provider exposes canonical Simple Text Text2 and event-advice ide
     try testing.expect(provider.wmGetObject(0, 0) == null);
     provider.detach();
     provider.detach();
-    try testing.expectEqual(foreground_before, c.GetForegroundWindow());
+    try testing.expect(c.GetForegroundWindow() != hwnd);
 }
 
 test "UIA text provider creation rolls back every allocation failure" {
@@ -1951,9 +2683,9 @@ test "UIA text provider is discovered through a consumed WM_GETOBJECT request" {
     if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
         return error.CoInitializeFailed;
     defer if (initialized >= 0) c.CoUninitialize();
-    const foreground_before = c.GetForegroundWindow();
     const hwnd = try testWindow();
     defer _ = c.DestroyWindow(hwnd);
+    try testing.expect(c.GetForegroundWindow() != hwnd);
     var owner: TestOwner = .{ .alloc = testing.allocator };
     const provider = try UiaTextProvider.create(
         testing.allocator,
@@ -2001,7 +2733,275 @@ test "UIA text provider is discovered through a consumed WM_GETOBJECT request" {
     try testing.expect(owner.events_armed);
     try testing.expectEqual(@as(usize, 1), owner.arm_count);
     try testing.expectEqual(@as(usize, 0), owner.build_count);
-    try testing.expectEqual(foreground_before, c.GetForegroundWindow());
+    try testing.expect(c.GetForegroundWindow() != hwnd);
+}
+
+test "UIA text provider native subscriptions receive exact terminal events" {
+    const testing = std.testing;
+    var pending_quit: ?c.INT = null;
+    defer if (pending_quit) |code| c.PostQuitMessage(code);
+    const initialized = c.CoInitializeEx(
+        null,
+        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
+    );
+    if (initialized == c.RPC_E_CHANGED_MODE) return error.SkipZigTest;
+    try testing.expect(initialized == c.S_OK or initialized == c.S_FALSE);
+    defer c.CoUninitialize();
+
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    try testing.expect(c.GetForegroundWindow() != hwnd);
+
+    var owner: EventTestOwner = .{
+        .alloc = testing.allocator,
+        .utf8 = "old",
+    };
+    const provider = try UiaTextProvider.create(
+        testing.allocator,
+        hwnd,
+        "Terminal content: native event test",
+        owner.callbacks(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    try testing.expect(c.SetWindowSubclass(
+        hwnd,
+        providerTestSubclassProc,
+        2,
+        @intFromPtr(provider),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(hwnd, providerTestSubclassProc, 2);
+
+    var automation_raw: ?*anyopaque = null;
+    try testing.expectEqual(c.S_OK, c.CoCreateInstance(
+        &c.CLSID_CUIAutomation8,
+        null,
+        c.CLSCTX_INPROC_SERVER,
+        &c.IID_IUIAutomation5,
+        &automation_raw,
+    ));
+    try testing.expect(automation_raw != null);
+    const automation: *c.IUIAutomation5 = @ptrCast(@alignCast(automation_raw.?));
+    defer _ = call(automation, "Release", .{});
+
+    var element: ?*c.IUIAutomationElement = null;
+    try testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
+        hwnd,
+        &element,
+    }));
+    try testing.expect(element != null);
+    defer _ = call(element.?, "Release", .{});
+    try testing.expect(owner.events_armed);
+    try testing.expectEqual(@as(usize, 0), owner.build_count);
+    try testing.expect(c.GetForegroundWindow() != hwnd);
+
+    const native_state = state: {
+        const record = try testing.allocator.create(NativeEventRecord);
+        errdefer testing.allocator.destroy(record);
+        record.* = .{};
+        const automation_handler = try testing.allocator.create(
+            NativeAutomationEventHandler,
+        );
+        errdefer testing.allocator.destroy(automation_handler);
+        automation_handler.* = .{ .record = record };
+        const notification_handler = try testing.allocator.create(
+            NativeNotificationEventHandler,
+        );
+        errdefer testing.allocator.destroy(notification_handler);
+        notification_handler.* = .{ .record = record };
+        break :state .{
+            .record = record,
+            .automation_handler = automation_handler,
+            .notification_handler = notification_handler,
+        };
+    };
+    const record = native_state.record;
+    const automation_handler = native_state.automation_handler;
+    const notification_handler = native_state.notification_handler;
+    var automation_handler_owned = true;
+    var notification_handler_owned = true;
+
+    const standard_ids = [_]c.EVENTID{
+        text_changed_event_id,
+        text_selection_changed_event_id,
+        layout_invalidated_event_id,
+    };
+    var standard_registered: usize = 0;
+    var notification_registered = false;
+    var cleanup_required = true;
+    defer if (cleanup_required) {
+        if (notification_registered) {
+            _ = call(automation, "RemoveNotificationEventHandler", .{
+                element.?,
+                &notification_handler.interface,
+            });
+            notification_registered = false;
+        }
+        while (standard_registered > 0) {
+            standard_registered -= 1;
+            _ = call(automation, "RemoveAutomationEventHandler", .{
+                standard_ids[standard_registered],
+                element.?,
+                &automation_handler.interface,
+            });
+        }
+        // If UIAutomationCore does not release every callback reference within
+        // the bound, intentionally keep this heap-backed state alive. Leaking
+        // on an already failing test is safer than a late COM callback into
+        // freed test storage, and the testing allocator still reports it.
+        if (quiesceNativeEvents(
+            record,
+            automation_handler,
+            notification_handler,
+            @intFromBool(automation_handler_owned),
+            @intFromBool(notification_handler_owned),
+            &pending_quit,
+            3_000,
+        )) {
+            var automation_refs = automation_handler.ref_count.load(.acquire);
+            var notification_refs = notification_handler.ref_count.load(.acquire);
+            if (automation_handler_owned) {
+                automation_handler_owned = false;
+                automation_refs = call(&automation_handler.interface, "Release", .{});
+            }
+            if (notification_handler_owned) {
+                notification_handler_owned = false;
+                notification_refs = call(&notification_handler.interface, "Release", .{});
+            }
+            if (automation_refs == 0 and notification_refs == 0) {
+                testing.allocator.destroy(notification_handler);
+                testing.allocator.destroy(automation_handler);
+                testing.allocator.destroy(record);
+            }
+        }
+    };
+    for (standard_ids) |event_id| {
+        try testing.expectEqual(c.S_OK, call(automation, "AddAutomationEventHandler", .{
+            event_id,
+            element.?,
+            c.TreeScope_Element,
+            null,
+            &automation_handler.interface,
+        }));
+        standard_registered += 1;
+        try testing.expect(c.GetForegroundWindow() != hwnd);
+    }
+
+    try testing.expectEqual(c.S_OK, call(automation, "AddNotificationEventHandler", .{
+        element.?,
+        c.TreeScope_Element,
+        null,
+        &notification_handler.interface,
+    }));
+    notification_registered = true;
+
+    // The first synchronous AdviseEventAdded call establishes generation 1 as
+    // the baseline. Later subscriptions reuse it rather than rebuilding.
+    try testing.expectEqual(@as(usize, 1), owner.build_count);
+    for ([_]*const EventSlot{
+        &provider.event_subscriptions.text,
+        &provider.event_subscriptions.selection,
+        &provider.event_subscriptions.layout,
+        &provider.event_subscriptions.notification,
+    }) |slot| {
+        try testing.expectEqual(@as(u64, 1), slot.baseline.?.value.generation);
+    }
+    try testing.expectEqual(@as(u64, 4), provider.event_subscriptions.count());
+    try testing.expect(c.GetForegroundWindow() != hwnd);
+
+    owner.generation_value += 1;
+    owner.utf8 = "old native";
+    owner.caret_column = 2;
+    owner.selection_end = 1;
+    owner.screen_x = 20;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expect(pumpNativeEvents(record, &pending_quit, 3_000));
+    try testing.expect(c.GetForegroundWindow() != hwnd);
+
+    // Client-side text inspection happens on this provider STA only after all
+    // callback payloads are safely copied and observed.
+    var pattern_raw: ?*anyopaque = null;
+    try testing.expectEqual(c.S_OK, call(element.?, "GetCurrentPatternAs", .{
+        text_pattern_id,
+        &c.IID_IUIAutomationTextPattern,
+        &pattern_raw,
+    }));
+    try testing.expect(pattern_raw != null);
+    const pattern: *c.IUIAutomationTextPattern = @ptrCast(@alignCast(pattern_raw.?));
+    defer _ = call(pattern, "Release", .{});
+    var document: ?*c.IUIAutomationTextRange = null;
+    try testing.expectEqual(c.S_OK, call(pattern, "get_DocumentRange", .{&document}));
+    try testing.expect(document != null);
+    defer _ = call(document.?, "Release", .{});
+    var text: c.BSTR = null;
+    try testing.expectEqual(c.S_OK, call(document.?, "GetText", .{ -1, &text }));
+    defer c.SysFreeString(text);
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral("old native"),
+        text[0..c.SysStringLen(text)],
+    );
+
+    // Removing every real client handler drives the provider's advice counts
+    // to zero and disarms collection before Surface ownership is detached.
+    try testing.expectEqual(c.S_OK, call(automation, "RemoveNotificationEventHandler", .{
+        element.?,
+        &notification_handler.interface,
+    }));
+    notification_registered = false;
+    while (standard_registered > 0) {
+        const index = standard_registered - 1;
+        try testing.expectEqual(c.S_OK, call(automation, "RemoveAutomationEventHandler", .{
+            standard_ids[index],
+            element.?,
+            &automation_handler.interface,
+        }));
+        standard_registered = index;
+    }
+    try testing.expect(quiesceNativeEvents(
+        record,
+        automation_handler,
+        notification_handler,
+        1,
+        1,
+        &pending_quit,
+        3_000,
+    ));
+    try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
+    try testing.expect(!owner.events_armed);
+    try testing.expectEqual(@as(usize, 2), owner.arm_count);
+    try testing.expectEqual(@as(c.ULONG, 1), automation_handler.ref_count.load(.acquire));
+    try testing.expectEqual(@as(c.ULONG, 1), notification_handler.ref_count.load(.acquire));
+
+    record.mutex.lock();
+    {
+        defer record.mutex.unlock();
+        try testing.expect(!record.overflowed.load(.acquire));
+        try testing.expectEqual(@as(u32, 3), record.standard_count.load(.acquire));
+        try testing.expectEqualSlices(c.EVENTID, &standard_ids, record.standard_ids[0..3]);
+        try testing.expectEqual(@as(u32, 1), record.notification_count.load(.acquire));
+        try testing.expectEqual(c.NotificationKind_ActionCompleted, record.notification_kind);
+        try testing.expectEqual(c.NotificationProcessing_All, record.notification_processing);
+        try testing.expectEqualSlices(u16, &.{ ' ', 'n', 'a', 't', 'i', 'v', 'e' }, record.display[0..record.display_len]);
+        try testing.expectEqualSlices(u16, terminal_output_activity, record.activity[0..record.activity_len]);
+    }
+
+    automation_handler_owned = false;
+    try testing.expectEqual(@as(c.ULONG, 0), call(&automation_handler.interface, "Release", .{}));
+    notification_handler_owned = false;
+    try testing.expectEqual(@as(c.ULONG, 0), call(&notification_handler.interface, "Release", .{}));
+    testing.allocator.destroy(notification_handler);
+    testing.allocator.destroy(automation_handler);
+    testing.allocator.destroy(record);
+    cleanup_required = false;
+    try testing.expectEqual(c.S_FALSE, provider.accessibilityChanged(owner.batch(.{ .text = true })));
+    provider.detach();
+    try testing.expect(c.GetForegroundWindow() != hwnd);
 }
 
 test "UIA text provider caches coherent snapshots and returns truthful ranges" {
@@ -2013,9 +3013,9 @@ test "UIA text provider caches coherent snapshots and returns truthful ranges" {
     if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
         return error.CoInitializeFailed;
     defer if (initialized >= 0) c.CoUninitialize();
-    const foreground_before = c.GetForegroundWindow();
     const hwnd = try testWindow();
     defer _ = c.DestroyWindow(hwnd);
+    try testing.expect(c.GetForegroundWindow() != hwnd);
     var owner: TestOwner = .{ .alloc = testing.allocator };
     const provider = try UiaTextProvider.create(
         testing.allocator,
@@ -2132,7 +3132,7 @@ test "UIA text provider caches coherent snapshots and returns truthful ranges" {
     var retained_text: c.BSTR = null;
     try testing.expectEqual(c.S_OK, call(document_range.?, "GetText", .{ -1, &retained_text }));
     defer c.SysFreeString(retained_text);
-    try testing.expectEqual(foreground_before, c.GetForegroundWindow());
+    try testing.expect(c.GetForegroundWindow() != hwnd);
 }
 
 test "UIA text provider event subscription primes before first mutation without a query" {
@@ -2150,18 +3150,25 @@ test "UIA text provider event subscription primes before first mutation without 
     );
     defer provider.release();
     defer provider.detach();
+    try testing.expect(!provider.inputEchoEnabled());
 
     // Exact provider discovery arms cheap reason collection but constructs no
     // document. The synchronous subscription callback establishes the old
     // snapshot before UIA reports handler registration as complete.
     provider.setEventsArmed(true);
+    try testing.expect(!provider.inputEchoEnabled());
     try testing.expectEqual(@as(usize, 0), owner.build_count);
     try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
         text_changed_event_id,
         null,
     }));
     try testing.expectEqual(@as(usize, 1), owner.build_count);
-    try testing.expectEqual(@as(u64, 1), provider.event_baseline.?.value.generation);
+    try testing.expectEqual(
+        @as(u64, 1),
+        provider.event_subscriptions.text.baseline.?.value.generation,
+    );
+    try testing.expect(provider.notification_suppressed);
+    try testing.expect(!provider.inputEchoEnabled());
     try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
         text_changed_event_id,
         null,
@@ -2175,7 +3182,7 @@ test "UIA text provider event subscription primes before first mutation without 
         .output = true,
     })));
     try testing.expectEqualSlices(c.EVENTID, &.{text_changed_event_id}, sink.calls[0..sink.call_count]);
-    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
     try testing.expectEqual(@as(usize, 0), sink.listener_calls);
 
     try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventRemoved", .{
@@ -2188,12 +3195,42 @@ test "UIA text provider event subscription primes before first mutation without 
         null,
     }));
     try testing.expect(!owner.events_armed);
+    try testing.expect(!provider.inputEchoEnabled());
     // An unmatched removal is underflow-safe and cannot spuriously re-arm.
     try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventRemoved", .{
         text_changed_event_id,
         null,
     }));
     try testing.expect(!owner.events_armed);
+}
+
+test "UIA text provider hidden subscription baseline suppresses notifications" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{
+        .alloc = testing.allocator,
+        .visible = false,
+    };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        notification_event_id,
+        null,
+    }));
+    try testing.expect(provider.notification_suppressed);
+    try testing.expect(
+        !provider.event_subscriptions.notification.baseline.?.value.geometry.visible,
+    );
 }
 
 test "UIA text provider failed event subscription leaves delivery disarmed" {
@@ -2360,9 +3397,11 @@ test "UIA text provider events publish current snapshot before ordered raises" {
     sink.provider = provider;
 
     provider.setEventsArmed(true);
+    try testing.expect(!provider.inputEchoEnabled());
     var baseline: ?*Snapshot.Shared = null;
     try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
     baseline.?.release();
+    try testing.expect(provider.inputEchoEnabled());
     try testing.expect(provider.event_baseline != null);
 
     var live: c.VARIANT = std.mem.zeroes(c.VARIANT);
@@ -2414,6 +3453,397 @@ test "UIA text provider events publish current snapshot before ordered raises" {
     owner.utf8 = "post commit failure";
     try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{ .text = true })));
     try testing.expectEqual(owner.generation_value, provider.event_baseline.?.value.generation);
+}
+
+test "UIA text provider standard-event reentrancy suppresses pending notification" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{ .deactivate_notification_on_automation = true };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+    try testing.expect(!provider.notification_suppressed);
+
+    owner.generation_value += 1;
+    owner.utf8 = "old output";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{text_changed_event_id},
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expect(provider.notification_suppressed);
+    try testing.expectEqual(
+        owner.generation_value,
+        provider.event_baseline.?.value.generation,
+    );
+    try testing.expectEqual(@as(usize, 2), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_frees);
+}
+
+test "UIA text provider new event slot starts at its own current boundary" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        text_changed_event_id,
+        null,
+    }));
+    try testing.expectEqual(
+        @as(u64, 1),
+        provider.event_subscriptions.text.baseline.?.value.generation,
+    );
+
+    // This output is already complete when notification delivery begins. The
+    // existing text subscriber still owns its pending G1 -> G2 transition,
+    // while notification starts from a coherent G2 boundary.
+    owner.generation_value += 1;
+    owner.utf8 = "old pending";
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        notification_event_id,
+        null,
+    }));
+    try testing.expectEqual(
+        owner.generation_value,
+        provider.event_subscriptions.notification.baseline.?.value.generation,
+    );
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{text_changed_event_id},
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+
+    sink.call_count = 0;
+    owner.generation_value += 1;
+    owner.utf8 = "old pending!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{text_changed_event_id},
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqualSlices(u16, &.{'!'}, sink.display[0..sink.display_len]);
+}
+
+test "UIA text provider event-slot churn preserves unrelated delivery" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{ .churn_subscription_on_automation = true };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    for ([_]c.EVENTID{
+        text_changed_event_id,
+        layout_invalidated_event_id,
+        notification_event_id,
+    }) |event_id| {
+        try testing.expectEqual(c.S_OK, call(
+            provider.adviseEventsProvider(),
+            "AdviseEventAdded",
+            .{ event_id, null },
+        ));
+    }
+    try testing.expectEqual(@as(u64, 3), provider.event_subscriptions.count());
+
+    owner.generation_value += 1;
+    owner.utf8 = "old output";
+    owner.screen_x = 20;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expect(sink.subscription_churn_succeeded);
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{ text_changed_event_id, layout_invalidated_event_id },
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral(" output"),
+        sink.display[0..sink.display_len],
+    );
+    try testing.expectEqual(@as(u64, 3), provider.event_subscriptions.count());
+    for ([_]*const EventSlot{
+        &provider.event_subscriptions.text,
+        &provider.event_subscriptions.layout,
+        &provider.event_subscriptions.notification,
+    }) |slot| try testing.expectEqual(
+        owner.generation_value,
+        slot.baseline.?.value.generation,
+    );
+    try testing.expectEqual(@as(usize, 2), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_frees);
+
+    // The replacement subscription starts from the published boundary. Only
+    // genuinely later output is delivered on its next batch.
+    sink.call_count = 0;
+    sink.notification_count = 0;
+    owner.generation_value += 1;
+    owner.utf8 = "old output!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{text_changed_event_id},
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqualSlices(u16, &.{'!'}, sink.display[0..sink.display_len]);
+}
+
+test "UIA text provider notification churn preserves later standard events" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{
+        .churn_subscription_on_automation = true,
+        .churn_subscription_event_id = notification_event_id,
+        .replacement_echo = std.unicode.utf8ToUtf16LeStringLiteral("replacement"),
+    };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    for ([_]c.EVENTID{
+        text_changed_event_id,
+        layout_invalidated_event_id,
+        notification_event_id,
+    }) |event_id| {
+        try testing.expectEqual(c.S_OK, call(
+            provider.adviseEventsProvider(),
+            "AdviseEventAdded",
+            .{ event_id, null },
+        ));
+    }
+    try provider.recordInputEcho(&.{'x'});
+
+    // TextChanged replaces only the notification slot. LayoutInvalidated still
+    // belongs to its captured boundary, while the prepared old notification
+    // and its suppression plan no longer belong to the replacement slot.
+    owner.generation_value += 1;
+    owner.utf8 = "oldx!";
+    owner.screen_x = 20;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expect(sink.subscription_churn_succeeded);
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{ text_changed_event_id, layout_invalidated_event_id },
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expectEqual(
+        owner.generation_value,
+        provider.cached_snapshot.?.value.generation,
+    );
+    try testing.expectEqual(
+        owner.generation_value,
+        provider.event_subscriptions.notification.baseline.?.value.generation,
+    );
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral("replacement"),
+        provider.echo_fifo.pending(),
+    );
+    try testing.expectEqual(@as(usize, 2), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_frees);
+
+    sink.call_count = 0;
+    owner.generation_value += 1;
+    owner.utf8 = "oldx!replacement!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(
+        c.EVENTID,
+        &.{text_changed_event_id},
+        sink.calls[0..sink.call_count],
+    );
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqualSlices(u16, &.{'!'}, sink.display[0..sink.display_len]);
+    try testing.expectEqual(@as(usize, 0), provider.echo_fifo.pending().len);
+}
+
+test "UIA text provider prepublication churn preserves newer slot cache and echo" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{
+        .churn_subscription_event_id = notification_event_id,
+        .churn_subscription_on_bstr = true,
+        .churn_owner = &owner,
+        .churn_utf8 = "oldx!new",
+        .replacement_echo = std.unicode.utf8ToUtf16LeStringLiteral("replacement"),
+    };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    sink.provider = provider;
+
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        notification_event_id,
+        null,
+    }));
+    try provider.recordInputEcho(&.{'x'});
+
+    // Planning against G1 consumes the old echo, but display allocation
+    // synchronously replaces the subscription at G3 and records new echo.
+    // The outer G2 batch must not overwrite either replacement boundary.
+    owner.generation_value += 1;
+    owner.utf8 = "oldx!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expect(sink.prepublication_churn_succeeded);
+    try testing.expectEqual(@as(u64, 1), provider.event_subscriptions.count());
+    try testing.expectEqual(
+        owner.generation_value,
+        provider.cached_snapshot.?.value.generation,
+    );
+    try testing.expectEqual(
+        owner.generation_value,
+        provider.event_subscriptions.notification.baseline.?.value.generation,
+    );
+    try testing.expectEqualSlices(
+        u16,
+        std.unicode.utf8ToUtf16LeStringLiteral("replacement"),
+        provider.echo_fifo.pending(),
+    );
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_frees);
+
+    // Only output after the replacement G3 boundary is eligible. The new echo
+    // plan is committed by its own batch and only the trailing marker is live.
+    owner.generation_value += 1;
+    owner.utf8 = "oldx!newreplacement!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqualSlices(u16, &.{'!'}, sink.display[0..sink.display_len]);
+    try testing.expectEqual(@as(usize, 0), provider.echo_fifo.pending().len);
+    try testing.expectEqual(@as(usize, 4), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 4), sink.bstr_frees);
+}
+
+test "UIA text provider prepublication removal abandons the old boundary" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{
+        .churn_subscription_event_id = notification_event_id,
+        .churn_subscription_on_bstr = true,
+        .readd_subscription_on_bstr = false,
+        .churn_owner = &owner,
+        .churn_utf8 = "old!new",
+    };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    sink.provider = provider;
+
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        notification_event_id,
+        null,
+    }));
+    owner.generation_value += 1;
+    owner.utf8 = "old!";
+
+    // Removing the final exact slot during preparation intentionally abandons
+    // this batch. S_OK prevents Surface from restoring a boundary no client
+    // owns, while prepared BSTRs remain balanced.
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expect(sink.prepublication_churn_succeeded);
+    try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
+    try testing.expect(provider.event_subscriptions.notification.baseline == null);
+    try testing.expect(!provider.eventCollectionEnabled());
+    try testing.expect(!owner.events_armed);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 2), sink.bstr_frees);
 }
 
 test "UIA text provider event batch rejects a newer snapshot without absorbing it" {
@@ -2550,6 +3980,88 @@ test "UIA text provider events suppress echo and gate hidden speech" {
     })));
     try testing.expectEqual(@as(usize, 2), sink.notification_count);
     try testing.expectEqualSlices(u16, &.{'s'}, sink.display[0..sink.display_len]);
+}
+
+test "UIA text provider activity suppression survives failed hide and restore" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+    try testing.expect(!provider.notification_suppressed);
+
+    // Native inactivity closes the live region before snapshot work. A failed
+    // hide batch must not leave speech enabled against the old visible cache.
+    provider.setNotificationActivity(true, false);
+    try testing.expect(provider.notification_suppressed);
+    owner.visible = false;
+    owner.generation_value += 1;
+    owner.fail_build = true;
+    try testing.expectEqual(c.E_OUTOFMEMORY, provider.accessibilityChanged(owner.batch(.{
+        .visible = true,
+    })));
+    try testing.expectEqual(@as(u64, 1), provider.event_baseline.?.value.generation);
+    try testing.expect(provider.notification_suppressed);
+
+    // Output arrives while hidden, but its retry also races. The active cache
+    // and baseline therefore still predate both the hide and this output.
+    owner.fail_build = false;
+    owner.generation_value += 1;
+    owner.utf8 = "old hidden";
+    owner.race_builds = 1;
+    try testing.expectEqual(uia_e_invalid_operation, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(u64, 1), provider.event_baseline.?.value.generation);
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expect(provider.notification_suppressed);
+
+    // Native activation is only intent to resume. The successful restore
+    // publishes accumulated document and layout changes, but does not speak
+    // hidden output even though both compared snapshots are visible.
+    provider.setNotificationActivity(true, true);
+    try testing.expect(provider.notification_suppressed);
+    owner.visible = true;
+    owner.screen_x = 20;
+    owner.generation_value += 1;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(c.EVENTID, &.{
+        text_changed_event_id,
+        layout_invalidated_event_id,
+    }, sink.calls[0..sink.call_count]);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expectEqual(owner.generation_value, provider.event_baseline.?.value.generation);
+    try testing.expect(!provider.notification_suppressed);
+
+    // Only output produced after the active baseline is live.
+    owner.generation_value += 1;
+    owner.utf8 = "old hidden!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqualSlices(u16, &.{'!'}, sink.display[0..sink.display_len]);
 }
 
 test "UIA text provider event BSTR and snapshot failures preserve publication" {

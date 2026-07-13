@@ -293,71 +293,101 @@ fn drainMailbox(
     // We assert when starting the thread that this is the state
     const mailbox = cb.io.mailbox.spsc.queue;
     const io = cb.io;
-    const data = &cb.data;
 
     // If we're draining, we just drain the mailbox and return.
     if (self.flags.drain) {
-        while (mailbox.pop()) |_| {}
+        while (mailbox.pop()) |message| message.deinit();
         return;
     }
 
-    // This holds the mailbox lock for the duration of the drain. The
-    // expectation is that all our message handlers will be non-blocking
-    // ENOUGH to not mess up throughput on producers.
-    var redraw: bool = false;
-    while (mailbox.pop()) |message| {
-        // If we have a message we always redraw
-        redraw = true;
-
-        log.debug("mailbox message={s}", .{@tagName(message)});
-        switch (message) {
-            .color_scheme_report => |v| try io.colorSchemeReport(data, v.force),
-            .crash => @panic("crash request, crashing intentionally"),
-            .change_config => |config| {
-                defer config.alloc.destroy(config.ptr);
-                try io.changeConfig(data, config.ptr);
-            },
-            .inspector => |v| self.flags.has_inspector = v,
-            .resize => |v| self.handleResize(cb, v),
-            .size_report => |v| try io.sizeReport(data, v),
-            .clear_screen => |v| try io.clearScreen(data, v.history),
-            .scroll_viewport => |v| io.scrollViewport(v),
-            .selection_scroll => |v| {
-                if (v) {
-                    self.startScrollTimer(cb);
-                } else {
-                    self.stopScrollTimer();
-                }
-            },
-            .jump_to_prompt => |v| try io.jumpToPrompt(v),
-            .start_synchronized_output => self.startSynchronizedOutput(cb),
-            .linefeed_mode => |v| self.flags.linefeed_mode = v,
-            .focused => |v| try io.focusGained(data, v),
-            .write_small => |v| try io.queueWrite(
-                data,
-                v.data[0..v.len],
-                self.flags.linefeed_mode,
-            ),
-            .write_stable => |v| try io.queueWrite(
-                data,
-                v,
-                self.flags.linefeed_mode,
-            ),
-            .write_alloc => |v| {
-                defer v.alloc.free(v.data);
-                try io.queueWrite(
-                    data,
-                    v.data,
-                    self.flags.linefeed_mode,
-                );
-            },
-        }
-    }
+    // Async wakeups are coalesced. A failed handler must not abort this drain:
+    // messages already published behind it may not have another wakeup to
+    // drive them. Each handler owns the cleanup for the message it popped.
+    const redraw = drainMessages(
+        mailbox,
+        cb,
+        handleMessage,
+        logMessageError,
+    );
 
     // Trigger a redraw after we've drained so we don't waste cyces
     // messaging a redraw.
     if (redraw) {
         try io.renderer_wakeup.notify();
+    }
+}
+
+fn drainMessages(
+    mailbox: anytype,
+    context: anytype,
+    comptime handler: anytype,
+    comptime error_handler: anytype,
+) bool {
+    var handled = false;
+    while (mailbox.pop()) |message| {
+        handled = true;
+        const tag = @tagName(message);
+        log.debug("mailbox message={s}", .{tag});
+        handler(context, message) catch |err| {
+            error_handler(context, tag, err);
+        };
+    }
+    return handled;
+}
+
+fn logMessageError(_: *CallbackData, tag: []const u8, err: anyerror) void {
+    log.err(
+        "error handling mailbox message={s} err={}",
+        .{ tag, err },
+    );
+}
+
+fn handleMessage(cb: *CallbackData, message: termio.Message) !void {
+    const self = cb.self;
+    const io = cb.io;
+    const data = &cb.data;
+
+    switch (message) {
+        .color_scheme_report => |v| try io.colorSchemeReport(data, v.force),
+        .crash => @panic("crash request, crashing intentionally"),
+        .change_config => |config| {
+            defer config.alloc.destroy(config.ptr);
+            try io.changeConfig(data, config.ptr);
+        },
+        .inspector => |v| self.flags.has_inspector = v,
+        .resize => |v| self.handleResize(cb, v),
+        .size_report => |v| try io.sizeReport(data, v),
+        .clear_screen => |v| try io.clearScreen(data, v.history),
+        .scroll_viewport => |v| io.scrollViewport(v),
+        .selection_scroll => |v| {
+            if (v) {
+                self.startScrollTimer(cb);
+            } else {
+                self.stopScrollTimer();
+            }
+        },
+        .jump_to_prompt => |v| try io.jumpToPrompt(v),
+        .start_synchronized_output => self.startSynchronizedOutput(cb),
+        .linefeed_mode => |v| self.flags.linefeed_mode = v,
+        .focused => |v| try io.focusGained(data, v),
+        .write_small => |v| try io.queueWrite(
+            data,
+            v.data[0..v.len],
+            self.flags.linefeed_mode,
+        ),
+        .write_stable => |v| try io.queueWrite(
+            data,
+            v,
+            self.flags.linefeed_mode,
+        ),
+        .write_alloc => |v| {
+            defer v.alloc.free(v.data);
+            try io.queueWrite(
+                data,
+                v.data,
+                self.flags.linefeed_mode,
+            );
+        },
     }
 }
 
@@ -528,4 +558,61 @@ fn selectionScrollCallback(
     );
 
     return .disarm;
+}
+
+test "termio mailbox drain continues after a message handler error" {
+    const testing = std.testing;
+    const Queue = struct {
+        messages: [2]termio.Message = .{
+            .{ .inspector = false },
+            .{ .linefeed_mode = true },
+        },
+        index: usize = 0,
+
+        fn pop(queue: *@This()) ?termio.Message {
+            if (queue.index == queue.messages.len) return null;
+            defer queue.index += 1;
+            return queue.messages[queue.index];
+        }
+    };
+    const Handler = struct {
+        calls: usize = 0,
+        errors: usize = 0,
+        saw_following_message: bool = false,
+
+        fn handle(state: *@This(), message: termio.Message) !void {
+            state.calls += 1;
+            if (state.calls == 1) return error.TestHandlerFailure;
+            state.saw_following_message = message == .linefeed_mode and
+                message.linefeed_mode;
+        }
+
+        fn recordError(
+            state: *@This(),
+            tag: []const u8,
+            err: anyerror,
+        ) void {
+            state.errors += 1;
+            std.debug.assert(std.mem.eql(u8, tag, "inspector"));
+            std.debug.assert(err == error.TestHandlerFailure);
+        }
+    };
+
+    var queue: Queue = .{};
+    var handler: Handler = .{};
+    try testing.expect(drainMessages(
+        &queue,
+        &handler,
+        Handler.handle,
+        Handler.recordError,
+    ));
+    try testing.expectEqual(queue.messages.len, handler.calls);
+    try testing.expectEqual(@as(usize, 1), handler.errors);
+    try testing.expect(handler.saw_following_message);
+    try testing.expect(!drainMessages(
+        &queue,
+        &handler,
+        Handler.handle,
+        Handler.recordError,
+    ));
 }

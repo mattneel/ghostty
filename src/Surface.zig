@@ -867,20 +867,315 @@ fn queueIo(
     self: *Surface,
     msg: termio.Message,
     mutex: termio.Termio.MutexState,
-) void {
+) bool {
     // In readonly mode, we don't allow any writes through to the pty.
     if (self.readonly) {
         switch (msg) {
             .write_small,
             .write_stable,
             .write_alloc,
-            => return,
+            => {
+                msg.deinit();
+                return false;
+            },
 
             else => {},
         }
     }
 
-    self.io.queueMessage(msg, mutex);
+    return self.io.queueMessage(msg, mutex);
+}
+
+/// Transfer one message to the renderer mailbox. BlockingQueue retains caller
+/// ownership when an interrupted `.forever` wait returns zero, so retry the
+/// exact same value until the renderer accepts it.
+fn queueRendererMessage(
+    self: *Surface,
+    message: rendererpkg.Message,
+) void {
+    queueRendererMessageImpl(self, message);
+}
+
+fn queueRendererMessageImpl(
+    self: anytype,
+    message: anytype,
+) void {
+    while (!self.tryQueueRendererMessage(message)) {}
+}
+
+fn tryQueueRendererMessage(
+    self: *Surface,
+    message: rendererpkg.Message,
+) bool {
+    const accepted = self.renderer_thread.mailbox.push(
+        message,
+        .{ .forever = {} },
+    ) > 0;
+    if (!accepted) {
+        log.warn(
+            "renderer mailbox wait interrupted message={s}, retrying",
+            .{@tagName(message)},
+        );
+    }
+    return accepted;
+}
+
+test "renderer search message ownership survives interrupted publication" {
+    const testing = std.testing;
+    const FakeSurface = struct {
+        failures_remaining: usize = 2,
+        attempts: usize = 0,
+        accepted: ?rendererpkg.Message = null,
+
+        fn tryQueueRendererMessage(
+            fake: *@This(),
+            message: rendererpkg.Message,
+        ) bool {
+            fake.attempts += 1;
+            if (fake.failures_remaining > 0) {
+                fake.failures_remaining -= 1;
+                return false;
+            }
+            fake.accepted = message;
+            return true;
+        }
+    };
+
+    var arena: ArenaAllocator = .init(testing.allocator);
+    _ = try arena.allocator().alloc(u8, 1);
+    var fake: FakeSurface = .{};
+    queueRendererMessageImpl(&fake, rendererpkg.Message{
+        .search_viewport_matches = .{
+            .arena = arena,
+            .matches = &.{},
+        },
+    });
+    defer fake.accepted.?.deinit();
+
+    try testing.expectEqual(@as(usize, 3), fake.attempts);
+    try testing.expect(fake.accepted.? == .search_viewport_matches);
+}
+
+test "renderer visibility hide and restore survive interrupted publication" {
+    const testing = std.testing;
+    const FakeSurface = struct {
+        failures_remaining: usize,
+        attempts: usize = 0,
+        accepted: [2]bool = undefined,
+        accepted_len: usize = 0,
+
+        fn tryQueueRendererMessage(
+            fake: *@This(),
+            message: rendererpkg.Message,
+        ) bool {
+            fake.attempts += 1;
+            if (fake.failures_remaining > 0) {
+                fake.failures_remaining -= 1;
+                return false;
+            }
+            std.debug.assert(message == .visible);
+            fake.accepted[fake.accepted_len] = message.visible;
+            fake.accepted_len += 1;
+            return true;
+        }
+    };
+
+    var fake: FakeSurface = .{ .failures_remaining = 1 };
+    queueRendererMessageImpl(&fake, rendererpkg.Message{ .visible = false });
+    fake.failures_remaining = 2;
+    queueRendererMessageImpl(&fake, rendererpkg.Message{ .visible = true });
+
+    try testing.expectEqual(@as(usize, 5), fake.attempts);
+    try testing.expectEqual(@as(usize, 2), fake.accepted_len);
+    try testing.expectEqualSlices(bool, &.{ false, true }, &fake.accepted);
+}
+
+test "renderer publication completes before font grid key commit" {
+    const testing = std.testing;
+    const FontMessage = struct { new_key: usize };
+    const FakeSurface = struct {
+        current_key: *usize,
+        failures_remaining: usize = 2,
+        attempts: usize = 0,
+        accepted_key: ?usize = null,
+
+        fn tryQueueRendererMessage(
+            fake: *@This(),
+            message: FontMessage,
+        ) bool {
+            // Every retry must happen before the producer commits its key.
+            std.debug.assert(fake.current_key.* == 1);
+            fake.attempts += 1;
+            if (fake.failures_remaining > 0) {
+                fake.failures_remaining -= 1;
+                return false;
+            }
+            fake.accepted_key = message.new_key;
+            return true;
+        }
+    };
+
+    var current_key: usize = 1;
+    var fake: FakeSurface = .{ .current_key = &current_key };
+    queueRendererMessageImpl(&fake, FontMessage{ .new_key = 2 });
+    try testing.expectEqual(@as(usize, 3), fake.attempts);
+    try testing.expectEqual(@as(?usize, 2), fake.accepted_key);
+    try testing.expectEqual(@as(usize, 1), current_key);
+
+    // This mirrors setFontSize: the producer changes its tracked key only
+    // after the renderer has accepted the adoption message.
+    current_key = 2;
+    try testing.expectEqual(@as(usize, 2), current_key);
+}
+
+const AccessibilityInput = if (@hasDecl(apprt.Surface, "AccessibilityInput"))
+    apprt.Surface.AccessibilityInput
+else
+    void;
+
+/// Prepare an owned runtime accessibility echo before the PTY request can be
+/// consumed by the IO thread. Preparation does not change runtime state.
+fn accessibilityInputPrepare(
+    self: *Surface,
+    data: []const u8,
+) ?AccessibilityInput {
+    if (comptime @hasDecl(apprt.Surface, "accessibilityInputPrepare")) {
+        return self.rt_surface.accessibilityInputPrepare(data);
+    }
+    return null;
+}
+
+/// Commit a prepared runtime echo after the matching PTY write was accepted.
+fn accessibilityInputCommit(
+    self: *Surface,
+    prepared: *const AccessibilityInput,
+) void {
+    if (comptime @hasDecl(apprt.Surface, "accessibilityInputCommit")) {
+        self.rt_surface.accessibilityInputCommit(prepared);
+    }
+}
+
+/// Transfer one write request to the IO mailbox. This consumes request
+/// ownership whether the mailbox accepts or rejects it.
+fn queueWriteReq(self: *Surface, request: termio.Message.WriteReq) bool {
+    return self.queueIo(switch (request) {
+        .small => |v| .{ .write_small = v },
+        .stable => |v| .{ .write_stable = v },
+        .alloc => |v| .{ .write_alloc = v },
+    }, .unlocked);
+}
+
+/// Transfer semantic user text and commit its owned accessibility echo only
+/// if the IO mailbox accepted the request.
+fn queueUserWriteReq(self: *Surface, request: termio.Message.WriteReq) bool {
+    return queueUserWriteReqImpl(self, request);
+}
+
+fn queueUserWriteReqImpl(
+    self: anytype,
+    request: termio.Message.WriteReq,
+) bool {
+    var prepared = if (!self.readonly)
+        self.accessibilityInputPrepare(request.slice())
+    else
+        null;
+    const accepted = self.queueWriteReq(request);
+    if (accepted) if (prepared) |*value| self.accessibilityInputCommit(value);
+    return accepted;
+}
+
+test "accessibility input echo commits only after accepted write" {
+    const testing = std.testing;
+    const FakeSurface = struct {
+        readonly: bool = false,
+        accepted: bool,
+        prepares: usize = 0,
+        queues: usize = 0,
+        commits: usize = 0,
+        received: ?termio.Message.WriteReq = null,
+
+        fn accessibilityInputPrepare(
+            fake: *@This(),
+            data: []const u8,
+        ) ?u8 {
+            std.debug.assert(data.len > termio.Message.WriteReq.Small.Max);
+            fake.prepares += 1;
+            return 1;
+        }
+
+        fn queueWriteReq(
+            fake: *@This(),
+            request: termio.Message.WriteReq,
+        ) bool {
+            fake.queues += 1;
+            if (fake.readonly) {
+                request.deinit();
+                return false;
+            }
+            if (fake.accepted) {
+                fake.received = request;
+                return true;
+            }
+            request.deinit();
+            return false;
+        }
+
+        fn accessibilityInputCommit(fake: *@This(), _: *const u8) void {
+            fake.commits += 1;
+        }
+    };
+
+    const data: []const u8 =
+        "this semantic write is deliberately larger than the inline request";
+    var rejected: FakeSurface = .{ .accepted = false };
+    const rejected_request = try termio.Message.WriteReq.init(
+        testing.allocator,
+        data,
+    );
+    try testing.expect(rejected_request == .alloc);
+    const rejected_result = queueUserWriteReqImpl(&rejected, rejected_request);
+    defer if (rejected.received) |request| request.deinit();
+    try testing.expect(!rejected_result);
+    try testing.expectEqual(@as(usize, 1), rejected.prepares);
+    try testing.expectEqual(@as(usize, 1), rejected.queues);
+    try testing.expectEqual(@as(usize, 0), rejected.commits);
+    try testing.expect(rejected.received == null);
+
+    var readonly: FakeSurface = .{ .readonly = true, .accepted = true };
+    const readonly_request = try termio.Message.WriteReq.init(
+        testing.allocator,
+        data,
+    );
+    try testing.expect(readonly_request == .alloc);
+    const readonly_result = queueUserWriteReqImpl(&readonly, readonly_request);
+    defer if (readonly.received) |request| request.deinit();
+    try testing.expect(!readonly_result);
+    try testing.expectEqual(@as(usize, 0), readonly.prepares);
+    try testing.expectEqual(@as(usize, 1), readonly.queues);
+    try testing.expectEqual(@as(usize, 0), readonly.commits);
+    try testing.expect(readonly.received == null);
+
+    var accepted: FakeSurface = .{ .accepted = true };
+    const accepted_request = try termio.Message.WriteReq.init(
+        testing.allocator,
+        data,
+    );
+    try testing.expect(accepted_request == .alloc);
+    const accepted_result = queueUserWriteReqImpl(&accepted, accepted_request);
+    defer if (accepted.received) |request| request.deinit();
+    try testing.expect(accepted_result);
+    try testing.expectEqual(@as(usize, 1), accepted.prepares);
+    try testing.expectEqual(@as(usize, 1), accepted.queues);
+    try testing.expectEqual(@as(usize, 1), accepted.commits);
+    try testing.expect(accepted.received != null);
+}
+
+/// Copy one semantic user-text payload, record it only after allocation has
+/// succeeded, then transfer the request to the IO mailbox.
+fn queueUserInput(self: *Surface, data: []const u8) !void {
+    if (self.readonly or data.len == 0) return;
+    const request = try termio.Message.WriteReq.init(self.alloc, data);
+    _ = self.queueUserWriteReq(request);
 }
 
 /// Forces the surface to render. This is useful for when the surface
@@ -915,8 +1210,8 @@ pub fn activateInspector(self: *Surface) !void {
     }
 
     // Notify our components we have an inspector active
-    _ = self.renderer_thread.mailbox.push(.{ .inspector = true }, .{ .forever = {} });
-    self.queueIo(.{ .inspector = true }, .unlocked);
+    self.queueRendererMessage(.{ .inspector = true });
+    _ = self.queueIo(.{ .inspector = true }, .unlocked);
 }
 
 /// Deactivate the inspector and stop collecting any information.
@@ -932,8 +1227,8 @@ pub fn deactivateInspector(self: *Surface) void {
     }
 
     // Notify our components we have deactivated inspector
-    _ = self.renderer_thread.mailbox.push(.{ .inspector = false }, .{ .forever = {} });
-    self.queueIo(.{ .inspector = false }, .unlocked);
+    self.queueRendererMessage(.{ .inspector = false });
+    _ = self.queueIo(.{ .inspector = false }, .unlocked);
 
     // Deinit the inspector
     insp.deinit(self.alloc);
@@ -1017,7 +1312,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             // We always use an allocating message because we don't know
             // the length of the title and this isn't a performance critical
             // path.
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .write_alloc = .{
                     .alloc = self.alloc,
                     .data = data,
@@ -1186,7 +1481,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .accessibility_changed => {
-            const batch = self.renderer_state.accessibility.consume();
+            const batch = self.accessibilityEventsConsume();
             if (comptime @hasDecl(apprt.Surface, "accessibilityChanged")) {
                 if (!batch.isEmpty()) {
                     self.rt_surface.accessibilityChanged(batch);
@@ -1203,7 +1498,7 @@ fn selectionScrollTick(self: *Surface) !void {
     // If our gesture doesn't want autoscrolling then disable it.
     const was_autoscrolling = self.mouse.selection_gesture.left_drag_autoscroll != .none;
     if (!was_autoscrolling) {
-        self.queueIo(
+        _ = self.queueIo(
             .{ .selection_scroll = false },
             .unlocked,
         );
@@ -1238,7 +1533,7 @@ fn selectionScrollTick(self: *Surface) !void {
 
     // If we're no longer autoscrolling for whatever reason, disable it.
     if (self.mouse.selection_gesture.left_drag_autoscroll == .none) {
-        self.queueIo(
+        _ = self.queueIo(
             .{ .selection_scroll = false },
             .locked,
         );
@@ -1468,13 +1763,12 @@ fn searchCallback_(
             const matches = try alloc.dupe(terminal.highlight.Flattened, matches_unowned);
             for (matches) |*m| m.* = try m.clone(alloc);
 
-            _ = self.renderer_thread.mailbox.push(
-                .{ .search_viewport_matches = .{
+            self.queueRendererMessage(.{
+                .search_viewport_matches = .{
                     .arena = arena,
                     .matches = matches,
-                } },
-                .forever,
-            );
+                },
+            });
             try self.renderer_thread.wakeup.notify();
         },
 
@@ -1486,13 +1780,12 @@ fn searchCallback_(
                 const alloc = arena.allocator();
                 const match = try sel.highlight.clone(alloc);
 
-                _ = self.renderer_thread.mailbox.push(
-                    .{ .search_selected_match = .{
+                self.queueRendererMessage(.{
+                    .search_selected_match = .{
                         .arena = arena,
                         .match = match,
-                    } },
-                    .forever,
-                );
+                    },
+                });
 
                 // Send the selected index to the surface mailbox
                 _ = self.surfaceMailbox().push(
@@ -1501,10 +1794,7 @@ fn searchCallback_(
                 );
             } else {
                 // Reset our selected match
-                _ = self.renderer_thread.mailbox.push(
-                    .{ .search_selected_match = null },
-                    .forever,
-                );
+                self.queueRendererMessage(.{ .search_selected_match = null });
 
                 // Reset the selected index
                 _ = self.surfaceMailbox().push(
@@ -1525,17 +1815,13 @@ fn searchCallback_(
 
         // When we quit, tell our renderer to reset any search state.
         .quit => {
-            _ = self.renderer_thread.mailbox.push(
-                .{ .search_selected_match = null },
-                .forever,
-            );
-            _ = self.renderer_thread.mailbox.push(
-                .{ .search_viewport_matches = .{
+            self.queueRendererMessage(.{ .search_selected_match = null });
+            self.queueRendererMessage(.{
+                .search_viewport_matches = .{
                     .arena = .init(self.alloc),
                     .matches = &.{},
-                } },
-                .forever,
-            );
+                },
+            });
             try self.renderer_thread.wakeup.notify();
 
             // Reset search totals in the surface
@@ -1762,21 +2048,54 @@ pub fn updateConfig(
     // based on our conditional state or the original config.
     const config: *const configpkg.Config = if (config_) |*c| c else original;
 
-    // Update our new derived config immediately
-    const derived = DerivedConfig.init(self.alloc, config) catch |err| {
+    // Derive the replacement without changing any live Surface state.
+    var derived = DerivedConfig.init(self.alloc, config) catch |err| {
         // If the derivation fails then we just log and return. We don't
         // hard fail in this case because we don't want to error the surface
         // when config fails we just want to keep using the old config.
         log.err("error updating configuration err={}", .{err});
         return;
     };
-    self.renderer_state.markAccessibilityDirty(.init(.{
-        .text = true,
-        .selection = true,
-        .visible = true,
-    }));
-    self.config.deinit();
-    self.config = derived;
+    var derived_owned = true;
+    defer if (derived_owned) derived.deinit();
+
+    const next_font_size: font.face.DesiredSize = font_size: {
+        // If we have manually adjusted the font size, keep it that way.
+        if (self.font_size_adjusted) {
+            log.info("font size manually adjusted, preserving previous size on config reload", .{});
+            break :font_size self.font_size;
+        }
+
+        // Otherwise, a config reload updates only the point size. Preserve the
+        // DPI selected for this Surface.
+        var size = self.font_size;
+        size.points = std.math.clamp(config.@"font-size", 1.0, 255.0);
+        break :font_size size;
+    };
+
+    // Allocate both cross-thread payloads before changing any live Surface
+    // state. Termio is the only rejectable publication boundary, so it must
+    // accept ownership before the new Surface-derived configuration commits.
+    const renderer_message = try rendererpkg.Message.initChangeConfig(
+        self.alloc,
+        config,
+    );
+    var renderer_owned = true;
+    defer if (renderer_owned) renderer_message.deinit();
+    const termio_message = try initTermioConfigMessage(self.alloc, config);
+
+    // The transaction helper consumes the derived config and both messages on
+    // every path. Transfer caller ownership immediately before entering it.
+    derived_owned = false;
+    renderer_owned = false;
+    try publishConfigUpdateImpl(
+        self,
+        derived,
+        &derived.font,
+        next_font_size,
+        renderer_message,
+        termio_message,
+    );
 
     // If our mouse is hidden but we disabled mouse hiding, then show it again.
     if (!self.config.mouse_hide_while_typing and self.mouse.hidden) {
@@ -1793,44 +2112,6 @@ pub fn updateConfig(
     _ = self.deactivateAllKeyTables() catch |err| {
         log.warn("failed to deactivate key tables err={}", .{err});
     };
-
-    // Before sending any other config changes, we give the renderer a new font
-    // grid. We could check to see if there was an actual change to the font,
-    // but this is easier and pretty rare so it's not a performance concern.
-    //
-    // (Calling setFontSize builds and sends a new font grid to the renderer.)
-    try self.setFontSize(font_size: {
-        // If we have manually adjusted the font size, keep it that way.
-        if (self.font_size_adjusted) {
-            log.info("font size manually adjusted, preserving previous size on config reload", .{});
-            break :font_size self.font_size;
-        }
-
-        // If we haven't, then we update to the configured font size.
-        // This allows config changes to update the font size. We used to
-        // never do this but it was a common source of confusion and people
-        // assumed that Ghostty was broken! This logic makes more sense.
-        var size = self.font_size;
-        size.points = std.math.clamp(config.@"font-size", 1.0, 255.0);
-        break :font_size size;
-    });
-
-    // We need to store our configs in a heap-allocated pointer so that
-    // our messages aren't huge.
-    var renderer_message = try rendererpkg.Message.initChangeConfig(self.alloc, config);
-    errdefer renderer_message.deinit();
-    var termio_config_ptr = try self.alloc.create(termio.Termio.DerivedConfig);
-    errdefer self.alloc.destroy(termio_config_ptr);
-    termio_config_ptr.* = try termio.Termio.DerivedConfig.init(self.alloc, config);
-    errdefer termio_config_ptr.deinit();
-
-    _ = self.renderer_thread.mailbox.push(renderer_message, .{ .forever = {} });
-    self.queueIo(.{
-        .change_config = .{
-            .alloc = self.alloc,
-            .ptr = termio_config_ptr,
-        },
-    }, .unlocked);
 
     // With mailbox messages sent, we have to wake them up so they process it.
     self.queueRender() catch |err| {
@@ -1851,6 +2132,346 @@ pub fn updateConfig(
         .config_change,
         .{ .config = config },
     );
+}
+
+const ConfigPublishError = error{
+    TermioConfigRejected,
+};
+
+fn commitDerivedConfig(self: *Surface, derived: DerivedConfig) void {
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+    }));
+    self.config.deinit();
+    self.config = derived;
+}
+
+fn initTermioConfigMessage(
+    alloc: Allocator,
+    config: *const configpkg.Config,
+) !termio.Message {
+    const ptr = try alloc.create(termio.Termio.DerivedConfig);
+    errdefer alloc.destroy(ptr);
+    ptr.* = try termio.Termio.DerivedConfig.init(alloc, config);
+    errdefer ptr.deinit();
+    return .{ .change_config = .{
+        .alloc = alloc,
+        .ptr = ptr,
+    } };
+}
+
+/// Complete every fallible config/font preparation before the first live
+/// commit, then publish the three consumers in their required order:
+/// Termio acceptance, Surface state, font grid, renderer config. This consumes
+/// `derived` and both messages on every return path.
+fn publishConfigUpdateImpl(
+    self: anytype,
+    derived: anytype,
+    font_config: anytype,
+    font_size: anytype,
+    renderer_message: anytype,
+    termio_message: anytype,
+) !void {
+    var derived_value = derived;
+    var derived_owned = true;
+    defer if (derived_owned) derived_value.deinit();
+
+    var renderer_owned = true;
+    defer if (renderer_owned) renderer_message.deinit();
+
+    var termio_owned = true;
+    defer if (termio_owned) termio_message.deinit();
+
+    // Font discovery and grid allocation are the final fallible preparation.
+    // No worker or live Surface state has observed the update yet.
+    var prepared_font = try self.prepareFontGrid(font_config, font_size);
+    defer prepared_font.deinit();
+
+    // queueTermioConfig consumes its message whether it accepts or rejects.
+    termio_owned = false;
+    try publishTermioBeforeConfigCommitImpl(
+        self,
+        termio_message,
+        derived_value,
+    );
+    derived_owned = false;
+
+    // Both operations retry their renderer mailbox transfer and therefore
+    // cannot unwind the transaction after Surface and Termio commit.
+    self.applyPreparedFontGrid(font_size, &prepared_font);
+    publishRendererConfigImpl(self, renderer_message);
+    renderer_owned = false;
+}
+
+/// Publish the only rejectable config message before committing live Surface
+/// state. queueTermioConfig consumes its message on either result; `derived`
+/// remains caller-owned when publication fails and transfers to commit on
+/// success.
+fn publishTermioBeforeConfigCommitImpl(
+    self: anytype,
+    termio_message: anytype,
+    derived: anytype,
+) ConfigPublishError!void {
+    if (!self.queueTermioConfig(termio_message)) {
+        return error.TermioConfigRejected;
+    }
+    self.commitDerivedConfig(derived);
+}
+
+/// Renderer queue interruption retains caller ownership, so retry the exact
+/// same payload until the renderer accepts it.
+fn publishRendererConfigImpl(
+    self: anytype,
+    renderer_message: anytype,
+) void {
+    while (!self.queueRendererConfig(renderer_message)) {}
+}
+
+fn queueTermioConfig(self: *Surface, message: termio.Message) bool {
+    return self.queueIo(message, .unlocked);
+}
+
+fn queueRendererConfig(self: *Surface, message: rendererpkg.Message) bool {
+    return self.tryQueueRendererMessage(message);
+}
+
+test "config publication prepares before commit and preserves ownership" {
+    const testing = std.testing;
+    const Event = enum {
+        font_prepare,
+        termio,
+        commit,
+        font_grid,
+        renderer,
+    };
+    const DerivedState = struct {
+        value: usize,
+        deinits: *usize,
+
+        fn deinit(state: *@This()) void {
+            state.deinits.* += 1;
+        }
+    };
+    const OwnedMessage = struct {
+        deinits: *usize,
+
+        fn deinit(message: @This()) void {
+            message.deinits.* += 1;
+        }
+    };
+    const PreparedFont = struct {
+        deinits: *usize,
+        owned: bool = true,
+
+        fn deinit(font_value: *@This()) void {
+            if (!font_value.owned) return;
+            font_value.deinits.* += 1;
+            font_value.owned = false;
+        }
+    };
+    const FakeSurface = struct {
+        config: DerivedState,
+        termio_accept: bool,
+        prepared_font_deinits: *usize,
+        font_prepare_fail: bool = false,
+        renderer_failures_remaining: usize = 0,
+        font_prepare_cleanups: usize = 0,
+        font_transfers: usize = 0,
+        termio_calls: usize = 0,
+        commit_calls: usize = 0,
+        renderer_calls: usize = 0,
+        events: [8]Event = undefined,
+        event_count: usize = 0,
+
+        fn record(fake: *@This(), event: Event) void {
+            fake.events[fake.event_count] = event;
+            fake.event_count += 1;
+        }
+
+        fn prepareFontGrid(
+            fake: *@This(),
+            _: usize,
+            _: usize,
+        ) !PreparedFont {
+            fake.record(.font_prepare);
+            if (fake.font_prepare_fail) {
+                // Models SharedGridSet.ref releasing its partial construction
+                // before returning an error to the transaction.
+                fake.font_prepare_cleanups += 1;
+                return error.InjectedFontPreparationFailure;
+            }
+            return .{ .deinits = fake.prepared_font_deinits };
+        }
+
+        /// Matches queueIo: ownership is consumed on either result.
+        fn queueTermioConfig(
+            fake: *@This(),
+            message: OwnedMessage,
+        ) bool {
+            fake.termio_calls += 1;
+            fake.record(.termio);
+            message.deinit();
+            return fake.termio_accept;
+        }
+
+        fn commitDerivedConfig(
+            fake: *@This(),
+            derived: DerivedState,
+        ) void {
+            fake.commit_calls += 1;
+            fake.record(.commit);
+            fake.config.deinit();
+            fake.config = derived;
+        }
+
+        fn applyPreparedFontGrid(
+            fake: *@This(),
+            _: usize,
+            font_value: *PreparedFont,
+        ) void {
+            std.debug.assert(font_value.owned);
+            fake.record(.font_grid);
+            fake.font_transfers += 1;
+            font_value.owned = false;
+        }
+
+        /// Matches BlockingQueue.push: a zero retains caller ownership.
+        fn queueRendererConfig(
+            fake: *@This(),
+            message: OwnedMessage,
+        ) bool {
+            fake.renderer_calls += 1;
+            fake.record(.renderer);
+            if (fake.renderer_failures_remaining > 0) {
+                fake.renderer_failures_remaining -= 1;
+                return false;
+            }
+            message.deinit();
+            return true;
+        }
+    };
+
+    // A font-preparation failure occurs before any live state or worker sees
+    // the update, and all three untransferred owned values are released once.
+    var failed_current_deinits: usize = 0;
+    var failed_derived_deinits: usize = 0;
+    var failed_renderer_deinits: usize = 0;
+    var failed_termio_deinits: usize = 0;
+    var failed_font_deinits: usize = 0;
+    var failed: FakeSurface = .{
+        .config = .{ .value = 1, .deinits = &failed_current_deinits },
+        .termio_accept = true,
+        .prepared_font_deinits = &failed_font_deinits,
+        .font_prepare_fail = true,
+    };
+    try testing.expectError(
+        error.InjectedFontPreparationFailure,
+        publishConfigUpdateImpl(
+            &failed,
+            DerivedState{ .value = 2, .deinits = &failed_derived_deinits },
+            @as(usize, 0),
+            @as(usize, 0),
+            OwnedMessage{ .deinits = &failed_renderer_deinits },
+            OwnedMessage{ .deinits = &failed_termio_deinits },
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), failed.termio_calls);
+    try testing.expectEqual(@as(usize, 0), failed.commit_calls);
+    try testing.expectEqual(@as(usize, 0), failed.font_transfers);
+    try testing.expectEqual(@as(usize, 0), failed.renderer_calls);
+    try testing.expectEqual(@as(usize, 1), failed.config.value);
+    try testing.expectEqual(@as(usize, 1), failed.font_prepare_cleanups);
+    try testing.expectEqual(@as(usize, 1), failed_derived_deinits);
+    try testing.expectEqual(@as(usize, 1), failed_renderer_deinits);
+    try testing.expectEqual(@as(usize, 1), failed_termio_deinits);
+    try testing.expectEqual(@as(usize, 0), failed_font_deinits);
+    try testing.expectEqualSlices(
+        Event,
+        &.{.font_prepare},
+        failed.events[0..failed.event_count],
+    );
+    failed.config.deinit();
+
+    // Termio rejection follows successful preparation but still preserves the
+    // old Surface config and releases the unadopted font and renderer payload.
+    var rejected_current_deinits: usize = 0;
+    var rejected_derived_deinits: usize = 0;
+    var rejected_renderer_deinits: usize = 0;
+    var rejected_termio_deinits: usize = 0;
+    var rejected_font_deinits: usize = 0;
+    var rejected: FakeSurface = .{
+        .config = .{ .value = 1, .deinits = &rejected_current_deinits },
+        .termio_accept = false,
+        .prepared_font_deinits = &rejected_font_deinits,
+    };
+    try testing.expectError(
+        error.TermioConfigRejected,
+        publishConfigUpdateImpl(
+            &rejected,
+            DerivedState{ .value = 2, .deinits = &rejected_derived_deinits },
+            @as(usize, 0),
+            @as(usize, 0),
+            OwnedMessage{ .deinits = &rejected_renderer_deinits },
+            OwnedMessage{ .deinits = &rejected_termio_deinits },
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), rejected.termio_calls);
+    try testing.expectEqual(@as(usize, 0), rejected.commit_calls);
+    try testing.expectEqual(@as(usize, 0), rejected.font_transfers);
+    try testing.expectEqual(@as(usize, 0), rejected.renderer_calls);
+    try testing.expectEqual(@as(usize, 1), rejected.config.value);
+    try testing.expectEqual(@as(usize, 0), rejected_current_deinits);
+    try testing.expectEqual(@as(usize, 1), rejected_derived_deinits);
+    try testing.expectEqual(@as(usize, 1), rejected_termio_deinits);
+    try testing.expectEqual(@as(usize, 1), rejected_renderer_deinits);
+    try testing.expectEqual(@as(usize, 1), rejected_font_deinits);
+    try testing.expectEqualSlices(
+        Event,
+        &.{ .font_prepare, .termio },
+        rejected.events[0..rejected.event_count],
+    );
+    rejected.config.deinit();
+
+    // Acceptance commits once, transfers the font grid, then retries the exact
+    // renderer payload without cleaning either adopted value at the producer.
+    var accepted_current_deinits: usize = 0;
+    var accepted_derived_deinits: usize = 0;
+    var accepted_renderer_deinits: usize = 0;
+    var accepted_termio_deinits: usize = 0;
+    var accepted_font_deinits: usize = 0;
+    var accepted: FakeSurface = .{
+        .config = .{ .value = 1, .deinits = &accepted_current_deinits },
+        .termio_accept = true,
+        .prepared_font_deinits = &accepted_font_deinits,
+        .renderer_failures_remaining = 1,
+    };
+    try publishConfigUpdateImpl(
+        &accepted,
+        DerivedState{ .value = 2, .deinits = &accepted_derived_deinits },
+        @as(usize, 0),
+        @as(usize, 0),
+        OwnedMessage{ .deinits = &accepted_renderer_deinits },
+        OwnedMessage{ .deinits = &accepted_termio_deinits },
+    );
+    try testing.expectEqual(@as(usize, 1), accepted.termio_calls);
+    try testing.expectEqual(@as(usize, 1), accepted.commit_calls);
+    try testing.expectEqual(@as(usize, 1), accepted.font_transfers);
+    try testing.expectEqual(@as(usize, 2), accepted.renderer_calls);
+    try testing.expectEqual(@as(usize, 2), accepted.config.value);
+    try testing.expectEqual(@as(usize, 1), accepted_current_deinits);
+    try testing.expectEqual(@as(usize, 0), accepted_derived_deinits);
+    try testing.expectEqual(@as(usize, 1), accepted_termio_deinits);
+    try testing.expectEqual(@as(usize, 1), accepted_renderer_deinits);
+    try testing.expectEqual(@as(usize, 0), accepted_font_deinits);
+    try testing.expectEqualSlices(
+        Event,
+        &.{ .font_prepare, .termio, .commit, .font_grid, .renderer, .renderer },
+        accepted.events[0..accepted.event_count],
+    );
+    accepted.config.deinit();
+    try testing.expectEqual(@as(usize, 1), accepted_derived_deinits);
 }
 
 const InitialSizeError = error{
@@ -2093,12 +2714,72 @@ pub fn accessibilityEventsDisarm(self: *Surface) void {
     self.renderer_state.accessibility.disarm();
 }
 
+/// Consume coalesced accessibility events for a native UI-thread flush.
+pub fn accessibilityEventsConsume(
+    self: *Surface,
+) rendererpkg.State.AccessibilityEvent.Batch {
+    // A queue claim can race the beginning of synchronized output. Preserve
+    // every reason until DEC 2026 ends instead of exposing an intermediate
+    // document; relinquish the stale claim so the coherent end frame can post
+    // a fresh app-thread message.
+    self.renderer_state.lockDemand();
+    defer self.renderer_state.unlockDemand();
+    if (self.renderer_state.terminal.modes.get(.synchronized_output)) {
+        self.renderer_state.accessibility.cancelQueue();
+        return .{};
+    }
+    return self.renderer_state.accessibility.consume();
+}
+
+test "accessibility event consume defers synchronized output and releases queue claim" {
+    const testing = std.testing;
+    var term = try terminal.Terminal.init(testing.allocator, .{
+        .cols = 2,
+        .rows = 2,
+    });
+    defer term.deinit(testing.allocator);
+    var mutex: std.Thread.Mutex = .{};
+    var self: Surface = undefined;
+    self.renderer_state = .{
+        .mutex = &mutex,
+        .terminal = &term,
+    };
+
+    self.renderer_state.accessibility.arm();
+    self.renderer_state.markAccessibilityDirty(.init(.{
+        .text = true,
+        .output = true,
+    }));
+    try testing.expect(self.renderer_state.accessibility.claimQueue());
+    term.modes.set(.synchronized_output, true);
+
+    try testing.expect(self.accessibilityEventsConsume().isEmpty());
+    try testing.expect(self.renderer_state.accessibility.hasPending());
+    // The stale app-message claim was released, so the coherent end frame can
+    // take responsibility for a new notification.
+    try testing.expect(self.renderer_state.accessibility.claimQueue());
+    self.renderer_state.accessibility.cancelQueue();
+
+    term.modes.set(.synchronized_output, false);
+    try testing.expect(self.renderer_state.accessibility.claimQueue());
+    const batch = self.accessibilityEventsConsume();
+    try testing.expect(batch.reasons.text);
+    try testing.expect(batch.reasons.output);
+    try testing.expect(!self.renderer_state.accessibility.hasPending());
+}
+
 /// Restore reasons after a transactional app-thread event flush failure.
 pub fn accessibilityEventsRestore(
     self: *Surface,
     batch: rendererpkg.State.AccessibilityEvent.Batch,
 ) void {
     self.renderer_state.accessibility.restore(batch);
+    self.queueRender() catch |err| {
+        log.warn(
+            "failed to notify renderer after restoring accessibility events err={}",
+            .{err},
+        );
+    };
 }
 
 /// Invalidate platform accessibility snapshots after geometry or native
@@ -2662,7 +3343,7 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
-fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
+fn setCellSize(self: *Surface, size: rendererpkg.CellSize) void {
     self.renderer_state.markAccessibilityDirty(.init(.{ .visible = true }));
 
     // Update our cell size within our size struct
@@ -2670,7 +3351,7 @@ fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
     self.balancePaddingIfNeeded();
 
     // Notify the terminal
-    self.queueIo(.{ .resize = self.size }, .unlocked);
+    _ = self.queueIo(.{ .resize = self.size }, .unlocked);
 
     // Update our terminal default size if necessary.
     self.recomputeInitialSize() catch |err| {
@@ -2680,52 +3361,92 @@ fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
     };
 
     // Notify the window
-    _ = try self.rt_app.performAction(
+    _ = self.rt_app.performAction(
         .{ .surface = self },
         .cell_size,
         .{ .width = size.width, .height = size.height },
-    );
+    ) catch |err| {
+        // Font/config publication has already committed by this point and
+        // cannot be rolled back across worker threads. Treat the apprt
+        // notification like the initial-size notification above: retain the
+        // coherent core state and report the platform-side failure.
+        log.warn("apprt failed cell-size notification err={}", .{err});
+        return;
+    };
+}
+
+/// A newly referenced font grid that remains producer-owned until its renderer
+/// mailbox message is accepted. This makes font discovery/allocation a true
+/// preparation phase for config publication.
+const PreparedFontGrid = struct {
+    set: *font.SharedGridSet,
+    key: font.SharedGridSet.Key,
+    grid: *font.SharedGrid,
+    owned: bool = true,
+
+    fn deinit(self: *PreparedFontGrid) void {
+        if (!self.owned) return;
+        self.set.deref(self.key);
+        self.owned = false;
+    }
+};
+
+fn prepareFontGrid(
+    self: *Surface,
+    config: *const font.SharedGridSet.DerivedConfig,
+    size: font.face.DesiredSize,
+) !PreparedFontGrid {
+    const key, const grid = try self.app.font_grid_set.ref(config, size);
+    return .{
+        .set = &self.app.font_grid_set,
+        .key = key,
+        .grid = grid,
+    };
+}
+
+/// Commit a prepared font grid. Every fallible allocation has already
+/// completed and renderer publication retries until the transition is
+/// accepted. Surface then owns the new key and the message owns the old key.
+fn applyPreparedFontGrid(
+    self: *Surface,
+    size: font.face.DesiredSize,
+    prepared: *PreparedFontGrid,
+) void {
+    assert(prepared.owned);
+    log.debug("set font size size={}", .{size.points});
+
+    self.font_size = size;
+    self.setCellSize(.{
+        .width = prepared.grid.metrics.cell_width,
+        .height = prepared.grid.metrics.cell_height,
+    });
+
+    self.queueRendererMessage(.{
+        .font_grid = .{
+            .grid = prepared.grid,
+            .set = prepared.set,
+            .old_key = self.font_grid_key,
+        },
+    });
+    prepared.owned = false;
+
+    self.font_grid_key = prepared.key;
+    self.font_metrics = prepared.grid.metrics;
+
+    self.queueRender() catch |err|
+        log.warn("failed to wake renderer after font-grid update err={}", .{err});
 }
 
 /// Change the font size.
 ///
 /// This can only be called from the main thread.
 pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
-    log.debug("set font size size={}", .{size.points});
-
-    // Update our font size so future changes work
-    self.font_size = size;
-
-    // We need to build up a new font stack for this font size.
-    const font_grid_key, const font_grid = try self.app.font_grid_set.ref(
+    var prepared = try self.prepareFontGrid(
         &self.config.font,
-        self.font_size,
+        size,
     );
-    errdefer self.app.font_grid_set.deref(font_grid_key);
-
-    // Set our cell size
-    try self.setCellSize(.{
-        .width = font_grid.metrics.cell_width,
-        .height = font_grid.metrics.cell_height,
-    });
-
-    // Notify our render thread of the new font stack. The renderer
-    // MUST accept the new font grid and deref the old.
-    _ = self.renderer_thread.mailbox.push(.{
-        .font_grid = .{
-            .grid = font_grid,
-            .set = &self.app.font_grid_set,
-            .old_key = self.font_grid_key,
-            .new_key = font_grid_key,
-        },
-    }, .{ .forever = {} });
-
-    // Once we've sent the key we can replace our key
-    self.font_grid_key = font_grid_key;
-    self.font_metrics = font_grid.metrics;
-
-    // Schedule render which also drains our mailbox
-    self.queueRender() catch unreachable;
+    defer prepared.deinit();
+    self.applyPreparedFontGrid(size, &prepared);
 }
 
 /// This queues a render operation with the renderer thread. The render
@@ -2779,13 +3500,16 @@ fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
     }
 
     // Mail the IO thread
-    self.queueIo(.{ .resize = self.size }, .unlocked);
+    _ = self.queueIo(.{ .resize = self.size }, .unlocked);
 }
 
 /// Recalculate the balanced padding if needed.
 fn balancePaddingIfNeeded(self: *Surface) void {
     if (self.config.window_padding_balance == .false) return;
-    const content_scale = try self.rt_surface.getContentScale();
+    const content_scale = self.rt_surface.getContentScale() catch |err| {
+        log.warn("unable to balance padding after cell-size update err={}", .{err});
+        return;
+    };
     const x_dpi = content_scale.x * font.face.default_dpi;
     const y_dpi = content_scale.y * font.face.default_dpi;
     self.size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
@@ -3079,16 +3803,12 @@ pub fn keyCallback(
         // an encoded value, we close the surface. We want to eventually
         // move this behavior to the apprt probably.
         if (self.child_exited) {
+            write_req.deinit();
             self.close();
             return .closed;
         }
 
-        errdefer write_req.deinit();
-        self.queueIo(switch (write_req) {
-            .small => |v| .{ .write_small = v },
-            .stable => |v| .{ .write_stable = v },
-            .alloc => |v| .{ .write_alloc = v },
-        }, .unlocked);
+        _ = self.queueUserWriteReq(write_req);
     } else {
         // No valid request means that we didn't encode anything.
         return .ignored;
@@ -3438,11 +4158,7 @@ fn endKeySequence(
     // Run the proper action first
     switch (action) {
         .flush => for (self.keyboard.sequence_queued.items) |write_req| {
-            self.queueIo(switch (write_req) {
-                .small => |v| .{ .write_small = v },
-                .stable => |v| .{ .write_stable = v },
-                .alloc => |v| .{ .write_alloc = v },
-            }, .unlocked);
+            _ = self.queueUserWriteReq(write_req);
         },
 
         .drop => for (self.keyboard.sequence_queued.items) |req| req.deinit(),
@@ -3575,9 +4291,9 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
     crash.sentry.thread_state = self.crashThreadState();
     defer crash.sentry.thread_state = null;
 
-    _ = self.renderer_thread.mailbox.push(.{
+    self.queueRendererMessage(.{
         .visible = visible,
-    }, .{ .forever = {} });
+    });
     try self.queueRender();
 }
 
@@ -3595,9 +4311,9 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
     self.focused = focused;
 
     // Notify our render thread of the new state
-    _ = self.renderer_thread.mailbox.push(.{
+    self.queueRendererMessage(.{
         .focus = focused,
-    }, .{ .forever = {} });
+    });
 
     if (!focused) unfocused: {
         // If we lost focus and we have a keypress, then we want to send a key
@@ -3665,7 +4381,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
         self.renderer_state.mutex.lock();
         self.io.terminal.flags.focused = focused;
         self.renderer_state.mutex.unlock();
-        self.queueIo(.{ .focused = focused }, .unlocked);
+        _ = self.queueIo(.{ .focused = focused }, .unlocked);
     }
 }
 
@@ -3833,7 +4549,7 @@ pub fn scrollCallback(
                     };
                 };
                 for (0..y.magnitude()) |_| {
-                    self.queueIo(.{ .write_stable = seq }, .locked);
+                    _ = self.queueIo(.{ .write_stable = seq }, .locked);
                 }
             }
 
@@ -3981,7 +4697,7 @@ fn mouseReport(
     const written = writer.buffered();
     if (written.len == 0) return;
 
-    self.queueIo(.{ .write_small = .{
+    _ = self.queueIo(.{ .write_small = .{
         .data = data,
         .len = @intCast(written.len),
     } }, .locked);
@@ -4132,7 +4848,7 @@ pub fn mouseButtonCallback(
         // Stop selection scrolling when releasing the left mouse button
         // but only when selection scrolling is active.
         if (self.selection_scroll_active) {
-            self.queueIo(
+            _ = self.queueIo(
                 .{ .selection_scroll = false },
                 .locked,
             );
@@ -4520,7 +5236,7 @@ fn maybePromptClick(self: *Surface) !bool {
             );
 
             // Ask our IO thread to write the data
-            self.queueIo(.{ .write_small = .{
+            _ = self.queueIo(.{ .write_small = .{
                 .data = data,
                 .len = @intCast(resp.len),
             } }, .locked);
@@ -4532,13 +5248,13 @@ fn maybePromptClick(self: *Surface) !bool {
 
             const move = screen.promptClickMove(click_pin);
             for (0..move.left) |_| {
-                self.queueIo(
+                _ = self.queueIo(
                     .{ .write_stable = left_arrow },
                     .locked,
                 );
             }
             for (0..move.right) |_| {
-                self.queueIo(
+                _ = self.queueIo(
                     .{ .write_stable = right_arrow },
                     .locked,
                 );
@@ -4766,7 +5482,7 @@ pub fn mousePressureCallback(
         // Deep press consumes the active drag gesture, so stop any pending
         // selection autoscroll timer that may have been started by the drag.
         if (self.selection_scroll_active) {
-            self.queueIo(
+            _ = self.queueIo(
                 .{ .selection_scroll = false },
                 .locked,
             );
@@ -4963,13 +5679,13 @@ pub fn cursorPosCallback(
         // Update our autoscroll timer based on the gesture state
         switch (self.mouse.selection_gesture.left_drag_autoscroll) {
             .none => if (self.selection_scroll_active) {
-                self.queueIo(
+                _ = self.queueIo(
                     .{ .selection_scroll = false },
                     .locked,
                 );
             },
             .up, .down => if (!self.selection_scroll_active) {
-                self.queueIo(
+                _ = self.queueIo(
                     .{ .selection_scroll = true },
                     .locked,
                 );
@@ -5001,7 +5717,7 @@ pub fn colorSchemeCallback(self: *Surface, scheme: apprt.ColorScheme) !void {
     self.notifyConfigConditionalState();
 
     // If mode 2031 is on, then we report the change live.
-    self.queueIo(.{ .color_scheme_report = .{ .force = false } }, .unlocked);
+    _ = self.queueIo(.{ .color_scheme_report = .{ .force = false } }, .unlocked);
 }
 
 pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordinate {
@@ -5099,7 +5815,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 .esc => try std.fmt.bufPrint(&buf, "\x1b{s}", .{data}),
                 else => unreachable,
             };
-            self.queueIo(try termio.Message.writeReq(
+            _ = self.queueIo(try termio.Message.writeReq(
                 self.alloc,
                 full_data,
             ), .unlocked);
@@ -5126,10 +5842,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 );
                 return true;
             };
-            self.queueIo(try termio.Message.writeReq(
-                self.alloc,
-                text,
-            ), .unlocked);
+            try self.queueUserInput(text);
 
             // Text triggers a scroll.
             {
@@ -5159,9 +5872,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             };
 
             if (normal) {
-                self.queueIo(.{ .write_stable = ck.normal }, .unlocked);
+                _ = self.queueIo(.{ .write_stable = ck.normal }, .unlocked);
             } else {
-                self.queueIo(.{ .write_stable = ck.application }, .unlocked);
+                _ = self.queueIo(.{ .write_stable = ck.application }, .unlocked);
             }
         },
 
@@ -5460,19 +6173,19 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 if (self.io.terminal.screens.active_key == .alternate) return false;
             }
 
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .clear_screen = .{ .history = true },
             }, .unlocked);
         },
 
         .scroll_to_top => {
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .scroll_viewport = .{ .top = {} },
             }, .unlocked);
         },
 
         .scroll_to_bottom => {
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .scroll_viewport = .{ .bottom = {} },
             }, .unlocked);
         },
@@ -5504,14 +6217,14 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .scroll_page_up => {
             const rows: isize = @intCast(self.size.grid().rows);
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .scroll_viewport = .{ .delta = -1 * rows },
             }, .unlocked);
         },
 
         .scroll_page_down => {
             const rows: isize = @intCast(self.size.grid().rows);
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .scroll_viewport = .{ .delta = rows },
             }, .unlocked);
         },
@@ -5519,19 +6232,19 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         .scroll_page_fractional => |fraction| {
             const rows: f32 = @floatFromInt(self.size.grid().rows);
             const delta: isize = @intFromFloat(@trunc(fraction * rows));
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .scroll_viewport = .{ .delta = delta },
             }, .unlocked);
         },
 
         .scroll_page_lines => |lines| {
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .scroll_viewport = .{ .delta = lines },
             }, .unlocked);
         },
 
         .jump_to_prompt => |delta| {
-            self.queueIo(.{
+            _ = self.queueIo(.{
                 .jump_to_prompt = @intCast(delta),
             }, .unlocked);
         },
@@ -5853,14 +6566,14 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .main => @panic("crash binding action, crashing intentionally"),
 
             .render => {
-                _ = self.renderer_thread.mailbox.push(.{ .crash = {} }, .{ .forever = {} });
+                self.queueRendererMessage(.{ .crash = {} });
                 self.queueRender() catch |err| {
                     // Not a big deal if this fails.
                     log.warn("failed to notify renderer of crash message err={}", .{err});
                 };
             },
 
-            .io => self.queueIo(.{ .crash = {} }, .unlocked),
+            .io => _ = self.queueIo(.{ .crash = {} }, .unlocked),
         },
 
         .adjust_selection => |direction| {
@@ -6061,10 +6774,7 @@ fn writeScreenFile(
             },
             .url = path,
         }),
-        .paste => self.queueIo(try termio.Message.writeReq(
-            self.alloc,
-            path,
-        ), .unlocked),
+        .paste => try self.queueUserInput(path),
     }
 }
 
@@ -6204,11 +6914,28 @@ fn completeClipboardPaste(
         self.alloc.free(v);
     };
 
-    for (vecs) |vec| if (vec.len > 0) {
-        self.queueIo(try termio.Message.writeReq(
-            self.alloc,
-            vec,
-        ), .unlocked);
+    // Build every request before recording echo or transferring ownership to
+    // the IO mailbox. This keeps the echo FIFO transactional with the paste:
+    // an allocation failure cannot leave unsent text suppressing later output.
+    if (self.readonly) return;
+    var requests: [3]?termio.Message.WriteReq = .{ null, null, null };
+    errdefer for (&requests) |*request| {
+        if (request.*) |value| value.deinit();
+        request.* = null;
+    };
+    for (vecs, 0..) |vec, i| {
+        if (vec.len > 0) requests[i] = try .init(self.alloc, vec);
+    }
+
+    for (&requests, 0..) |*request, i| if (request.*) |value| {
+        request.* = null;
+        // vecs[1] is the normalized user payload without bracketed-paste
+        // markers. Framing is protocol data and must not enter the echo FIFO.
+        if (i == 1) {
+            _ = self.queueUserWriteReq(value);
+        } else {
+            _ = self.queueWriteReq(value);
+        }
     };
 }
 
@@ -6251,7 +6978,7 @@ fn completeClipboardReadOSC52(
     const encoded = enc.encode(buf[prefix.len..], data);
     assert(encoded.len == size);
 
-    self.queueIo(try termio.Message.writeReq(
+    _ = self.queueIo(try termio.Message.writeReq(
         self.alloc,
         buf,
     ), .unlocked);

@@ -1669,8 +1669,9 @@ pub fn windowProc(
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_WINDOWPOSCHANGED => {
+            const result = c.DefWindowProcW(hwnd, message, wparam, lparam);
             window.invalidateAccessibilityGeometry();
-            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+            return result;
         },
         c.WM_NOTIFY => {
             const header: *const c.NMHDR = @ptrFromInt(@as(usize, @bitCast(lparam)));

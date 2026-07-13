@@ -45,6 +45,8 @@ surface_class_registered: bool = false,
 com_initialized: bool = false,
 accessibility: Accessibility = .{},
 tsf: TsfManager = .{},
+accessibility_flush_pending: bool = false,
+accessibility_flush_active: bool = false,
 quitting: bool = false,
 
 pub const Options = struct {};
@@ -184,6 +186,7 @@ pub fn run(self: *App) !void {
 
     // Process the startup new-window message before entering GetMessage.
     try self.core_app.tick(self);
+    self.flushScheduledAccessibility();
 
     while (!self.quitting) {
         var msg: c.MSG = std.mem.zeroes(c.MSG);
@@ -207,7 +210,10 @@ pub fn run(self: *App) !void {
             batch_count += 1;
         }
 
-        if (!self.quitting) try self.core_app.tick(self);
+        if (!self.quitting) {
+            try self.core_app.tick(self);
+            self.flushScheduledAccessibility();
+        }
     }
 }
 
@@ -263,6 +269,71 @@ pub fn wakeup(self: *const App) void {
     if (c.PostThreadMessageW(self.thread_id, wakeup_message, 0, 0) == 0) {
         log.warn("unable to wake Win32 application thread error={d}", .{c.GetLastError()});
     }
+}
+
+/// Schedule native accessibility snapshot work for the end of the current
+/// application turn. Surface owns the per-provider pending bit; this app-wide
+/// gate prevents the normal no-client path from scanning every Surface after
+/// every Win32 message batch.
+pub fn scheduleAccessibilityFlush(self: *App) void {
+    if (self.quitting or self.accessibility_flush_pending) return;
+    self.accessibility_flush_pending = true;
+
+    // A flush can raise UIA events, and those callbacks may synchronously
+    // move, hide, or focus a Surface. Delay that next generation until a new
+    // turn and post only after the nested callback has unwound.
+    if (!self.accessibility_flush_active) self.wakeup();
+}
+
+fn flushScheduledAccessibility(self: *App) void {
+    if (!self.accessibility_flush_pending or self.accessibility_flush_active)
+        return;
+
+    // Clear before calling providers. Reentrant geometry changes can now arm
+    // exactly one future turn instead of being erased by this flush.
+    self.accessibility_flush_pending = false;
+    self.accessibility_flush_active = true;
+    defer {
+        self.accessibility_flush_active = false;
+        if (!self.quitting and self.accessibility_flush_pending) self.wakeup();
+    }
+
+    var index: usize = 0;
+    var visits_remaining = self.core_app.surfaces.items.len;
+    while (visits_remaining > 0 and index < self.core_app.surfaces.items.len) {
+        visits_remaining -= 1;
+        const surface = self.core_app.surfaces.items[index];
+        const address = @intFromPtr(surface);
+        const alloc = self.core_app.alloc;
+
+        // UIA raises are reentrant. Keep the native/core pair alive until the
+        // call returns even if a client closes its Window from an event.
+        _ = surface.ref();
+        surface.flushPendingAccessibility();
+        surface.unref(alloc);
+
+        // unref may have removed this Surface with swapRemove. Reload the
+        // list, and advance only when the same address still occupies this
+        // slot; never dereference the possibly stale local pointer again.
+        const items = self.core_app.surfaces.items;
+        if (index < items.len and @intFromPtr(items[index]) == address) index += 1;
+    }
+
+    // Reentrant removal can reorder more entries than the bounded pass visits.
+    // Preserve a skipped Surface's pending bit and arrange another turn.
+    if (!self.accessibility_flush_pending) {
+        for (self.core_app.surfaces.items) |surface| {
+            if (!surface.accessibilityFlushPending()) continue;
+            self.accessibility_flush_pending = true;
+            break;
+        }
+    }
+
+    // scheduleAccessibilityFlush normally posts from an active dispatch, so a
+    // PostThreadMessage failure cannot strand that first request: this same
+    // batch reaches the gate above. A reentrant request is posted here, after
+    // UIA's nested message pumping has unwound. Queue-quota failure likewise
+    // implies queued work that will drive another gated application turn.
 }
 
 pub fn requestCloseSurface(
@@ -1180,4 +1251,41 @@ test "Win32 exact title target policy rejects app stale and foreign targets" {
     surface.closing = false;
     surface.app = &foreign;
     try testing.expect(app.exactTargetSurface(.{ .surface = &core }) == null);
+}
+
+test "Win32 accessibility event mailbox drops a removed Surface" {
+    const testing = std.testing;
+
+    var core_app: CoreApp = undefined;
+    try core_app.init(testing.allocator);
+    defer core_app.deinit();
+
+    // Model the lifetime boundary directly: the renderer queued a raw core
+    // Surface address while it was registered, then native teardown removed
+    // and freed the owning runtime Surface before the app thread drained the
+    // mailbox. The stale address must only be compared, never dereferenced.
+    const surface = try testing.allocator.create(Surface);
+    var surface_owned = true;
+    defer if (surface_owned) testing.allocator.destroy(surface);
+    surface.* = undefined;
+    surface.core_initialized = true;
+    try core_app.surfaces.append(testing.allocator, surface);
+    const core_surface = &surface.core_surface;
+    _ = core_app.mailbox.push(.{
+        .surface_message = .{
+            .surface = core_surface,
+            .message = .accessibility_changed,
+        },
+    }, .{ .forever = {} });
+
+    try testing.expectEqual(surface, core_app.surfaces.swapRemove(0));
+    testing.allocator.destroy(surface);
+    surface_owned = false;
+
+    // This message variant never consults the runtime App after the registry
+    // rejects its target, so an uninitialized value keeps this regression
+    // entirely below the native window/message-loop layer.
+    var rt_app: App = undefined;
+    try core_app.tick(&rt_app);
+    try testing.expect(core_app.mailbox.pop() == null);
 }

@@ -207,7 +207,10 @@ pub fn deinit(self: *Thread) void {
         self.compression.deinit();
     self.loop.deinit();
 
-    // Nothing can possibly access the mailbox anymore, destroy it.
+    // Nothing can possibly access the mailbox anymore. Messages that were
+    // published immediately before shutdown still own their payloads even
+    // though the renderer will never process them.
+    deinitMailboxMessages(self.mailbox);
     self.mailbox.destroy(self.alloc);
 }
 
@@ -361,154 +364,249 @@ fn drainMailbox(self: *Thread) !void {
         void;
     defer if (builtin.os.tag.isDarwin()) pool.deinit();
 
-    while (self.mailbox.pop()) |message| {
-        log.debug("mailbox message={}", .{message});
-        switch (message) {
-            .crash => @panic("crash request, crashing intentionally"),
+    try drainMailboxMessages(self.mailbox, self, handleMailboxMessage);
+}
 
-            .visible => |v| visible: {
-                // If our state didn't change we do nothing.
-                if (self.flags.visible == v) break :visible;
+/// Drain every message even when one handler fails. Renderer wakeups coalesce,
+/// so returning at the first error could otherwise leave later messages queued
+/// without another callback to process them.
+fn drainMailboxMessages(
+    mailbox: *Mailbox,
+    context: anytype,
+    comptime handler: anytype,
+) !void {
+    var first_error: ?anyerror = null;
+    while (mailbox.pop()) |message| {
+        handler(context, message) catch |err| {
+            if (first_error == null) first_error = err;
+        };
+    }
+    if (first_error) |err| return err;
+}
 
-                // Set our visible state
-                self.flags.visible = v;
+/// Release every message left after the renderer thread has joined.
+fn deinitMailboxMessages(mailbox: *Mailbox) void {
+    while (mailbox.pop()) |message| message.deinit();
+}
 
-                // Visibility affects our QoS class
-                self.setQosClass();
+test "renderer mailbox drain continues after a handler error" {
+    const testing = std.testing;
+    const mailbox = try Mailbox.create(testing.allocator);
+    defer mailbox.destroy(testing.allocator);
 
-                // If we became visible then we immediately rebuild cells
-                // (renderCallback skips updateFrame while invisible) and draw.
-                if (v) {
-                    self.renderer.updateFrame(
-                        self.state,
-                        self.flags.cursor_blink_visible,
-                    ) catch |err|
-                        log.warn("error rendering on visibility regain err={}", .{err});
-                    self.queueAccessibilityChanged();
-                    self.drawFrame(false);
-                }
+    try testing.expect(mailbox.push(.{ .focus = false }, .instant) > 0);
+    try testing.expect(mailbox.push(.{ .visible = false }, .instant) > 0);
 
-                // Notify the renderer so it can update any state.
-                self.renderer.setVisible(v);
+    const Context = struct {
+        handled: usize = 0,
+        handled_after_error: bool = false,
 
-                // Note that we're explicitly today not stopping any
-                // cursor timers, draw timers, etc. These things have very
-                // little resource cost and properly maintaining their active
-                // state across different transitions is going to be bug-prone,
-                // so its easier to just let them keep firing and have them
-                // check the visible state themselves to control their behavior.
-            },
+        fn handle(self: *@This(), message: rendererpkg.Message) !void {
+            self.handled += 1;
+            switch (message) {
+                .focus => return error.InjectedHandlerFailure,
+                .visible => self.handled_after_error = true,
+                else => unreachable,
+            }
+        }
+    };
+    var context: Context = .{};
+    try testing.expectError(
+        error.InjectedHandlerFailure,
+        drainMailboxMessages(mailbox, &context, Context.handle),
+    );
+    try testing.expectEqual(@as(usize, 2), context.handled);
+    try testing.expect(context.handled_after_error);
+    try testing.expect(mailbox.pop() == null);
+}
 
-            .focus => |v| focus: {
-                // If our state didn't change we do nothing.
-                if (self.flags.focused == v) break :focus;
+test "renderer mailbox shutdown releases queued owned messages" {
+    const testing = std.testing;
+    const mailbox = try Mailbox.create(testing.allocator);
+    defer {
+        deinitMailboxMessages(mailbox);
+        mailbox.destroy(testing.allocator);
+    }
 
-                // Set our state
-                self.flags.focused = v;
+    var matches_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    _ = try matches_arena.allocator().alloc(u8, 1);
+    try testing.expect(mailbox.push(.{ .search_viewport_matches = .{
+        .arena = matches_arena,
+        .matches = &.{},
+    } }, .instant) > 0);
 
-                // Focus affects our QoS class
-                self.setQosClass();
+    var selected_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    _ = try selected_arena.allocator().alloc(u8, 1);
+    try testing.expect(mailbox.push(.{ .search_selected_match = .{
+        .arena = selected_arena,
+        .match = .empty,
+    } }, .instant) > 0);
 
-                // Set it on the renderer
-                try self.renderer.setFocus(v);
+    var config = try configpkg.Config.default(testing.allocator);
+    defer config.deinit();
+    const config_message = try rendererpkg.Message.initChangeConfig(
+        testing.allocator,
+        &config,
+    );
+    try testing.expect(mailbox.push(config_message, .instant) > 0);
 
-                // We always resync our draw timer (may disable it)
-                self.syncDrawTimer();
+    deinitMailboxMessages(mailbox);
+    try testing.expect(mailbox.pop() == null);
+}
 
-                if (!v) {
-                    // If we're not focused, then we stop the cursor blink
-                    if (self.cursor_c.state() == .active and
-                        self.cursor_c_cancel.state() == .dead)
-                    {
-                        self.cursor_h.cancel(
-                            &self.loop,
-                            &self.cursor_c,
-                            &self.cursor_c_cancel,
-                            void,
-                            null,
-                            cursorCancelCallback,
-                        );
-                    }
-                } else {
-                    // If we're focused, we immediately show the cursor again
-                    // and then restart the timer.
-                    if (self.cursor_c.state() != .active) {
-                        self.flags.cursor_blink_visible = true;
-                        self.cursor_h.run(
-                            &self.loop,
-                            &self.cursor_c,
-                            cursorBlinkInterval(),
-                            Thread,
-                            self,
-                            cursorTimerCallback,
-                        );
-                    }
-                }
-            },
+/// Handle one message and consume all of its owned payload on every return
+/// path, including errors.
+fn handleMailboxMessage(self: *Thread, message: rendererpkg.Message) !void {
+    log.debug("mailbox message={}", .{message});
+    switch (message) {
+        .crash => @panic("crash request, crashing intentionally"),
 
-            .reset_cursor_blink => {
-                self.flags.cursor_blink_visible = true;
-                if (self.cursor_c.state() == .active) {
-                    self.cursor_h.reset(
+        .visible => |v| visible: {
+            // If our state didn't change we do nothing.
+            if (self.flags.visible == v) break :visible;
+
+            // Set our visible state
+            self.flags.visible = v;
+
+            // Visibility affects our QoS class
+            self.setQosClass();
+
+            // If we became visible then we immediately rebuild cells
+            // (renderCallback skips updateFrame while invisible) and draw.
+            if (v) {
+                self.renderer.updateFrame(
+                    self.state,
+                    self.flags.cursor_blink_visible,
+                ) catch |err|
+                    log.warn("error rendering on visibility regain err={}", .{err});
+                self.queueAccessibilityChanged();
+                self.drawFrame(false);
+            }
+
+            // Notify the renderer so it can update any state.
+            self.renderer.setVisible(v);
+
+            // Note that we're explicitly today not stopping any
+            // cursor timers, draw timers, etc. These things have very
+            // little resource cost and properly maintaining their active
+            // state across different transitions is going to be bug-prone,
+            // so its easier to just let them keep firing and have them
+            // check the visible state themselves to control their behavior.
+        },
+
+        .focus => |v| focus: {
+            // If our state didn't change we do nothing.
+            if (self.flags.focused == v) break :focus;
+
+            // Set our state
+            self.flags.focused = v;
+
+            // Focus affects our QoS class
+            self.setQosClass();
+
+            // Set it on the renderer
+            try self.renderer.setFocus(v);
+
+            // We always resync our draw timer (may disable it)
+            self.syncDrawTimer();
+
+            if (!v) {
+                // If we're not focused, then we stop the cursor blink
+                if (self.cursor_c.state() == .active and
+                    self.cursor_c_cancel.state() == .dead)
+                {
+                    self.cursor_h.cancel(
                         &self.loop,
                         &self.cursor_c,
                         &self.cursor_c_cancel,
+                        void,
+                        null,
+                        cursorCancelCallback,
+                    );
+                }
+            } else {
+                // If we're focused, we immediately show the cursor again
+                // and then restart the timer.
+                if (self.cursor_c.state() != .active) {
+                    self.flags.cursor_blink_visible = true;
+                    self.cursor_h.run(
+                        &self.loop,
+                        &self.cursor_c,
                         cursorBlinkInterval(),
                         Thread,
                         self,
                         cursorTimerCallback,
                     );
                 }
-            },
+            }
+        },
 
-            .font_grid => |grid| {
-                self.renderer.setFontGrid(grid.grid);
-                grid.set.deref(grid.old_key);
-            },
+        .reset_cursor_blink => {
+            self.flags.cursor_blink_visible = true;
+            if (self.cursor_c.state() == .active) {
+                self.cursor_h.reset(
+                    &self.loop,
+                    &self.cursor_c,
+                    &self.cursor_c_cancel,
+                    cursorBlinkInterval(),
+                    Thread,
+                    self,
+                    cursorTimerCallback,
+                );
+            }
+        },
 
-            .resize => |v| self.renderer.setScreenSize(v),
+        .font_grid => |grid| {
+            self.renderer.setFontGrid(grid.grid);
+            grid.set.deref(grid.old_key);
+        },
 
-            .change_config => |config| {
-                defer config.alloc.destroy(config.thread);
-                defer config.alloc.destroy(config.impl);
-                try self.changeConfig(config.thread);
-                try self.renderer.changeConfig(config.impl);
+        .resize => |v| self.renderer.setScreenSize(v),
 
-                // Stop and start the draw timer to capture the new
-                // hasAnimations value.
-                self.syncDrawTimer();
-            },
+        .change_config => |config| {
+            defer config.alloc.destroy(config.thread);
+            defer config.alloc.destroy(config.impl);
+            self.changeConfig(config.thread);
 
-            .search_viewport_matches => |v| {
-                // Note we don't free the new value because we expect our
-                // allocators to match.
-                if (self.renderer.search_matches) |*m| m.arena.deinit();
-                self.renderer.search_matches = v;
-                self.renderer.search_matches_dirty = true;
-            },
+            // Renderer.changeConfig takes the value so the callee consumes
+            // the derived config on both success and error. Only its heap
+            // pointer wrapper remains ours to destroy here.
+            try self.renderer.changeConfig(config.impl.*);
 
-            .search_selected_match => |v| {
-                // Note we don't free the new value because we expect our
-                // allocators to match.
-                if (self.renderer.search_selected_match) |*m| m.arena.deinit();
-                self.renderer.search_selected_match = v;
-                self.renderer.search_matches_dirty = true;
-            },
+            // Stop and start the draw timer to capture the new
+            // hasAnimations value.
+            self.syncDrawTimer();
+        },
 
-            .inspector => |v| {
-                self.flags.has_inspector = v;
-            },
+        .search_viewport_matches => |v| {
+            // Note we don't free the new value because we expect our
+            // allocators to match.
+            if (self.renderer.search_matches) |*m| m.arena.deinit();
+            self.renderer.search_matches = v;
+            self.renderer.search_matches_dirty = true;
+        },
 
-            .macos_display_id => |v| {
-                if (@hasDecl(rendererpkg.Renderer, "setMacOSDisplayID")) {
-                    try self.renderer.setMacOSDisplayID(v);
-                }
-            },
-        }
+        .search_selected_match => |v| {
+            // Note we don't free the new value because we expect our
+            // allocators to match.
+            if (self.renderer.search_selected_match) |*m| m.arena.deinit();
+            self.renderer.search_selected_match = v;
+            self.renderer.search_matches_dirty = true;
+        },
+
+        .inspector => |v| {
+            self.flags.has_inspector = v;
+        },
+
+        .macos_display_id => |v| {
+            if (@hasDecl(rendererpkg.Renderer, "setMacOSDisplayID")) {
+                try self.renderer.setMacOSDisplayID(v);
+            }
+        },
     }
 }
 
-fn changeConfig(self: *Thread, config: *const DerivedConfig) !void {
+fn changeConfig(self: *Thread, config: *const DerivedConfig) void {
     // A newly enabled scheduler must reconsider existing history even when no
     // terminal activity occurred while compression was disabled.
     if (comptime terminalpkg.compression_enabled) {
@@ -563,15 +661,7 @@ fn drawFrame(self: *Thread, now: bool) void {
 /// Queue one coalesced accessibility flush after renderer state is coherent.
 /// This stays completely dormant until a platform provider arms events.
 fn queueAccessibilityChanged(self: *Thread) void {
-    if (!self.state.accessibility.hasPending()) return;
-
-    // Synchronized output deliberately suppresses intermediate frames. Keep
-    // the reasons pending until the transaction ends and a coherent frame can
-    // be exposed to accessibility clients.
-    self.state.lockDemand();
-    const synchronized = self.state.terminal.modes.get(.synchronized_output);
-    self.state.unlockDemand();
-    if (synchronized or !self.state.accessibility.claimQueue()) return;
+    if (!claimAccessibilityChanged(self.state)) return;
 
     if (self.app_mailbox.push(.{
         .surface_message = .{
@@ -584,6 +674,26 @@ fn queueAccessibilityChanged(self: *Thread) void {
             log.warn("unable to retry accessibility event wake err={}", .{err});
         };
     }
+}
+
+/// Claim one app-thread accessibility flush only after synchronized output has
+/// ended. Keeping this decision independent from frame visibility lets a
+/// hidden renderer make progress without rebuilding GPU cells.
+fn claimAccessibilityChanged(state: *rendererpkg.State) bool {
+    if (!state.accessibility.hasPending()) return false;
+
+    state.lockDemand();
+    const synchronized = state.terminal.modes.get(.synchronized_output);
+    state.unlockDemand();
+    return !synchronized and state.accessibility.claimQueue();
+}
+
+/// Invisible render wakes still carry non-visual work. Return true only when
+/// the expensive frame update and draw should be skipped.
+fn skipInvisibleFrame(thread: anytype) bool {
+    if (thread.flags.visible) return false;
+    thread.queueAccessibilityChanged();
+    return true;
 }
 
 fn wakeupCallback(
@@ -687,8 +797,9 @@ fn renderCallback(
     };
 
     // If we're not visible there's no point spending CPU rebuilding cells —
-    // we'll catch up when the .visible mailbox message flips us back on.
-    if (!t.flags.visible) return .disarm;
+    // we'll catch up when the .visible mailbox message flips us back on. An
+    // accessibility retry is independent of GPU visibility and must run first.
+    if (skipInvisibleFrame(t)) return .disarm;
 
     // Update our frame data
     t.renderer.updateFrame(
@@ -702,6 +813,56 @@ fn renderCallback(
     t.drawFrame(false);
 
     return .disarm;
+}
+
+test "renderer hidden synchronized-output wake preserves hide and restore batches" {
+    const testing = std.testing;
+    var term = try terminalpkg.Terminal.init(testing.allocator, .{
+        .cols = 2,
+        .rows = 2,
+    });
+    defer term.deinit(testing.allocator);
+    var mutex: std.Thread.Mutex = .{};
+    var state: rendererpkg.State = .{
+        .mutex = &mutex,
+        .terminal = &term,
+    };
+
+    state.accessibility.arm();
+    state.markAccessibilityDirty(.init(.{ .visible = true }));
+    // Model a renderer message claimed just before DEC 2026 starts. The app
+    // thread defers its stale request while the native surface is minimized.
+    try testing.expect(state.accessibility.claimQueue());
+    term.modes.set(.synchronized_output, true);
+    state.accessibility.cancelQueue();
+    try testing.expect(!claimAccessibilityChanged(&state));
+    try testing.expect(state.accessibility.hasPending());
+
+    const HiddenThread = struct {
+        flags: struct { visible: bool } = .{ .visible = false },
+        state: *rendererpkg.State,
+        queue_count: usize = 0,
+
+        fn queueAccessibilityChanged(self: *@This()) void {
+            if (claimAccessibilityChanged(self.state)) self.queue_count += 1;
+        }
+    };
+
+    // Ending synchronized output wakes the renderer even while it remains
+    // hidden. That wake must publish the hide batch instead of waiting for a
+    // restore that could collapse hide and show into no geometry delta.
+    term.modes.set(.synchronized_output, false);
+    var hidden: HiddenThread = .{ .state = &state };
+    try testing.expect(skipInvisibleFrame(&hidden));
+    try testing.expectEqual(@as(usize, 1), hidden.queue_count);
+    const hidden_batch = state.accessibility.consume();
+    try testing.expect(hidden_batch.reasons.visible);
+
+    state.markAccessibilityDirty(.init(.{ .visible = true }));
+    try testing.expect(claimAccessibilityChanged(&state));
+    const restored_batch = state.accessibility.consume();
+    try testing.expect(restored_batch.reasons.visible);
+    try testing.expect(restored_batch.generation > hidden_batch.generation);
 }
 
 fn cursorTimerCallback(

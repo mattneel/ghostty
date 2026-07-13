@@ -137,8 +137,10 @@ pub const StreamHandler = struct {
     }
 
     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
-        self.termio_mailbox.send(msg, self.renderer_state.mutex);
-        self.termio_messaged = true;
+        self.termio_messaged = self.termio_mailbox.send(
+            msg,
+            self.renderer_state.mutex,
+        ) or self.termio_messaged;
     }
 
     /// Send a renderer message and unlock the renderer state mutex

@@ -1991,8 +1991,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        /// Update the configuration.
-        pub fn changeConfig(self: *Self, config: *DerivedConfig) !void {
+        /// Update the configuration, consuming `config` on every return path.
+        /// Before installation, an error releases the incoming allocation and
+        /// preserves the current configuration. After installation, `self`
+        /// owns the incoming allocation even if later GPU preparation fails.
+        pub fn changeConfig(self: *Self, config_value: DerivedConfig) !void {
+            var config = config_value;
+            var config_owned = true;
+            defer if (config_owned) config.deinit();
+
             self.draw_mutex.lock();
             defer self.draw_mutex.unlock();
 
@@ -2041,7 +2048,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const custom_shaders_changed = !self.config.custom_shaders.equal(config.custom_shaders);
 
             self.config.deinit();
-            self.config = config.*;
+            self.config = config;
+            config_owned = false;
 
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();

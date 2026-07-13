@@ -170,10 +170,20 @@ Text/Text2 query behavior is unchanged.
 
 ## WUIAE-4: Win32 lifecycle integration and hidden native subscriptions
 
+**Status**: implemented and verified (2026-07-13)
+
 **Specs**: all core flows; tech plan Architecture, Testing Strategy
 
-**Touch list**: `src/apprt/win32/Surface.zig`,
-`src/apprt/win32/UiaTextProvider.zig`, hidden native tests
+**Touch list**: `docs/specs/windows-uia-events/core-flows.md`,
+`docs/specs/windows-uia-events/tech-plan.md`,
+`docs/specs/windows-uia-events/tickets.md`, `src/Surface.zig`,
+`src/apprt/win32/App.zig`, `src/apprt/win32/Surface.zig`,
+`src/apprt/win32/UiaTextProvider.zig`, `src/apprt/win32/Window.zig`,
+`src/os/windows/c.zig`, `src/renderer/Thread.zig`,
+`src/renderer/generic.zig`, `src/renderer/message.zig`,
+`src/termio/Termio.zig`,
+`src/termio/Thread.zig`, `src/termio/mailbox.zig`,
+`src/termio/message.zig`, `src/termio/stream_handler.zig`, hidden native tests
 
 **Dependencies**: WUIAE-3
 
@@ -181,35 +191,128 @@ Text/Text2 query behavior is unchanged.
 
 **Implementation**:
 
-1. Connect core event consume to the provider on the UI thread and immediately
-   flush native focus/visibility/layout transitions that need no renderer frame.
-2. Record text input before sending it to the terminal for echo suppression.
-3. Subscribe hidden native UIA handlers to a no-activate renderer fixture and
-   verify text, caret/selection, layout, and notification delivery with event
-   handles rather than desktop automation.
+1. Connect core event consume to the provider on the UI thread. Native
+   focus/visibility/layout transitions suppress speech immediately and
+   coalesce snapshot work to one gated end-of-turn flush.
+2. Prepare an owned echo value before transferring semantic text, then commit
+   it only if that exact IO-mailbox request is accepted. Make rejected and
+   shutdown message ownership explicit for every allocated termio message.
+3. Subscribe hidden native UIA handlers to a no-activate HWND hosting the real
+   provider through `WM_GETOBJECT` and verify text, caret/selection, layout,
+   and notification delivery with a bounded STA message pump rather than
+   desktop automation.
 4. Cover queued flush plus detach/destruction, hide/output/restore,
-   synchronized bursts, and exact foreground-window preservation.
-5. Add no-client/coalesced-burst latency regressions beside the existing
-   renderer-wakeup gate.
+   synchronized bursts, re-entrant activity/subscription changes, and exact
+   foreground-window preservation.
+5. Run the no-client and coalesced-burst regressions beside the existing
+   renderer-wakeup latency gate.
 
 **Acceptance criteria**:
 
-- [ ] Every event raise occurs on the provider's creating UI thread.
-- [ ] Hidden native clients receive the standard events and query new ranges.
-- [ ] Hide/minimize suppresses speech and restore produces truthful layout.
-- [ ] One output burst queues at most one app message/notification.
-- [ ] Queued work after Surface removal is dropped without UAF or leaked refs.
-- [ ] Tests never activate a window, inject input, move the cursor, or launch
-  Ghostty interactively; foreground HWND is unchanged.
-- [ ] Focused and broad Win32 tests pass.
+- [x] Every event raise occurs on the provider's creating UI thread.
+- [x] Hidden native clients receive the standard events and query new ranges.
+- [x] Hide/minimize suppresses speech and restore produces truthful layout.
+- [x] One output burst queues at most one app message/notification.
+- [x] Queued work after Surface removal is dropped without UAF or leaked refs.
+- [x] Tests never activate a window, inject input, move the cursor, or launch
+  Ghostty interactively; the hidden test HWND never becomes foreground.
+- [x] Focused and broad Win32 tests pass against the final diff.
 
 **Verification**:
 
-- `zig build test -Dtest-filter="UIA event"`
-- `zig build test -Dtest-filter="Win32 UIA"`
-- `zig build test -Dtest-filter="renderer wakeup"`
-- `zig build test -Dtest-filter="Win32 surface"`
-- `zig build`
+- `zig build test -Dtest-filter="accessibility event" --summary all`
+- `zig build test -Dtest-filter="UIA text provider native subscriptions receive exact terminal events" --summary all`
+- `zig build test -Dtest-filter="UIA text provider" --summary all`
+- `zig build test -Dtest-filter="Win32 accessibility event mailbox drops a removed Surface" --summary all`
+- `zig build test -Dtest-filter="accessibility input echo commits only after accepted write" --summary all`
+- `zig build test -Dapp-runtime=none -Dtest-filter="accessibility input echo commits only after accepted write" --summary all`
+- `zig build test -Dtest-filter="termio mailbox" --summary all`
+- `zig build test -Dapp-runtime=none -Dtest-filter="termio mailbox" --summary all`
+- `zig build test -Dtest-filter="config publication prepares before commit and preserves ownership" --summary all`
+- `zig build test -Dtest-filter="renderer search message ownership survives interrupted publication" --summary all`
+- `zig build test -Dtest-filter="renderer visibility hide and restore survive interrupted publication" --summary all`
+- `zig build test -Dtest-filter="renderer publication completes before font grid key commit" --summary all`
+- `zig build test -Dtest-filter="renderer mailbox" --summary all`
+- `zig build test -Dapp-runtime=none -Dtest-filter="renderer mailbox" --summary all`
+- `zig build test -Dtest-filter="renderer message deinit releases unprocessed owned allocations" --summary all`
+- `zig build test -Dtest-filter="renderer hidden synchronized-output wake preserves hide and restore batches" --summary all`
+- `zig build test -Dtest-filter="renderer wakeup" --summary all`
+- `zig build test -Dtest-filter="Win32 surface" --summary all`
+- `zig build --summary all`
+
+Core input sends now record only successfully queued, well-formed textual input
+for echo suppression, with transactional paste allocation, explicit rejected-
+message destruction, and synchronized-output deferral. Native focus,
+visibility, window-position, size, and DPI paths publish activity after
+state-specific native handling, with window-position changes ordered after
+`DefWindowProcW`, then coalesce snapshot work to one end-of-turn flush on the
+provider's UI thread. A hidden offscreen no-activate fixture uses real
+`IUIAutomation5` subscriptions to verify exact Text, selection, layout, and
+notification callbacks, immediate post-callback `DocumentRange` queries,
+advice teardown, bounded post-removal quiescence, COM refcounts, and an
+assertion that its own HWND never becomes foreground.
+
+Final verification passed the 70/70 exact native-subscription, 93/93 broad
+provider, and 83/84 accessibility-event filters, with one expected platform
+skip. Exact native/runtime-none semantic-echo runs passed 70/70 and 68/68;
+Termio mailbox runs passed 75/75 and 73/73; config-transaction runs passed
+70/70 and 68/68; and renderer mailbox runs passed 71/71 and 69/69. The
+renderer ownership seam passed 70/70, the broad renderer sweep passed 117/117,
+and the native executable build passed all 87 steps. Formatting, diff
+validation, and the post-test process audit were clean.
+
+**Failure journal**:
+
+- The original broad filters matched dependency tests and could report green
+  without running the intended Win32 cases. Verification now pairs broad
+  sweeps and `--summary all` with exact seam filters for hidden native
+  subscriptions, stale Surface-mailbox cleanup, mailbox ownership, semantic
+  echo acceptance, and derived-config publication.
+- Geometry messages synchronously consumed events, causing full terminal-text
+  capture during live move/resize. The native hook now closes speech activity
+  immediately but defers and coalesces snapshot work; a pure burst/disarm/
+  re-entrant scheduling regression locks in the boundary.
+- Echo was recorded before a mailbox transfer that could reject an owned
+  request, and two later fallible paths retained stale `errdefer` ownership.
+  Mailbox sends now consume ownership and return acceptance; allocated writes
+  and configs are destroyed on rejection/drain, and semantic echo commits only
+  after acceptance with rejected/accepted seam tests.
+- A coalesced IO wake could run a handler that failed and return with later
+  accepted messages still queued, while config publication ignored rejection
+  and could update only one worker. Mailbox drains now isolate handler errors
+  and continue, and all derived config and font state is prepared up front;
+  Termio must accept before live Surface state commits, while font-grid
+  publication remains ordered before the renderer config. Exact preparation-
+  failure/rejection/commit/retry regressions cover the boundary.
+- Renderer-side handler failure and shutdown had the same stranded-ownership
+  risk. Its drain now continues after the first error, teardown destroys every
+  queued owned payload, and config installation consumes ownership on both
+  early- and late-error paths.
+- Surface producers also treated an interrupted renderer `.forever` wait as
+  accepted. One retry-until-accepted boundary now preserves search-arena
+  ownership, commits font keys only after mailbox acceptance, and keeps
+  hide/restore visibility messages ordered. The accepted font transition owns
+  the previous grid reference, so renderer shutdown releases the old key while
+  Surface retains the new key even if the message is never processed.
+- A native flush deferred by synchronized output released its queue claim, but
+  an invisible renderer returned before reclaiming it after DEC 2026 ended.
+  Hidden render wakes now publish accessibility work before skipping GPU frame
+  rebuilds, with a hide/end-sync/restore generation regression.
+- Standard UIA callbacks could hide a Surface or churn subscriptions before an
+  already-decided notification/later event. The final speech raise rechecks
+  activity, while independently owned per-event baselines and epochs preserve
+  replacement boundaries without cancelling unaffected event kinds. Dedicated
+  fake-sink regressions exercise activity changes, between-batch subscription
+  starts, pre-publication churn, and churn during a standard raise.
+- Native exact assertions ran before late callbacks were proven quiet, while
+  failure cleanup could expose stack-backed COM state or swallow `WM_QUIT`.
+  Handlers and records are heap-backed, removal is followed by a bounded quiet
+  interval, exact checks run afterward, quit is reposted after teardown, and
+  cleanup destroys state only after both final COM reference counts reach zero.
+- Hidden native tests originally froze the process-global foreground HWND,
+  making unrelated user focus changes look like activation failures. They now
+  assert the real invariant at each boundary: their own no-activate HWND never
+  becomes foreground.
 
 **Rollback**: revert native hook/subscriptions first, leaving provider query
 support and prior Text/Text2 parity intact.

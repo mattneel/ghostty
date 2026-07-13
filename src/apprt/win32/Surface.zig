@@ -10,6 +10,7 @@ const internal_os = @import("../../os/main.zig");
 const terminal = @import("../../terminal/main.zig");
 const configpkg = @import("../../config.zig");
 const CoreSurface = @import("../../Surface.zig");
+const AccessibilityEvent = @import("../../AccessibilityEvent.zig");
 const App = @import("App.zig");
 const Window = @import("Window.zig");
 const c = @import("../../os/windows/c.zig").c;
@@ -24,6 +25,7 @@ const TitleState = @import("TitleState.zig");
 const TsfManager = @import("TsfManager.zig");
 const TsfTextStore = @import("TsfTextStore.zig");
 const UiaTextProvider = @import("UiaTextProvider.zig");
+const UiaTextEvents = @import("UiaTextEvents.zig");
 const UiaTextSnapshot = @import("UiaTextSnapshot.zig");
 const win32_input = @import("input.zig");
 
@@ -73,6 +75,7 @@ renderer_visible: bool = true,
 inactive_overlay_visible: bool = false,
 tsf_document: ?TsfManager.Document = null,
 uia_text_provider: ?*UiaTextProvider = null,
+accessibility_flush: AccessibilityFlush = .{},
 
 const PendingClipboardRead = struct {
     request: apprt.ClipboardRequest,
@@ -82,6 +85,34 @@ const PendingClipboardRead = struct {
 const PendingClipboardWrite = struct {
     text: [:0]u16,
     attempts: u8,
+};
+
+/// UI-thread scheduling state for native geometry invalidations. Core's
+/// atomic AccessibilityEvent.State remains authoritative for reasons and
+/// generation; this only prevents redundant application-turn work.
+const AccessibilityFlush = struct {
+    armed: bool = false,
+    pending: bool = false,
+
+    fn setArmed(self: *AccessibilityFlush, armed: bool) void {
+        self.armed = armed;
+        if (!armed) self.pending = false;
+    }
+
+    /// Returns true only for the transition that must gate an App flush.
+    fn schedule(self: *AccessibilityFlush) bool {
+        if (!self.armed or self.pending) return false;
+        self.pending = true;
+        return true;
+    }
+
+    /// Clear before provider work so reentrant invalidation becomes a distinct
+    /// next-turn request instead of being lost at flush completion.
+    fn take(self: *AccessibilityFlush) bool {
+        if (!self.pending) return false;
+        self.pending = false;
+        return true;
+    }
 };
 
 pub fn init(
@@ -205,6 +236,7 @@ pub fn init(
             .geometry = uiaGeometry,
             .select = uiaSelect,
             .scroll_into_view = uiaScrollIntoView,
+            .set_events_armed = uiaSetEventsArmed,
         },
     );
     errdefer self.detachUiaTextProvider();
@@ -906,6 +938,114 @@ fn uiaSurface(userdata: ?*anyopaque) ?*Surface {
     return self;
 }
 
+fn uiaSetEventsArmed(userdata: ?*anyopaque, armed: bool) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata orelse return));
+    // Provider detach runs after `closing` is set but before core teardown, so
+    // this lifecycle callback deliberately bypasses uiaSurface's live-HWND
+    // gate and synchronously disarms the core coalescer.
+    if (!self.core_initialized) return;
+    if (armed) {
+        self.core_surface.accessibilityEventsArm();
+        self.accessibility_flush.setArmed(true);
+    } else {
+        self.accessibility_flush.setArmed(false);
+        self.core_surface.accessibilityEventsDisarm();
+    }
+}
+
+pub fn accessibilityChanged(self: *Surface, batch: AccessibilityEvent.Batch) void {
+    if (self.closing or !self.core_initialized) return;
+    // UIA event raises can synchronously close the owning split, tab, or
+    // Window. Keep every callback target and the core restore seam alive until
+    // the provider has completely unwound.
+    const alloc = self.app.core_app.alloc;
+    _ = self.ref();
+    defer self.unref(alloc);
+
+    const provider = self.uia_text_provider orelse return;
+    const hr = provider.accessibilityChanged(batch);
+    if (hr < 0 and !self.closing and self.core_initialized and
+        self.uia_text_provider == provider)
+    {
+        self.core_surface.accessibilityEventsRestore(batch);
+    }
+}
+
+/// An owned accessibility echo prepared before a PTY mailbox transfer. The
+/// source request may be freed by the IO thread as soon as it is accepted, so
+/// the commit side must never borrow from that request.
+pub const AccessibilityInput = struct {
+    units: [UiaTextEvents.max_echo_units]u16,
+    len: usize,
+};
+
+/// Copy well-formed textual input without changing provider state. Encoded
+/// control-key and escape-sequence bytes are deliberately excluded.
+pub fn accessibilityInputPrepare(
+    self: *Surface,
+    data: []const u8,
+) ?AccessibilityInput {
+    if (self.closing) return null;
+    const provider = self.uia_text_provider orelse return null;
+    if (!provider.inputEchoEnabled()) return null;
+    var result: AccessibilityInput = undefined;
+    const input = accessibilityEchoUnits(data, &result.units) orelse return null;
+    result.len = input.len;
+    return result;
+}
+
+/// Commit a prepared echo only after the PTY mailbox accepted its matching
+/// write. Provider teardown can race the preparation, so resolve it again.
+pub fn accessibilityInputCommit(
+    self: *Surface,
+    input: *const AccessibilityInput,
+) void {
+    if (self.closing) return;
+    const provider = self.uia_text_provider orelse return;
+    provider.recordInputEcho(input.units[0..input.len]) catch |err|
+        log.warn("unable to record accessibility input echo error={}", .{err});
+}
+
+fn accessibilityEchoUnits(
+    data: []const u8,
+    output: *[UiaTextEvents.max_echo_units]u16,
+) ?[]const u16 {
+    if (data.len == 0) return output[0..0];
+    const view = std.unicode.Utf8View.init(data) catch return null;
+    var iterator = view.iterator();
+    var utf8_len: usize = 0;
+    var utf16_len: usize = 0;
+    while (iterator.nextCodepointSlice()) |slice| {
+        const codepoint = std.unicode.utf8Decode(slice) catch return null;
+        if ((codepoint < 0x20 and codepoint != '\t' and
+            codepoint != '\n' and codepoint != '\r') or
+            codepoint == 0x7f or (codepoint >= 0x80 and codepoint <= 0x9f))
+        {
+            return null;
+        }
+        const units: usize = if (codepoint >= 0x10000) 2 else 1;
+        if (utf16_len + units > output.len) break;
+        utf8_len += slice.len;
+        utf16_len += units;
+    }
+    if (utf8_len == 0) return output[0..0];
+    const written = std.unicode.utf8ToUtf16Le(output, data[0..utf8_len]) catch
+        return null;
+    return output[0..written];
+}
+
+pub fn accessibilityFlushPending(self: *const Surface) bool {
+    return self.accessibility_flush.pending;
+}
+
+pub fn flushPendingAccessibility(self: *Surface) void {
+    if (!self.accessibility_flush.take()) return;
+    if (self.closing or !self.core_initialized or self.uia_text_provider == null)
+        return;
+    const batch = self.core_surface.accessibilityEventsConsume();
+    if (!batch.isEmpty()) self.accessibilityChanged(batch);
+}
+
 fn uiaGeneration(userdata: ?*anyopaque, output: *u64) c.HRESULT {
     const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
     output.* = self.core_surface.accessibilityTextGeneration();
@@ -1105,8 +1245,9 @@ pub fn hostWindowProc(
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_WINDOWPOSCHANGED => {
-            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
-            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+            const result = c.DefWindowProcW(hwnd, message, wparam, lparam);
+            surface.accessibilityGeometryChanged();
+            return result;
         },
         c.WM_SETFOCUS => {
             surface.focusTarget();
@@ -1202,24 +1343,23 @@ pub fn windowProc(
             return 0;
         },
         c.WM_SIZE => {
-            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             surface.notifySize();
             surface.setRendererVisible(
                 wparam != c.SIZE_MINIMIZED and
                     surface.window.isSurfaceEffectivelyVisible(surface),
             );
+            surface.accessibilityGeometryChanged();
             return 0;
         },
         c.WM_SHOWWINDOW => {
-            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             surface.setRendererVisible(
                 wparam != 0 and
                     surface.window.isSurfaceEffectivelyVisible(surface),
             );
+            surface.accessibilityGeometryChanged();
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_SETFOCUS, c.WM_KILLFOCUS => {
-            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             if (message == c.WM_KILLFOCUS) {
                 surface.utf16_input.reset();
                 win32_input.clearDeadKeyState();
@@ -1235,6 +1375,7 @@ pub fn windowProc(
                     focused,
                     @ptrFromInt(wparam),
                 );
+                surface.accessibilityGeometryChanged();
             }
             return 0;
         },
@@ -1331,8 +1472,9 @@ pub fn windowProc(
             return 0;
         },
         c.WM_WINDOWPOSCHANGED => {
-            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
-            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+            const result = c.DefWindowProcW(hwnd, message, wparam, lparam);
+            surface.accessibilityGeometryChanged();
+            return result;
         },
         else => {},
     }
@@ -1418,7 +1560,6 @@ pub fn notifySize(self: *Surface) void {
 pub fn setRendererVisible(self: *Surface, visible: bool) void {
     if (!self.core_initialized or self.closing or
         self.renderer_visible == visible) return;
-    self.core_surface.accessibilityTextInvalidate();
     self.renderer_visible = visible;
     if (!visible) {
         self.cancelTsfComposition();
@@ -1426,11 +1567,31 @@ pub fn setRendererVisible(self: *Surface, visible: bool) void {
     self.core_surface.occlusionCallback(visible) catch |err|
         log.warn("occlusion callback failed error={}", .{err});
     if (self.tsfStore()) |store| store.notifyLayoutChanged();
+    self.accessibilityGeometryChanged();
 }
 
 pub fn accessibilityGeometryChanged(self: *Surface) void {
     if (!self.core_initialized or self.closing) return;
+    if (self.uia_text_provider) |provider| {
+        // Provider construction alone does not mean an accessibility client
+        // has discovered this Surface. Keep native geometry queries out of
+        // that normal no-client path.
+        if (provider.eventCollectionEnabled()) {
+            var geometry: UiaTextSnapshot.Geometry = .{};
+            if (uiaGeometry(self, &geometry) >= 0) {
+                provider.setNotificationActivity(geometry.focused, geometry.visible);
+            } else {
+                // Geometry failure must fail closed for live speech. A later
+                // coherent focused+visible baseline re-enables notifications.
+                provider.setNotificationActivity(false, false);
+            }
+        }
+    }
+    // Generation remains truthful even while no client collects events.
     self.core_surface.accessibilityTextInvalidate();
+    if (self.accessibility_flush.schedule()) {
+        self.app.scheduleAccessibilityFlush();
+    }
 }
 
 pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
@@ -1455,6 +1616,7 @@ pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {
         .y = @as(f32, @floatFromInt(dpi_y)) / default_dpi,
     }) catch |err| log.warn("DPI callback failed error={}", .{err});
     if (self.tsfStore()) |store| store.notifyLayoutChanged();
+    self.accessibilityGeometryChanged();
 }
 
 fn tsfStore(self: *Surface) ?*TsfTextStore {
@@ -1979,6 +2141,7 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
     surface.uia_text_provider = null;
+    surface.accessibility_flush = .{};
     surface.closing = false;
     surface.inactive_overlay_visible = false;
     surface.title_state = .init(alloc);
@@ -2741,4 +2904,65 @@ test "Win32 TSF IME client rectangle scales logical axes only" {
         imeClientRect(point, 192).?,
     );
     try testing.expect(imeClientRect(point, 0) == null);
+}
+
+test "Win32 accessibility input echo is bounded Unicode text only" {
+    const testing = std.testing;
+    var output: [UiaTextEvents.max_echo_units]u16 = undefined;
+    const input = "text 日本語 😀\n";
+    const expected = std.unicode.utf8ToUtf16LeStringLiteral("text 日本語 😀\n");
+    try testing.expectEqualSlices(
+        u16,
+        expected,
+        accessibilityEchoUnits(input, &output).?,
+    );
+    try testing.expect(accessibilityEchoUnits("\x1b[A", &output) == null);
+    try testing.expect(accessibilityEchoUnits("\x03", &output) == null);
+    try testing.expect(accessibilityEchoUnits("\xc2\x80", &output) == null);
+
+    const oversized = try testing.allocator.alloc(u8, UiaTextEvents.max_echo_units + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 'a');
+    try testing.expectEqual(
+        UiaTextEvents.max_echo_units,
+        accessibilityEchoUnits(oversized, &output).?.len,
+    );
+}
+
+test "Win32 prepared accessibility input owns its Unicode units" {
+    const testing = std.testing;
+    var source = [_]u8{ 'a', 'b', 'c' };
+    var result: AccessibilityInput = undefined;
+    const input = accessibilityEchoUnits(&source, &result.units).?;
+    result.len = input.len;
+    @memset(source[0..], 'x');
+
+    try testing.expectEqualSlices(
+        u16,
+        &.{ 'a', 'b', 'c' },
+        result.units[0..result.len],
+    );
+}
+
+test "Win32 accessibility native flush coalesces and preserves next turn" {
+    const testing = std.testing;
+    var state: AccessibilityFlush = .{};
+
+    // No UIA client means geometry invalidation never gates an App scan.
+    try testing.expect(!state.schedule());
+    state.setArmed(true);
+
+    // One pending bit represents an arbitrarily large native message burst.
+    try testing.expect(state.schedule());
+    try testing.expect(!state.schedule());
+    try testing.expect(state.take());
+    try testing.expect(!state.take());
+
+    // The flush clears before provider work, so a reentrant geometry callback
+    // owns a separate next-turn request rather than being overwritten.
+    try testing.expect(state.schedule());
+    try testing.expect(state.pending);
+    state.setArmed(false);
+    try testing.expect(!state.pending);
+    try testing.expect(!state.schedule());
 }

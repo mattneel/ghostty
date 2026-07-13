@@ -390,16 +390,20 @@ pub fn threadExit(self: *Termio, data: *ThreadData) void {
 /// This will also notify the mailbox thread to process the message. If
 /// you're sending a lot of messages, it may be more efficient to use
 /// the mailbox directly and then call notify separately.
+///
+/// This consumes the message regardless of the return value. A true return
+/// means the mailbox accepted it.
 pub fn queueMessage(
     self: *Termio,
     msg: termio.Message,
     mutex: MutexState,
-) void {
-    self.mailbox.send(msg, switch (mutex) {
+) bool {
+    const accepted = self.mailbox.send(msg, switch (mutex) {
         .locked => self.renderer_state.mutex,
         .unlocked => null,
     });
-    self.mailbox.notify();
+    if (accepted) self.mailbox.notify();
+    return accepted;
 }
 
 /// Queue a write directly to the pty.

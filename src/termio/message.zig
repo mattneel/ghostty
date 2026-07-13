@@ -93,6 +93,23 @@ pub const Message = union(enum) {
         };
     }
 
+    /// Release resources owned by a message that will not be processed.
+    ///
+    /// A processed `change_config` transfers the derived configuration into
+    /// Termio and therefore only destroys its pointer wrapper. An unprocessed
+    /// message still owns the configuration itself, so this path must
+    /// deinitialize both the configuration and its wrapper.
+    pub fn deinit(self: Message) void {
+        switch (self) {
+            .change_config => |config| {
+                config.ptr.deinit();
+                config.alloc.destroy(config.ptr);
+            },
+            .write_alloc => |write| write.alloc.free(write.data),
+            else => {},
+        }
+    }
+
     /// The types of size reports that we support.
     pub const SizeReport = terminal.size_report.Style;
 };

@@ -32,13 +32,10 @@ pub const Message = union(enum) {
         grid: *font.SharedGrid,
         set: *font.SharedGridSet,
 
-        // The key for the new grid. If adopting the new grid fails for any
-        // reason, the old grid should be kept but the new key should be
-        // dereferenced.
-        new_key: font.SharedGridSet.Key,
-
-        // After accepting the new grid, the old grid must be dereferenced
-        // using the fields below.
+        // Mailbox acceptance commits the new grid on Surface, transferring
+        // ownership of the previous Surface reference to this message. The
+        // previous reference must be released whether the renderer processes
+        // the transition or discards it during shutdown.
         old_key: font.SharedGridSet.Key,
     },
 
@@ -97,15 +94,71 @@ pub const Message = union(enum) {
         };
     }
 
-    pub fn deinit(self: *const Message) void {
-        switch (self.*) {
+    /// Release resources owned by a message that will not be processed.
+    pub fn deinit(self: Message) void {
+        switch (self) {
+            .font_grid => |grid| releasePreviousFontGrid(grid),
+
             .change_config => |v| {
                 v.impl.deinit();
                 v.alloc.destroy(v.impl);
                 v.alloc.destroy(v.thread);
             },
 
+            .search_viewport_matches => |matches| {
+                var arena = matches.arena;
+                arena.deinit();
+            },
+
+            .search_selected_match => |match| if (match) |selected| {
+                var arena = selected.arena;
+                arena.deinit();
+            },
+
             else => {},
         }
     }
 };
+
+fn releasePreviousFontGrid(grid: anytype) void {
+    grid.set.deref(grid.old_key);
+}
+
+test "renderer message deinit releases unprocessed owned allocations" {
+    const testing = std.testing;
+
+    const FakeGridSet = struct {
+        dereferenced: ?usize = null,
+
+        fn deref(self: *@This(), key: usize) void {
+            self.dereferenced = key;
+        }
+    };
+    var grid_set: FakeGridSet = .{};
+    releasePreviousFontGrid(.{
+        .set = &grid_set,
+        .old_key = @as(usize, 1),
+    });
+    try testing.expectEqual(@as(?usize, 1), grid_set.dereferenced);
+
+    var config = try configpkg.Config.default(testing.allocator);
+    defer config.deinit();
+    const config_message = try Message.initChangeConfig(testing.allocator, &config);
+    config_message.deinit();
+
+    var matches_arena: ArenaAllocator = .init(testing.allocator);
+    _ = try matches_arena.allocator().alloc(u8, 1);
+    const matches_message: Message = .{ .search_viewport_matches = .{
+        .arena = matches_arena,
+        .matches = &.{},
+    } };
+    matches_message.deinit();
+
+    var selected_arena: ArenaAllocator = .init(testing.allocator);
+    _ = try selected_arena.allocator().alloc(u8, 1);
+    const selected_message: Message = .{ .search_selected_match = .{
+        .arena = selected_arena,
+        .match = .empty,
+    } };
+    selected_message.deinit();
+}

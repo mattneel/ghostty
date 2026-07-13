@@ -26,11 +26,19 @@
    the queued bit and posts one Surface event-flush message.
 4. Further mutations merge into the same pending word. They do not enqueue more
    messages while the queued bit is set.
-5. The app thread atomically consumes reasons, their generation boundary, and
-   the queued bit together. A mutation racing after that swap observes an empty
-   queue and can schedule the next flush, so no wake is lost. The provider
-   rejects any snapshot newer than the consumed boundary, restores the older
-   batch, and later retries the merged reasons without absorbing a mutation.
+5. The app thread atomically consumes reasons and queued ownership while
+   retaining the armed bit and latest generation watermark. A mutation racing
+   after that CAS observes no queued bit and can schedule the next flush, so no
+   wake is lost. The provider rejects any snapshot newer than the consumed
+   boundary, restores the older batch, and later retries the merged reasons
+   without absorbing a mutation.
+6. Before consuming, the app thread holds the renderer mutex. If synchronized-
+   output mode began after the queue claim, it cancels that stale claim but
+   retains the reasons until the completed coherent frame can claim and flush
+   them again. Native geometry/focus/visibility transitions set one per-Surface
+   pending bit and one app-wide gate; the app thread consumes them once at the
+   end of the current message batch. Any older mailbox message then observes an
+   empty batch.
 
 ```mermaid
 stateDiagram-v2
@@ -64,6 +72,12 @@ stateDiagram-v2
    mutex held. Re-entrant client queries receive the new cached snapshot.
 5. If construction fails or the generation races twice, no partial baseline is
    installed and later activity retries from the last coherent baseline.
+6. Each supported advised event kind owns an independent snapshot baseline and
+   per-slot subscription epoch. Its first subscription starts at the coherent
+   current document without absorbing changes still owed to other event kinds.
+   Re-entrant advice churn replaces only that event kind's boundary; unaffected
+   standard events and notifications can still finish their truthful part of
+   the batch.
 
 ## Caret and selection changes
 
@@ -87,6 +101,12 @@ stateDiagram-v2
    screen rectangle unchanged does not.
 4. Hidden/minimized state produces an empty visible range and inactive caret;
    restore produces one layout event after coherent visible geometry returns.
+5. Win32 focus, show/hide, size, position, and DPI transitions invalidate after
+   their state-specific native handling; window-position changes do so after
+   `DefWindowProcW`. Focus/visibility closes live speech synchronously, while
+   snapshot work coalesces to one provider-UI-thread flush at the end of the
+   current app turn instead of rescanning terminal history in each window
+   message. It does not wait for an unrelated renderer frame.
 
 ## Live child-process output
 
@@ -100,6 +120,10 @@ stateDiagram-v2
 4. A bounded FIFO records user text sent to the terminal. Matching leading
    output consumes the FIFO and is omitted; the first mismatch clears stale
    echo state so unrelated output is not suppressed.
+   Only well-formed textual UTF-8 that was successfully queued is recorded;
+   encoded control/key sequences are excluded. Multi-request pastes allocate
+   all parts first and commit only the normalized content request after that
+   request is accepted by the IO mailbox.
 5. If readable text remains and the renderer is focused, visible, and attached,
    the provider raises one polite ActionCompleted/All notification with the
    stable activity id `GhosttyTerminalTextOutput`.
@@ -115,7 +139,8 @@ stateDiagram-v2
 3. A retained provider or range can outlive teardown, but event flushes see the
    detached state and perform no callbacks or UIA raises.
 4. UIA's temporary AddRef during event delivery cannot resurrect Surface
-   ownership; it retains only the provider allocation.
+   ownership; it retains only the provider allocation. The Win32 app and event
+   hook take a separate native Surface reference across every re-entrant raise.
 
 ## Required edge outcomes
 
