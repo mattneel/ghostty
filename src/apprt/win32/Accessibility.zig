@@ -31,6 +31,12 @@ const iid_accessible: c.GUID = .{
     .Data3 = 0x11cf,
     .Data4 = .{ 0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 },
 };
+const iid_acc_prop_server: c.GUID = .{
+    .Data1 = 0x76c0dbbb,
+    .Data2 = 0x15e0,
+    .Data3 = 0x4e7b,
+    .Data4 = .{ 0xb6, 0x1b, 0x20, 0xee, 0xea, 0x20, 0x01, 0xe0 },
+};
 const propid_name: c.MSAAPROPID = .{
     .Data1 = 0x608d3df8,
     .Data2 = 0x8128,
@@ -55,8 +61,40 @@ const propid_state: c.MSAAPROPID = .{
     .Data3 = 0x42d0,
     .Data4 = .{ 0xa5, 0xc0, 0x51, 0x4e, 0x98, 0x4f, 0x45, 0x7b },
 };
+// uiautomationcoreapi.h also declares this through DEFINE_GUID. As with the
+// oleacc identifiers above, taking the translated extern's address would add
+// an unresolved symbol unless a C translation unit defined INITGUID.
+const controller_for_property: c.MSAAPROPID = .{
+    .Data1 = 0x51124c8a,
+    .Data2 = 0xa5d2,
+    .Data3 = 0x4f13,
+    .Data4 = .{ 0x9b, 0xe6, 0x7f, 0xa8, 0xba, 0x9d, 0x3a, 0x90 },
+};
+
+pub const Target = struct {
+    hwnd: c.HWND,
+    object_id: c.LONG = c.OBJID_CLIENT,
+    child_id: c.LONG = c.CHILDID_SELF,
+
+    pub fn hwndClient(hwnd: c.HWND) Target {
+        return .{ .hwnd = hwnd };
+    }
+
+    pub fn tabItem(hwnd: c.HWND, index: usize) !Target {
+        const one_based = std.math.add(usize, index, 1) catch
+            return error.InvalidAccessibilityChild;
+        return .{
+            .hwnd = hwnd,
+            .child_id = std.math.cast(c.LONG, one_based) orelse
+                return error.InvalidAccessibilityChild,
+        };
+    }
+};
 
 service: ?*c.IAccPropServices = null,
+controller_for_capability: ControllerForCapability = .unknown,
+
+const ControllerForCapability = enum { unknown, direct, server, unsupported };
 
 pub fn init(self: *Accessibility) !void {
     std.debug.assert(self.service == null);
@@ -90,7 +128,16 @@ pub fn setName(
     hwnd: c.HWND,
     value: []const u8,
 ) !void {
-    try self.setString(alloc, hwnd, propid_name, value);
+    try self.setNameTarget(alloc, .hwndClient(hwnd), value);
+}
+
+pub fn setNameTarget(
+    self: *Accessibility,
+    alloc: std.mem.Allocator,
+    target: Target,
+    value: []const u8,
+) !void {
+    try self.setString(alloc, target, propid_name, value);
 }
 
 pub fn setDescription(
@@ -99,32 +146,49 @@ pub fn setDescription(
     hwnd: c.HWND,
     value: []const u8,
 ) !void {
-    try self.setString(alloc, hwnd, propid_description, value);
+    try self.setDescriptionTarget(alloc, .hwndClient(hwnd), value);
+}
+
+pub fn setDescriptionTarget(
+    self: *Accessibility,
+    alloc: std.mem.Allocator,
+    target: Target,
+    value: []const u8,
+) !void {
+    try self.setString(alloc, target, propid_description, value);
 }
 
 pub fn setRole(self: *Accessibility, hwnd: c.HWND, role: c.LONG) !void {
-    try self.setInteger(hwnd, propid_role, role);
+    try self.setRoleTarget(.hwndClient(hwnd), role);
+}
+
+pub fn setRoleTarget(self: *Accessibility, target: Target, role: c.LONG) !void {
+    try self.setInteger(target, propid_role, role);
 }
 
 pub fn setState(self: *Accessibility, hwnd: c.HWND, state: c.LONG) !void {
-    try self.setInteger(hwnd, propid_state, state);
+    try self.setStateTarget(.hwndClient(hwnd), state);
+}
+
+pub fn setStateTarget(self: *Accessibility, target: Target, state: c.LONG) !void {
+    try self.setInteger(target, propid_state, state);
 }
 
 fn setInteger(
     self: *Accessibility,
-    hwnd: c.HWND,
+    target: Target,
     property: c.MSAAPROPID,
     value: c.LONG,
 ) !void {
     const service = self.service orelse return;
-    if (hwnd == null or c.IsWindow(hwnd) == 0) return error.InvalidAccessibilityWindow;
+    try validateTarget(target);
     var variant: c.VARIANT = std.mem.zeroes(c.VARIANT);
     variant.unnamed_0.unnamed_0.vt = c.VT_I4;
     variant.unnamed_0.unnamed_0.unnamed_0.lVal = value;
     const hr = call(service, "SetHwndProp", .{
-        hwnd,
-        @as(c.DWORD, @bitCast(@as(c.LONG, c.OBJID_CLIENT))),
-        @as(c.DWORD, c.CHILDID_SELF),
+        target.hwnd,
+        targetObjectId(target),
+        targetChildId(target),
         property,
         variant,
     });
@@ -134,18 +198,18 @@ fn setInteger(
 fn setString(
     self: *Accessibility,
     alloc: std.mem.Allocator,
-    hwnd: c.HWND,
+    target: Target,
     property: c.MSAAPROPID,
     value: []const u8,
 ) !void {
     const service = self.service orelse return;
-    if (hwnd == null or c.IsWindow(hwnd) == 0) return error.InvalidAccessibilityWindow;
+    try validateTarget(target);
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(alloc, value);
     defer alloc.free(wide);
     const hr = call(service, "SetHwndPropStr", .{
-        hwnd,
-        @as(c.DWORD, @bitCast(@as(c.LONG, c.OBJID_CLIENT))),
-        @as(c.DWORD, c.CHILDID_SELF),
+        target.hwnd,
+        targetObjectId(target),
+        targetChildId(target),
         property,
         wide.ptr,
     });
@@ -153,31 +217,159 @@ fn setString(
 }
 
 pub fn clear(self: *Accessibility, hwnd: c.HWND) void {
+    self.clearTarget(.hwndClient(hwnd));
+}
+
+pub fn clearTarget(self: *Accessibility, target: Target) void {
     const service = self.service orelse return;
-    if (hwnd == null or c.IsWindow(hwnd) == 0) return;
+    validateTarget(target) catch return;
     var properties = [_]c.MSAAPROPID{
         propid_name,
         propid_description,
         propid_role,
         propid_state,
+        controller_for_property,
     };
     _ = call(service, "ClearHwndProps", .{
-        hwnd,
-        @as(c.DWORD, @bitCast(@as(c.LONG, c.OBJID_CLIENT))),
-        @as(c.DWORD, c.CHILDID_SELF),
+        target.hwnd,
+        targetObjectId(target),
+        targetChildId(target),
         &properties,
         properties.len,
+    });
+}
+
+pub fn setControllerFor(
+    self: *Accessibility,
+    alloc: std.mem.Allocator,
+    target: Target,
+    page_provider: *c.IRawElementProviderSimple,
+) !ControllerForMode {
+    const service = self.service orelse return .unavailable;
+    try validateTarget(target);
+
+    if (self.controller_for_capability == .unsupported) return .unavailable;
+
+    if (self.controller_for_capability != .server) {
+        const hr = try setControllerForDirect(service, target, page_provider);
+        if (hr >= 0) {
+            self.controller_for_capability = .direct;
+            return .direct;
+        }
+        if (hr != c.E_INVALIDARG) return error.SetAccessibilityRelationFailed;
+    }
+
+    const server_hr = try setControllerForServer(
+        alloc,
+        service,
+        target,
+        page_provider,
+    );
+    return self.finishRejectedDirectControllerFor(server_hr);
+}
+
+/// Resolve the server attempt made after direct annotation was rejected. Only
+/// E_INVALIDARG from both documented paths means the relation is unsupported;
+/// every other failure remains an error and leaves the prior capability
+/// retriable.
+fn finishRejectedDirectControllerFor(
+    self: *Accessibility,
+    server_hr: c.HRESULT,
+) !ControllerForMode {
+    if (server_hr >= 0) {
+        self.controller_for_capability = .server;
+        return .server;
+    }
+    if (server_hr == c.E_INVALIDARG) {
+        self.controller_for_capability = .unsupported;
+        return .unavailable;
+    }
+    return error.SetAccessibilityRelationServerFailed;
+}
+
+fn setControllerForDirect(
+    service: *c.IAccPropServices,
+    target: Target,
+    page_provider: *c.IRawElementProviderSimple,
+) !c.HRESULT {
+    const array = c.SafeArrayCreateVector(c.VT_UNKNOWN, 0, 1) orelse
+        return error.CreateAccessibilityRelationFailed;
+    var array_owned = true;
+    errdefer {
+        if (array_owned) _ = c.SafeArrayDestroy(array);
+    }
+
+    var index: c.LONG = 0;
+    if (c.SafeArrayPutElement(array, &index, page_provider) < 0)
+        return error.SetAccessibilityRelationElementFailed;
+
+    var value: c.VARIANT = std.mem.zeroes(c.VARIANT);
+    value.unnamed_0.unnamed_0.vt = c.VT_ARRAY | c.VT_UNKNOWN;
+    value.unnamed_0.unnamed_0.unnamed_0.parray = array;
+    array_owned = false;
+    defer _ = c.VariantClear(&value);
+
+    return call(service, "SetHwndProp", .{
+        target.hwnd,
+        targetObjectId(target),
+        targetChildId(target),
+        controller_for_property,
+        value,
+    });
+}
+
+fn setControllerForServer(
+    alloc: std.mem.Allocator,
+    service: *c.IAccPropServices,
+    target: Target,
+    page_provider: *c.IRawElementProviderSimple,
+) !c.HRESULT {
+    // The immutable server owns one page-provider reference while the
+    // IAccPropServices registration retains it. ClearHwndProps releases both.
+    const server_annotation = try ControllerForServer.create(
+        alloc,
+        page_provider,
+    );
+    defer _ = ControllerForServer.release(&server_annotation.interface);
+    var property = controller_for_property;
+    return call(service, "SetHwndPropServer", .{
+        target.hwnd,
+        targetObjectId(target),
+        targetChildId(target),
+        &property,
+        1,
+        &server_annotation.interface,
+        c.ANNO_THIS,
+    });
+}
+
+pub const ControllerForMode = enum { unavailable, direct, server };
+
+pub fn clearControllerFor(self: *Accessibility, target: Target) void {
+    const service = self.service orelse return;
+    validateTarget(target) catch return;
+    var property = controller_for_property;
+    _ = call(service, "ClearHwndProps", .{
+        target.hwnd,
+        targetObjectId(target),
+        targetChildId(target),
+        &property,
+        1,
     });
 }
 
 /// Read the name through the same public MSAA proxy used by assistive
 /// technology. Primarily useful for native integration verification.
 pub fn readName(alloc: std.mem.Allocator, hwnd: c.HWND) ![]u8 {
-    if (hwnd == null or c.IsWindow(hwnd) == 0) return error.InvalidAccessibilityWindow;
+    return readNameTarget(alloc, .hwndClient(hwnd));
+}
+
+pub fn readNameTarget(alloc: std.mem.Allocator, target: Target) ![]u8 {
+    try validateTarget(target);
     var raw: ?*anyopaque = null;
     const object_hr = c.AccessibleObjectFromWindow(
-        hwnd,
-        @as(c.DWORD, @bitCast(@as(c.LONG, c.OBJID_CLIENT))),
+        target.hwnd,
+        targetObjectId(target),
         &iid_accessible,
         &raw,
     );
@@ -190,7 +382,7 @@ pub fn readName(alloc: std.mem.Allocator, hwnd: c.HWND) ![]u8 {
 
     var child: c.VARIANT = std.mem.zeroes(c.VARIANT);
     child.unnamed_0.unnamed_0.vt = c.VT_I4;
-    child.unnamed_0.unnamed_0.unnamed_0.lVal = c.CHILDID_SELF;
+    child.unnamed_0.unnamed_0.unnamed_0.lVal = target.child_id;
     var name: c.BSTR = null;
     const name_hr = call(accessible, "get_accName", .{ child, &name });
     if (name_hr < 0 or name == null) return error.GetAccessibleNameFailed;
@@ -199,27 +391,51 @@ pub fn readName(alloc: std.mem.Allocator, hwnd: c.HWND) ![]u8 {
 }
 
 pub fn notifyNameChanged(hwnd: c.HWND) void {
-    notify(c.EVENT_OBJECT_NAMECHANGE, hwnd);
+    notifyTarget(c.EVENT_OBJECT_NAMECHANGE, .hwndClient(hwnd));
+}
+
+pub fn notifyNameChangedTarget(target: Target) void {
+    notifyTarget(c.EVENT_OBJECT_NAMECHANGE, target);
 }
 
 pub fn notifyDescriptionChanged(hwnd: c.HWND) void {
-    notify(c.EVENT_OBJECT_DESCRIPTIONCHANGE, hwnd);
+    notifyTarget(c.EVENT_OBJECT_DESCRIPTIONCHANGE, .hwndClient(hwnd));
+}
+
+pub fn notifyDescriptionChangedTarget(target: Target) void {
+    notifyTarget(c.EVENT_OBJECT_DESCRIPTIONCHANGE, target);
 }
 
 pub fn notifyFocus(hwnd: c.HWND) void {
-    notify(c.EVENT_OBJECT_FOCUS, hwnd);
+    notifyTarget(c.EVENT_OBJECT_FOCUS, .hwndClient(hwnd));
+}
+
+pub fn notifyFocusTarget(target: Target) void {
+    notifyTarget(c.EVENT_OBJECT_FOCUS, target);
 }
 
 pub fn notifyReorder(hwnd: c.HWND) void {
-    notify(c.EVENT_OBJECT_REORDER, hwnd);
+    notifyTarget(c.EVENT_OBJECT_REORDER, .hwndClient(hwnd));
+}
+
+pub fn notifyReorderTarget(target: Target) void {
+    notifyTarget(c.EVENT_OBJECT_REORDER, target);
 }
 
 pub fn notifySelection(hwnd: c.HWND) void {
-    notify(c.EVENT_OBJECT_SELECTION, hwnd);
+    notifyTarget(c.EVENT_OBJECT_SELECTION, .hwndClient(hwnd));
+}
+
+pub fn notifySelectionTarget(target: Target) void {
+    notifyTarget(c.EVENT_OBJECT_SELECTION, target);
 }
 
 pub fn notifyStateChanged(hwnd: c.HWND) void {
-    notify(c.EVENT_OBJECT_STATECHANGE, hwnd);
+    notifyTarget(c.EVENT_OBJECT_STATECHANGE, .hwndClient(hwnd));
+}
+
+pub fn notifyStateChangedTarget(target: Target) void {
+    notifyTarget(c.EVENT_OBJECT_STATECHANGE, target);
 }
 
 pub fn tabName(
@@ -252,13 +468,6 @@ pub fn terminalName(alloc: std.mem.Allocator, title: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "Terminal content: {s}", .{title});
 }
 
-pub fn tabState(selected: bool) c.LONG {
-    return if (selected)
-        c.STATE_SYSTEM_SELECTED
-    else
-        c.STATE_SYSTEM_INVISIBLE | c.STATE_SYSTEM_OFFSCREEN;
-}
-
 pub fn paneState(selected: bool, focused: bool, visible: bool) c.LONG {
     var state: c.LONG = c.STATE_SYSTEM_FOCUSABLE;
     if (selected) state |= c.STATE_SYSTEM_SELECTED;
@@ -272,9 +481,131 @@ pub fn decorativeState() c.LONG {
         c.STATE_SYSTEM_UNAVAILABLE;
 }
 
-fn notify(event: c.DWORD, hwnd: c.HWND) void {
-    if (hwnd == null or c.IsWindow(hwnd) == 0) return;
-    c.NotifyWinEvent(event, hwnd, c.OBJID_CLIENT, c.CHILDID_SELF);
+fn notifyTarget(event: c.DWORD, target: Target) void {
+    validateTarget(target) catch return;
+    c.NotifyWinEvent(event, target.hwnd, target.object_id, target.child_id);
+}
+
+fn validateTarget(target: Target) !void {
+    if (target.hwnd == null or c.IsWindow(target.hwnd) == 0)
+        return error.InvalidAccessibilityWindow;
+    if (target.child_id < c.CHILDID_SELF) return error.InvalidAccessibilityChild;
+}
+
+fn targetObjectId(target: Target) c.DWORD {
+    return @bitCast(target.object_id);
+}
+
+fn targetChildId(target: Target) c.DWORD {
+    return @bitCast(target.child_id);
+}
+
+const ControllerForServer = struct {
+    interface: c.IAccPropServer = .{
+        .lpVtbl = @constCast(&vtable),
+    },
+    ref_count: std.atomic.Value(c.ULONG) = .init(1),
+    alloc: std.mem.Allocator,
+    page_provider: *c.IRawElementProviderSimple,
+
+    fn create(
+        alloc: std.mem.Allocator,
+        page_provider: *c.IRawElementProviderSimple,
+    ) !*ControllerForServer {
+        const self = try alloc.create(ControllerForServer);
+        self.* = .{
+            .alloc = alloc,
+            .page_provider = page_provider,
+        };
+        _ = call(page_provider, "AddRef", .{});
+        return self;
+    }
+
+    fn fromInterface(this: [*c]c.IAccPropServer) *ControllerForServer {
+        return @fieldParentPtr(
+            "interface",
+            @as(*c.IAccPropServer, @ptrCast(this)),
+        );
+    }
+
+    fn queryInterface(
+        this: [*c]c.IAccPropServer,
+        riid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (riid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!guidEqual(riid, &iid_unknown) and
+            !guidEqual(riid, &iid_acc_prop_server)) return c.E_NOINTERFACE;
+        output[0] = @ptrCast(this);
+        _ = addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(this: [*c]c.IAccPropServer) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        return self.ref_count.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(this: [*c]c.IAccPropServer) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous != 1) return previous - 1;
+        _ = self.ref_count.load(.acquire);
+        _ = call(self.page_provider, "Release", .{});
+        self.alloc.destroy(self);
+        return 0;
+    }
+
+    fn getPropValue(
+        this: [*c]c.IAccPropServer,
+        _: [*c]const c.BYTE,
+        _: c.DWORD,
+        property: c.MSAAPROPID,
+        output: [*c]c.VARIANT,
+        has_property: [*c]c.BOOL,
+    ) callconv(.c) c.HRESULT {
+        if (output == null or has_property == null) return c.E_POINTER;
+        output[0] = std.mem.zeroes(c.VARIANT);
+        has_property[0] = 0;
+        if (!guidEqual(&property, &controller_for_property)) return c.S_OK;
+
+        const array = c.SafeArrayCreateVector(c.VT_UNKNOWN, 0, 1) orelse
+            return c.E_OUTOFMEMORY;
+        var index: c.LONG = 0;
+        const put_hr = c.SafeArrayPutElement(
+            array,
+            &index,
+            fromInterface(this).page_provider,
+        );
+        if (put_hr < 0) {
+            _ = c.SafeArrayDestroy(array);
+            return put_hr;
+        }
+        output[0].unnamed_0.unnamed_0.vt = c.VT_ARRAY | c.VT_UNKNOWN;
+        output[0].unnamed_0.unnamed_0.unnamed_0.parray = array;
+        has_property[0] = 1;
+        return c.S_OK;
+    }
+
+    const vtable: c.IAccPropServerVtbl = .{
+        .QueryInterface = queryInterface,
+        .AddRef = addRef,
+        .Release = release,
+        .GetPropValue = getPropValue,
+    };
+};
+
+const iid_unknown: c.GUID = .{
+    .Data1 = 0x00000000,
+    .Data2 = 0x0000,
+    .Data3 = 0x0000,
+    .Data4 = .{ 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 },
+};
+
+fn guidEqual(a: [*c]const c.GUID, b: *const c.GUID) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a[0]), std.mem.asBytes(b));
 }
 
 inline fn call(
@@ -283,6 +614,48 @@ inline fn call(
     args: anytype,
 ) @TypeOf(@call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args)) {
     return @call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args);
+}
+
+test "Win32 accessibility ControllerFor fallback capability is conclusive" {
+    const testing = std.testing;
+
+    var accessibility: Accessibility = .{};
+    try testing.expectError(
+        error.SetAccessibilityRelationServerFailed,
+        accessibility.finishRejectedDirectControllerFor(c.E_FAIL),
+    );
+    try testing.expectEqual(
+        ControllerForCapability.unknown,
+        accessibility.controller_for_capability,
+    );
+
+    try testing.expectEqual(
+        ControllerForMode.server,
+        try accessibility.finishRejectedDirectControllerFor(c.S_OK),
+    );
+    try testing.expectEqual(
+        ControllerForCapability.server,
+        accessibility.controller_for_capability,
+    );
+
+    accessibility.controller_for_capability = .direct;
+    try testing.expectError(
+        error.SetAccessibilityRelationServerFailed,
+        accessibility.finishRejectedDirectControllerFor(c.E_OUTOFMEMORY),
+    );
+    try testing.expectEqual(
+        ControllerForCapability.direct,
+        accessibility.controller_for_capability,
+    );
+
+    try testing.expectEqual(
+        ControllerForMode.unavailable,
+        try accessibility.finishRejectedDirectControllerFor(c.E_INVALIDARG),
+    );
+    try testing.expectEqual(
+        ControllerForCapability.unsupported,
+        accessibility.controller_for_capability,
+    );
 }
 
 test "Win32 accessibility service annotates a hidden Unicode HWND" {
@@ -361,6 +734,13 @@ test "Win32 accessibility service annotates a hidden Unicode HWND" {
 
 test "Win32 accessibility hierarchy labels preserve order and Unicode" {
     const testing = std.testing;
+    const first_item = try Target.tabItem(null, 0);
+    try testing.expectEqual(@as(c.LONG, 1), first_item.child_id);
+    try testing.expectError(
+        error.InvalidAccessibilityChild,
+        Target.tabItem(null, std.math.maxInt(usize)),
+    );
+
     const tab = try tabName(testing.allocator, 1, 4, "日本語 shell");
     defer testing.allocator.free(tab);
     try testing.expectEqualStrings("Tab 2 of 4: 日本語 shell", tab);
@@ -376,9 +756,6 @@ test "Win32 accessibility hierarchy labels preserve order and Unicode" {
 
 test "Win32 accessibility hierarchy states distinguish selection and visibility" {
     const testing = std.testing;
-    try testing.expectEqual(@as(c.LONG, c.STATE_SYSTEM_SELECTED), tabState(true));
-    try testing.expect(tabState(false) & c.STATE_SYSTEM_INVISIBLE != 0);
-
     const active = paneState(true, true, true);
     try testing.expect(active & c.STATE_SYSTEM_FOCUSABLE != 0);
     try testing.expect(active & c.STATE_SYSTEM_SELECTED != 0);

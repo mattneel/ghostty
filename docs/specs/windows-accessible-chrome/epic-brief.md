@@ -65,7 +65,7 @@ sometimes misleading representation of the terminal chrome.
 | Concern | Decision |
 |---|---|
 | Native tabs | Preserve and test the standard tab-control proxy: `Tab` owns `Selection`; `TabItem` owns `SelectionItem` and never fabricates `Invoke`. |
-| Tab/page composition | The common control and page HWNDs remain siblings, matching the standard Win32 tab architecture. Each native tab-item child is directly annotated with `ControllerFor` pointing to its page provider, the documented relationship when a page cannot be hosted as a `TabItem` child. |
+| Tab/page composition | The common control and page HWNDs remain siblings, matching the standard Win32 tab architecture. Each native tab-item child is annotated with `ControllerFor` pointing to its page provider, the documented relationship when a page cannot be hosted as a `TabItem` child. Probe direct value annotation once; when Windows rejects the relation array with `E_INVALIDARG`, use a retained `IAccPropServer` callback without replacing the native proxy. |
 | Split tree | Each custom tab page is a fragment root; visible pane leaves and movable dividers are its accessible descendants. |
 | Pane semantics | A pane is a `Pane` control. Its focus state and `SetFocus` express the active pane; it does not misuse `SelectionItem`. |
 | Divider semantics | A movable divider is a `Thumb` with `Transform.Move`; resize and rotate remain unavailable. |

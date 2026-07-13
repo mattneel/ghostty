@@ -74,16 +74,18 @@ graph TD
 - `src/apprt/win32/UiaTextProvider.zig:2480-2514` and `2677-3005` provide the
   hidden nonactivating HWND/client-test precedent and bounded COM cleanup.
 - Microsoft's TabItem contract prescribes `ControllerFor` when its associated
-  page cannot be hosted as a child. Direct Annotation permits a UIA property
-  GUID at an HWND/object/child identity, and HWND override is the supported way
-  to reposition hosted child HWNDs inside a custom fragment.
+  page cannot be hosted as a child. The native proof found that direct value
+  annotation accepts the UIA property GUID but rejects its relation array with
+  `E_INVALIDARG`; server annotation accepts the same property and supplies the
+  array on demand. HWND override remains the supported way to reposition hosted
+  child HWNDs inside a custom fragment.
 
 ## Design Decisions
 
 | Decision | Choice | Rationale | Trade-off |
 |---|---|---|---|
 | Native tabs | Preserve ComCtl32 v6 `Tab`/`TabItem` providers | Correct Selection/SelectionItem behavior, compatibility, localization, and events already belong to Windows | The sibling page needs an explicit relation and its own provider |
-| Tab/page relation | Direct-annotate each 1-based tab-item child with `ControllerFor` containing the page's simple provider | This is the documented relationship when a TabItem cannot host its page | Requires strict SAFEARRAY/VARIANT ownership and reorder cleanup |
+| Tab/page relation | Probe direct `ControllerFor` value annotation once, then use a retained `IAccPropServer` callback when the relation array returns `E_INVALIDARG` | Preserves the documented relation and native TabItem proxy on the verified Windows runtime | Requires strict server/provider, SAFEARRAY/VARIANT, and reorder-cleanup ownership |
 | Page provider | One fragment root per `Tab.hwnd` | The page is the actual custom-control/teardown boundary | Inactive page providers remain discoverable but offscreen |
 | Split hierarchy | Nested `Group` nodes with left/top subtree, divider, right/bottom subtree | Preserves topology and deterministic visual order | Adds raw/control-view nodes beyond a flat pane list |
 | Pane integration | Pane fragment is an HWND repositioning placeholder for `Surface.host_hwnd` | Avoids duplicate host/renderer elements and preserves native controls/Text2 | Requires exact HwndOverride and host-provider behavior |
@@ -226,13 +228,16 @@ Generalize annotations/events around an explicit target:
 Target { hwnd, object_id = OBJID_CLIENT, child_id = CHILDID_SELF }
 ```
 
-Existing HWND helpers remain convenience wrappers. Tab-item names, states,
-selection events, and cleanup use 1-based native child IDs. `setControllerFor`
-builds `SAFEARRAY(VT_UNKNOWN)` containing one page simple-provider pointer,
-places it in `VARIANT(VT_ARRAY | VT_UNKNOWN)`, calls `SetHwndProp` with the SDK
-`ControllerFor_Property_GUID`, then `VariantClear`s the caller-owned input.
-The native proof must demonstrate that the annotation service retained its own
-reference and that `ClearHwndProps` releases it.
+Existing HWND helpers remain convenience wrappers. Tab-item names, events, and
+cleanup use 1-based native child IDs; dynamic selected state remains owned by
+the native proxy. `setControllerFor` builds `SAFEARRAY(VT_UNKNOWN)` containing
+one page simple-provider pointer and first probes `SetHwndProp` with
+`ControllerFor_Property_GUID`. The verified runtime returns `E_INVALIDARG`, so
+the helper caches that capability and registers an immutable `IAccPropServer`
+with `SetHwndPropServer`. Its callback returns a fresh one-element relation
+array on demand. The annotation service retains the server, the server retains
+the page provider, and `ClearHwndProps` releases both; every local VARIANT and
+SAFEARRAY remains caller-owned and is cleared deterministically.
 
 ### `Tab.zig` and `Window.zig`
 
@@ -367,7 +372,7 @@ retains the previous complete state and raises nothing for the failed revision.
 | Risk | Impact | Mitigation |
 |---|---:|---|
 | Native UIA Select changes only TCM state | Critical | Hidden first-ticket proof; post-`DefSubclassProc` idempotent model reconciliation if required |
-| ControllerFor direct value rejects relation array | High | Prove exact call; fall back to `IAccPropServer` callback only if direct annotation returns `E_INVALIDARG`; otherwise retain honest sibling Pane without replacing native tabs |
+| ControllerFor direct value rejects relation array | High | Native proof confirmed `E_INVALIDARG`; the cached `IAccPropServer` fallback proves exact page identity, reorder, and retained-reference cleanup, while a runtime rejecting both paths keeps the honest sibling Pane without replacing native tabs |
 | HwndOverride duplicates or hides renderer Text provider | Critical | Native raw/control walk and exact-one Text provider assertion before integration |
 | Reused tree handle moves wrong nested divider | Critical | Structure generation + exact handle validation; never use active-pane-relative resize |
 | Retained COM child outlives Tab/Surface | Critical | Child retains detached provider context only; IDs and owned snapshot data; synchronous detach/disconnect before owner/HWND destruction |

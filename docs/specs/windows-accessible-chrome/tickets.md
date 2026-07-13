@@ -62,7 +62,7 @@ SAFEARRAY, and event declaration required by later tickets.
 
 ---
 
-## WUIAC-2: Prove and Harden the Native Tab Proxy Contract
+## WUIAC-2: Prove and Harden the Native Tab Proxy Contract ✅
 
 **Specs**: `epic-brief.md` §Locked Decisions, `tech-plan.md` §Native Tab
 Selection Contract
@@ -78,8 +78,9 @@ ComCtl32 v6 client proof, UIA-to-model tab reconciliation
 
 Prove the exact native `Tab`/`TabItem` UIA contract under Ghostty's production
 ComCtl32 v6 activation context. Generalize accessibility metadata/event helpers
-to target an HWND/object/child identity so names, state, cleanup, and selection
-signals apply to actual 1-based tab-item children. If `SelectionItem.Select`
+to target an HWND/object/child identity so names, cleanup, and selection/state
+signals apply to actual 1-based tab-item children while dynamic selected state
+remains owned by the native proxy. If `SelectionItem.Select`
 changes only the native index, reconcile it idempotently into the canonical
 Window model/page path after the subclass default procedure.
 
@@ -99,13 +100,13 @@ Window model/page path after the subclass default procedure.
 
 **Acceptance Criteria**:
 
-- [ ] Native tab control exposes `Tab` + Selection; items expose `TabItem` +
+- [x] Native tab control exposes `Tab` + Selection; items expose `TabItem` +
   SelectionItem and no Invoke.
-- [ ] Selection is required, single, and reports exactly the selected item.
-- [ ] UIA selection cannot leave native index and Ghostty model/page divergent.
-- [ ] Unicode names and selection events target actual tab-item child IDs.
-- [ ] Reorder/delete clears old child annotations before indices shift.
-- [ ] Hidden test foreground HWND is unchanged across all pattern calls.
+- [x] Selection is required, single, and reports exactly the selected item.
+- [x] UIA selection cannot leave native index and Ghostty model/page divergent.
+- [x] Unicode names and selection events target actual tab-item child IDs.
+- [x] Reorder/delete clears old child annotations before indices shift.
+- [x] Hidden test foreground HWND is unchanged across all pattern calls.
 
 **Verification**:
 
@@ -296,9 +297,11 @@ snapshot publication, relation arrays, reorder/teardown ordering
 
 Wire one provider into every Tab lifecycle, construct snapshots from the live
 authoritative tree/layout only after native layout commits, and connect each
-native TabItem to its page with direct-annotated ControllerFor. Prove SAFEARRAY,
-VARIANT, annotation-service, and provider reference ownership natively before
-enabling the relation in production.
+native TabItem to its page with `ControllerFor`. Consume the proven capability
+selection: direct annotation when accepted, the cached `IAccPropServer`
+fallback after `E_INVALIDARG`, or an honest sibling Pane if both documented
+paths reject the property. Preserve the native annotation/provider ownership
+contract when enabling the relation in production.
 
 **Implementation Steps**:
 
@@ -309,11 +312,10 @@ enabling the relation in production.
 3. Build snapshot source from recursive tree plus committed `SplitLayout`,
    copied titles, exact host HWNDs, physical screen origin, focus, visibility,
    and zoom.
-4. Add `setControllerFor(Target, page_simple)` using one-element
-   SAFEARRAY(VT_UNKNOWN), caller `VariantClear`, and SDK property GUID.
-5. Hidden-test relation lookup, local-array destruction, reorder/reapply,
-   clear/detach, and zero retained refs. Use server annotation only if direct
-   annotation proves `E_INVALIDARG` for the relation type.
+4. Consume `setControllerFor(Target, page_simple)`, whose one-time direct probe
+   selects direct, server, or unsupported relation handling for the runtime.
+5. Extend the hidden relation proof through production publication, local-array
+   destruction, reorder/reapply, clear/detach, and zero retained refs.
 6. Clear all child relations before delete/reindex/provider detach, then reapply
    only after native items and page providers stabilize.
 

@@ -174,6 +174,7 @@ pub fn deinit(self: *Window) void {
     self.tab_overview.deinit();
     self.title_editor.deinit();
     self.command_palette.deinit();
+    self.clearTabItemAnnotations();
     self.app.accessibility.clear(self.tab_control);
     self.app.accessibility.clear(self.hwnd);
     if (self.tab_control != null and c.IsWindow(self.tab_control) != 0) {
@@ -233,16 +234,33 @@ pub fn newTab(
         },
         .end => self.tabs.count(),
     };
-    const index = try self.tabs.insert(alloc, insertion, tab, true);
-    errdefer _ = self.tabs.remove(tab);
+    // Inserting shifts the one-based child IDs owned by the native proxy, so
+    // remove every annotation before changing the common control.
+    self.clearTabItemAnnotations();
+    self.insertControlItem(insertion, tab) catch |err| {
+        // The old native/model order is still intact. Restore its annotations
+        // before propagating the insertion failure.
+        self.refreshAccessibility(.none);
+        return err;
+    };
+    errdefer {
+        if (c.SendMessageW(
+            self.tab_control,
+            c.TCM_DELETEITEM,
+            insertion,
+            0,
+        ) == 0) {
+            log.warn("unable to roll back native tab insertion index={d}", .{
+                insertion,
+            });
+            self.rebuildControlItems();
+        } else {
+            self.refreshAccessibility(.none);
+        }
+    }
 
-    try self.insertControlItem(index, tab);
-    errdefer _ = c.SendMessageW(
-        self.tab_control,
-        c.TCM_DELETEITEM,
-        index,
-        0,
-    );
+    _ = try self.tabs.insert(alloc, insertion, tab, true);
+    errdefer _ = self.tabs.remove(tab);
 
     self.refreshTabBarVisibility();
     self.activateChange(previous, tab, true);
@@ -368,27 +386,32 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
         "Selects the active terminal tab",
     ) catch |err| log.warn("unable to describe terminal tabs error={}", .{err});
 
+    const native_tab_count = self.nativeTabCount();
     for (self.tabs.slice(), 0..) |tab, tab_index| {
-        const tab_name = Accessibility.tabName(
-            alloc,
-            tab_index,
-            self.tabs.count(),
-            tab.effectiveTitle(),
-        ) catch |err| {
-            log.warn("unable to allocate accessible tab name error={}", .{err});
-            continue;
-        };
-        defer alloc.free(tab_name);
-        self.app.accessibility.setName(alloc, tab.hwnd, tab_name) catch |err|
-            log.warn("unable to name terminal tab error={}", .{err});
-        self.app.accessibility.setRole(tab.hwnd, c.ROLE_SYSTEM_GROUPING) catch |err|
-            log.warn("unable to set terminal tab role error={}", .{err});
         const tab_selected = self.tabs.active() == tab;
-        self.app.accessibility.setState(
-            tab.hwnd,
-            Accessibility.tabState(tab_selected),
-        ) catch |err|
-            log.warn("unable to set terminal tab state error={}", .{err});
+        if (tab_index < native_tab_count) annotate_tab: {
+            const tab_target = Accessibility.Target.tabItem(
+                self.tab_control,
+                tab_index,
+            ) catch |err| {
+                log.warn("unable to target native tab item error={}", .{err});
+                break :annotate_tab;
+            };
+            const tab_name = Accessibility.tabName(
+                alloc,
+                tab_index,
+                self.tabs.count(),
+                tab.effectiveTitle(),
+            ) catch |err| {
+                log.warn("unable to allocate accessible tab name error={}", .{err});
+                break :annotate_tab;
+            };
+            defer alloc.free(tab_name);
+            self.app.accessibility.setNameTarget(alloc, tab_target, tab_name) catch |err|
+                log.warn("unable to name terminal tab error={}", .{err});
+            // The system TabItem proxy derives SelectionItem.IsSelected from
+            // TCM_GETCURSEL. A static state annotation would freeze that value.
+        }
 
         const pane_count = tab.count();
         var pane_index: usize = 0;
@@ -463,8 +486,13 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
     switch (event) {
         .none => {},
         .name => {
-            for (self.tabs.slice()) |tab| {
-                Accessibility.notifyNameChanged(tab.hwnd);
+            for (self.tabs.slice(), 0..) |tab, tab_index| {
+                if (tab_index < native_tab_count) {
+                    if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
+                        Accessibility.notifyNameChangedTarget(target)
+                    else |err|
+                        log.warn("unable to target native tab item error={}", .{err});
+                }
                 var it = tab.tree.iterator();
                 while (it.next()) |entry| {
                     Accessibility.notifyNameChanged(entry.view.host_hwnd);
@@ -472,11 +500,23 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
                 }
             }
         },
-        .reorder => Accessibility.notifyReorder(self.hwnd),
-        .selection => Accessibility.notifySelection(self.tab_control),
+        .reorder => Accessibility.notifyReorder(self.tab_control),
+        .selection => if (self.tabs.activeIndex()) |tab_index| {
+            if (tab_index < native_tab_count) {
+                if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
+                    Accessibility.notifySelectionTarget(target)
+                else |err|
+                    log.warn("unable to target native tab item error={}", .{err});
+            }
+        },
         .state => {
-            for (self.tabs.slice()) |tab| {
-                Accessibility.notifyStateChanged(tab.hwnd);
+            for (self.tabs.slice(), 0..) |tab, tab_index| {
+                if (tab_index < native_tab_count) {
+                    if (Accessibility.Target.tabItem(self.tab_control, tab_index)) |target|
+                        Accessibility.notifyStateChangedTarget(target)
+                    else |err|
+                        log.warn("unable to target native tab item error={}", .{err});
+                }
                 var it = tab.tree.iterator();
                 while (it.next()) |entry| {
                     Accessibility.notifyStateChanged(entry.view.host_hwnd);
@@ -815,6 +855,7 @@ fn destroyTab(self: *Window, tab: *Tab) void {
     var surface_it = tab.tree.iterator();
     while (surface_it.next()) |entry| self.surfaceWillDestroy(entry.view);
 
+    self.clearTabItemAnnotations();
     _ = self.tabs.remove(tab);
     if (self.tab_control != null) {
         if (c.SendMessageW(self.tab_control, c.TCM_DELETEITEM, index, 0) == 0) {
@@ -1439,6 +1480,7 @@ fn allocTabTitleUtf16(alloc: std.mem.Allocator, tab: *const Tab) ![:0]u16 {
 
 fn rebuildControlItems(self: *Window) void {
     if (self.tab_control == null) return;
+    self.clearTabItemAnnotations();
     _ = c.SendMessageW(self.tab_control, c.WM_SETREDRAW, 0, 0);
     _ = c.SendMessageW(self.tab_control, c.TCM_DELETEALLITEMS, 0, 0);
     for (self.tabs.slice(), 0..) |tab, index| {
@@ -1452,6 +1494,32 @@ fn rebuildControlItems(self: *Window) void {
     }
     _ = c.SendMessageW(self.tab_control, c.WM_SETREDRAW, 1, 0);
     _ = c.InvalidateRect(self.tab_control, null, 1);
+    // This function is non-fallible and may have rebuilt only a prefix. Always
+    // restore metadata for every native child that survived the operation.
+    self.refreshAccessibility(.none);
+}
+
+fn clearTabItemAnnotations(self: *Window) void {
+    const native_count = self.nativeTabCount();
+    if (native_count == 0) return;
+    for (0..native_count) |index| {
+        const target = Accessibility.Target.tabItem(self.tab_control, index) catch |err| {
+            log.warn("unable to target native tab item error={}", .{err});
+            break;
+        };
+        self.app.accessibility.clearTarget(target);
+    }
+}
+
+fn nativeTabCount(self: *const Window) usize {
+    if (self.tab_control == null or c.IsWindow(self.tab_control) == 0) return 0;
+    const native_count = c.SendMessageW(
+        self.tab_control,
+        c.TCM_GETITEMCOUNT,
+        0,
+        0,
+    );
+    return if (native_count <= 0) 0 else @intCast(native_count);
 }
 
 fn updateWindowTitle(self: *Window) void {
@@ -1787,10 +1855,38 @@ fn tabControlProc(
         else => {},
     }
     const result = c.DefSubclassProc(hwnd, message, wparam, lparam);
+    // The native UIA SelectionItem proxy may set the common-control selection
+    // without emitting TCN_SELCHANGE. Reconcile only after the control commits
+    // the message; ordinary application selection is an equality no-op here.
+    if (message == c.TCM_SETCURSEL) window.reconcileNativeTabSelection();
     if (message == c.WM_LBUTTONDOWN or message == c.WM_LBUTTONUP) {
         window.focusActive();
     }
     return result;
+}
+
+fn reconcileNativeTabSelection(self: *Window) void {
+    if (self.tab_control == null or self.closing) return;
+    const native_index = c.SendMessageW(
+        self.tab_control,
+        c.TCM_GETCURSEL,
+        0,
+        0,
+    );
+    const previous = self.tabs.active();
+    if (!selectNativeTabIndex(*Tab, &self.tabs, native_index)) return;
+    self.activateChange(previous, self.tabs.active().?, true);
+}
+
+fn selectNativeTabIndex(
+    comptime Item: type,
+    tabs: *tab_model.Model(Item),
+    native_index: c.LRESULT,
+) bool {
+    if (native_index < 0) return false;
+    const index = std.math.cast(usize, native_index) orelse return false;
+    if (index >= tabs.count() or tabs.activeIndex() == index) return false;
+    return tabs.selectIndex(index);
 }
 
 fn tabAtPoint(self: *Window, lparam: c.LPARAM) ?*Tab {
@@ -1849,6 +1945,1134 @@ fn signedHighWord(value: c.LPARAM) i16 {
 fn win32Extent(value: u32) c.LONG {
     const maximum: u32 = std.math.maxInt(c.LONG) - 65_536;
     return @intCast(@min(value, maximum));
+}
+
+const NativeTabTestPageProvider = struct {
+    const iid_unknown: c.GUID = .{
+        .Data1 = 0x00000000,
+        .Data2 = 0x0000,
+        .Data3 = 0x0000,
+        .Data4 = .{ 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 },
+    };
+    const iid_simple: c.GUID = .{
+        .Data1 = 0xd6dd68d1,
+        .Data2 = 0x86fd,
+        .Data3 = 0x4332,
+        .Data4 = .{ 0x86, 0x66, 0x9a, 0xbe, 0xde, 0xa2, 0xd2, 0x4c },
+    };
+
+    simple: c.IRawElementProviderSimple = .{
+        .lpVtbl = @constCast(&vtable),
+    },
+    ref_count: std.atomic.Value(c.ULONG) = .init(1),
+    hwnd: c.HWND,
+    name: []const u16,
+
+    fn simpleProvider(self: *NativeTabTestPageProvider) *c.IRawElementProviderSimple {
+        return &self.simple;
+    }
+
+    fn fromInterface(
+        this: [*c]c.IRawElementProviderSimple,
+    ) *NativeTabTestPageProvider {
+        return @fieldParentPtr(
+            "simple",
+            @as(*c.IRawElementProviderSimple, @ptrCast(this)),
+        );
+    }
+
+    fn queryInterface(
+        this: [*c]c.IRawElementProviderSimple,
+        riid: [*c]const c.GUID,
+        output: [*c]?*anyopaque,
+    ) callconv(.c) c.HRESULT {
+        if (riid == null or output == null) return c.E_POINTER;
+        output[0] = null;
+        if (!testGuidEqual(riid, &iid_unknown) and
+            !testGuidEqual(riid, &iid_simple)) return c.E_NOINTERFACE;
+        output[0] = @ptrCast(this);
+        _ = addRef(this);
+        return c.S_OK;
+    }
+
+    fn addRef(this: [*c]c.IRawElementProviderSimple) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        return self.ref_count.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn release(this: [*c]c.IRawElementProviderSimple) callconv(.c) c.ULONG {
+        const self = fromInterface(this);
+        const previous = self.ref_count.fetchSub(1, .release);
+        std.debug.assert(previous > 0);
+        if (previous == 1) _ = self.ref_count.load(.acquire);
+        return previous - 1;
+    }
+
+    fn getProviderOptions(
+        _: [*c]c.IRawElementProviderSimple,
+        output: [*c]c.ProviderOptions,
+    ) callconv(.c) c.HRESULT {
+        if (output == null) return c.E_POINTER;
+        output[0] = c.ProviderOptions_ServerSideProvider |
+            c.ProviderOptions_UseComThreading;
+        return c.S_OK;
+    }
+
+    fn getPatternProvider(
+        _: [*c]c.IRawElementProviderSimple,
+        _: c.PATTERNID,
+        output: [*c]?*c.IUnknown,
+    ) callconv(.c) c.HRESULT {
+        if (output == null) return c.E_POINTER;
+        output[0] = null;
+        return c.S_OK;
+    }
+
+    fn getPropertyValue(
+        this: [*c]c.IRawElementProviderSimple,
+        property_id: c.PROPERTYID,
+        output: [*c]c.VARIANT,
+    ) callconv(.c) c.HRESULT {
+        if (output == null) return c.E_POINTER;
+        output[0] = std.mem.zeroes(c.VARIANT);
+        const self = fromInterface(this);
+        switch (property_id) {
+            c.UIA_ControlTypePropertyId => testSetI4(output, c.UIA_PaneControlTypeId),
+            c.UIA_NamePropertyId => return testSetBstr(output, self.name),
+            c.UIA_IsControlElementPropertyId,
+            c.UIA_IsContentElementPropertyId,
+            c.UIA_IsEnabledPropertyId,
+            => testSetBool(output, true),
+            c.UIA_IsKeyboardFocusablePropertyId,
+            c.UIA_HasKeyboardFocusPropertyId,
+            => testSetBool(output, false),
+            c.UIA_IsOffscreenPropertyId => testSetBool(output, true),
+            c.UIA_NativeWindowHandlePropertyId => testSetI4(
+                output,
+                @bitCast(@as(u32, @truncate(@intFromPtr(self.hwnd)))),
+            ),
+            else => {},
+        }
+        return c.S_OK;
+    }
+
+    fn getHostProvider(
+        this: [*c]c.IRawElementProviderSimple,
+        output: [*c]?*c.IRawElementProviderSimple,
+    ) callconv(.c) c.HRESULT {
+        if (output == null) return c.E_POINTER;
+        output[0] = null;
+        return c.UiaHostProviderFromHwnd(fromInterface(this).hwnd, output);
+    }
+
+    fn wmGetObject(
+        self: *NativeTabTestPageProvider,
+        wparam: c.WPARAM,
+        lparam: c.LPARAM,
+    ) ?c.LRESULT {
+        if (lparam != c.UiaRootObjectId) return null;
+        return c.UiaReturnRawElementProvider(
+            self.hwnd,
+            wparam,
+            lparam,
+            &self.simple,
+        );
+    }
+
+    const vtable: c.IRawElementProviderSimpleVtbl = .{
+        .QueryInterface = queryInterface,
+        .AddRef = addRef,
+        .Release = release,
+        .get_ProviderOptions = getProviderOptions,
+        .GetPatternProvider = getPatternProvider,
+        .GetPropertyValue = getPropertyValue,
+        .get_HostRawElementProvider = getHostProvider,
+    };
+};
+
+fn nativeTabTestPageProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+    subclass_id: c.UINT_PTR,
+    ref_data: c.DWORD_PTR,
+) callconv(.winapi) c.LRESULT {
+    const provider: *NativeTabTestPageProvider = @ptrFromInt(ref_data);
+    if (message == c.WM_GETOBJECT) {
+        if (provider.wmGetObject(wparam, lparam)) |result| return result;
+    } else if (message == c.WM_NCDESTROY) {
+        _ = c.UiaReturnRawElementProvider(hwnd, 0, 0, null);
+        _ = c.RemoveWindowSubclass(hwnd, nativeTabTestPageProc, subclass_id);
+    }
+    return c.DefSubclassProc(hwnd, message, wparam, lparam);
+}
+
+fn testSetBool(output: [*c]c.VARIANT, value: bool) void {
+    output[0].unnamed_0.unnamed_0.vt = c.VT_BOOL;
+    output[0].unnamed_0.unnamed_0.unnamed_0.boolVal = if (value)
+        c.VARIANT_TRUE
+    else
+        c.VARIANT_FALSE;
+}
+
+fn testSetI4(output: [*c]c.VARIANT, value: c.LONG) void {
+    output[0].unnamed_0.unnamed_0.vt = c.VT_I4;
+    output[0].unnamed_0.unnamed_0.unnamed_0.lVal = value;
+}
+
+fn testSetBstr(output: [*c]c.VARIANT, value: []const u16) c.HRESULT {
+    const result = c.SysAllocStringLen(
+        if (value.len == 0) null else value.ptr,
+        @intCast(value.len),
+    );
+    if (result == null) return c.E_OUTOFMEMORY;
+    output[0].unnamed_0.unnamed_0.vt = c.VT_BSTR;
+    output[0].unnamed_0.unnamed_0.unnamed_0.bstrVal = result;
+    return c.S_OK;
+}
+
+fn testGuidEqual(a: [*c]const c.GUID, b: *const c.GUID) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a[0]), std.mem.asBytes(b));
+}
+
+const NativeTabSelectionProbe = struct {
+    tabs: tab_model.Model(*const u8) = .{},
+    selected_page: usize = 0,
+    transitions: usize = 0,
+};
+
+fn nativeTabSelectionProbeProc(
+    hwnd: c.HWND,
+    message: c.UINT,
+    wparam: c.WPARAM,
+    lparam: c.LPARAM,
+    subclass_id: c.UINT_PTR,
+    ref_data: c.DWORD_PTR,
+) callconv(.winapi) c.LRESULT {
+    const probe: *NativeTabSelectionProbe = @ptrFromInt(ref_data);
+    const result = c.DefSubclassProc(hwnd, message, wparam, lparam);
+    if (message == c.TCM_SETCURSEL) {
+        const native_index = c.SendMessageW(hwnd, c.TCM_GETCURSEL, 0, 0);
+        if (selectNativeTabIndex(*const u8, &probe.tabs, native_index)) {
+            probe.selected_page = probe.tabs.activeIndex().?;
+            probe.transitions += 1;
+        }
+    } else if (message == c.WM_NCDESTROY) {
+        _ = c.RemoveWindowSubclass(
+            hwnd,
+            nativeTabSelectionProbeProc,
+            subclass_id,
+        );
+    }
+    return result;
+}
+
+inline fn uiaCall(
+    object: anytype,
+    comptime method: []const u8,
+    args: anytype,
+) @TypeOf(@call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args)) {
+    @setEvalBranchQuota(10_000);
+    return @call(.auto, @field(object.lpVtbl.*, method).?, .{object} ++ args);
+}
+
+fn expectUiaElementsEqual(
+    automation: *c.IUIAutomation,
+    actual: *c.IUIAutomationElement,
+    expected: *c.IUIAutomationElement,
+    equal: bool,
+) !void {
+    var result: c.BOOL = 0;
+    try std.testing.expectEqual(c.S_OK, uiaCall(automation, "CompareElements", .{
+        actual,
+        expected,
+        &result,
+    }));
+    try std.testing.expectEqual(equal, result != 0);
+}
+
+fn expectUiaControllerFor(
+    automation: *c.IUIAutomation,
+    item: *c.IUIAutomationElement,
+    expected_page: *c.IUIAutomationElement,
+) !void {
+    var relation: ?*c.IUIAutomationElementArray = null;
+    try std.testing.expectEqual(c.S_OK, uiaCall(
+        item,
+        "get_CurrentControllerFor",
+        .{&relation},
+    ));
+    try std.testing.expect(relation != null);
+    defer _ = uiaCall(relation.?, "Release", .{});
+
+    var length: c.INT = 0;
+    try std.testing.expectEqual(c.S_OK, uiaCall(
+        relation.?,
+        "get_Length",
+        .{&length},
+    ));
+    try std.testing.expectEqual(@as(c.INT, 1), length);
+
+    var page: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, uiaCall(
+        relation.?,
+        "GetElement",
+        .{ 0, &page },
+    ));
+    try std.testing.expect(page != null);
+    defer _ = uiaCall(page.?, "Release", .{});
+    try expectUiaElementsEqual(automation, page.?, expected_page, true);
+}
+
+fn expectUiaRawParent(
+    automation: *c.IUIAutomation,
+    walker: *c.IUIAutomationTreeWalker,
+    child: *c.IUIAutomationElement,
+    expected_parent: *c.IUIAutomationElement,
+) !void {
+    var parent: ?*c.IUIAutomationElement = null;
+    try std.testing.expectEqual(c.S_OK, uiaCall(
+        walker,
+        "GetParentElement",
+        .{ child, &parent },
+    ));
+    try std.testing.expect(parent != null);
+    defer _ = uiaCall(parent.?, "Release", .{});
+    try expectUiaElementsEqual(automation, parent.?, expected_parent, true);
+}
+
+const NativeTabWinEventRecord = struct {
+    count: usize = 0,
+    hwnd: c.HWND = null,
+    object_id: c.LONG = 0,
+    child_id: c.LONG = 0,
+};
+
+threadlocal var native_tab_win_event_record: ?*NativeTabWinEventRecord = null;
+
+fn nativeTabWinEventProc(
+    _: c.HWINEVENTHOOK,
+    event: c.DWORD,
+    hwnd: c.HWND,
+    object_id: c.LONG,
+    child_id: c.LONG,
+    _: c.DWORD,
+    _: c.DWORD,
+) callconv(.winapi) void {
+    if (event != c.EVENT_OBJECT_SELECTION) return;
+    const record = native_tab_win_event_record orelse return;
+    record.count += 1;
+    record.hwnd = hwnd;
+    record.object_id = object_id;
+    record.child_id = child_id;
+}
+
+fn pumpNativeTabWinEvent(
+    record: *const NativeTabWinEventRecord,
+    pending_quit: *?c.INT,
+    timeout_ms: c.DWORD,
+) bool {
+    const Fixtures = @import("UiaTestFixtures.zig");
+    const deadline = c.GetTickCount64() + timeout_ms;
+    while (record.count == 0) {
+        if (!Fixtures.pumpMessageBatch(deadline, pending_quit)) return false;
+        if (record.count != 0) break;
+        const now = c.GetTickCount64();
+        if (now > deadline) return false;
+        _ = c.MsgWaitForMultipleObjectsEx(
+            0,
+            null,
+            @intCast(@min(deadline - now, 50)),
+            c.QS_ALLINPUT,
+            c.MWMO_INPUTAVAILABLE,
+        );
+    }
+    return c.GetTickCount64() <= deadline;
+}
+
+test "SysTabControl32 UIA preserves native selection and page relations" {
+    @setEvalBranchQuota(10_000);
+    const testing = std.testing;
+    const Fixtures = @import("UiaTestFixtures.zig");
+
+    var apartment = try Fixtures.ComApartment.init(.require_sta);
+    defer apartment.deinit();
+    var pending_quit: Fixtures.PendingQuit = .{};
+    defer pending_quit.deinit();
+    var parent = try Fixtures.HiddenWindow.init();
+    defer parent.deinit();
+    try parent.expectNotForeground();
+
+    var controls: c.INITCOMMONCONTROLSEX = .{
+        .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX),
+        .dwICC = c.ICC_TAB_CLASSES,
+    };
+    try testing.expect(c.InitCommonControlsEx(&controls) != 0);
+
+    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
+        return error.GetModuleHandleFailed);
+    const tab_control = c.CreateWindowExW(
+        0,
+        native.tab_control_class_name,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN |
+            c.TCS_FOCUSNEVER,
+        0,
+        0,
+        480,
+        240,
+        parent.hwnd,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateTestTabControlFailed;
+    defer _ = c.DestroyWindow(tab_control);
+
+    const static_class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const first_page = c.CreateWindowExW(
+        c.WS_EX_NOACTIVATE,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+        0,
+        24,
+        480,
+        216,
+        parent.hwnd,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateFirstTestTabPageFailed;
+    defer _ = c.DestroyWindow(first_page);
+    const second_page = c.CreateWindowExW(
+        c.WS_EX_NOACTIVATE,
+        static_class,
+        null,
+        c.WS_CHILD | c.WS_CLIPSIBLINGS | c.WS_CLIPCHILDREN,
+        0,
+        24,
+        480,
+        216,
+        parent.hwnd,
+        null,
+        instance,
+        null,
+    ) orelse return error.CreateSecondTestTabPageFailed;
+    defer _ = c.DestroyWindow(second_page);
+
+    const first_title = std.unicode.utf8ToUtf16LeStringLiteral("alpha 日本語");
+    const second_title = std.unicode.utf8ToUtf16LeStringLiteral("beta Ελληνικά");
+    var first_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    first_item.mask = c.TCIF_TEXT;
+    first_item.pszText = @constCast(first_title);
+    var second_item: c.TCITEMW = std.mem.zeroes(c.TCITEMW);
+    second_item.mask = c.TCIF_TEXT;
+    second_item.pszText = @constCast(second_title);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        0,
+        ptrLParam(&first_item),
+    ) >= 0);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        1,
+        ptrLParam(&second_item),
+    ) >= 0);
+    try testing.expectEqual(
+        @as(c.LRESULT, 0),
+        c.SendMessageW(tab_control, c.TCM_SETCURSEL, 0, 0),
+    );
+
+    const model_items = [_]u8{ 1, 2 };
+    var selection_probe: NativeTabSelectionProbe = .{};
+    defer selection_probe.tabs.deinit(testing.allocator);
+    _ = try selection_probe.tabs.insert(
+        testing.allocator,
+        0,
+        &model_items[0],
+        true,
+    );
+    _ = try selection_probe.tabs.insert(
+        testing.allocator,
+        1,
+        &model_items[1],
+        false,
+    );
+    try testing.expect(c.SetWindowSubclass(
+        tab_control,
+        nativeTabSelectionProbeProc,
+        701,
+        @intFromPtr(&selection_probe),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(
+        tab_control,
+        nativeTabSelectionProbeProc,
+        701,
+    );
+
+    var first_provider: NativeTabTestPageProvider = .{
+        .hwnd = first_page,
+        .name = std.unicode.utf8ToUtf16LeStringLiteral("First terminal page"),
+    };
+    var second_provider: NativeTabTestPageProvider = .{
+        .hwnd = second_page,
+        .name = std.unicode.utf8ToUtf16LeStringLiteral("Second terminal page"),
+    };
+    try testing.expect(c.SetWindowSubclass(
+        first_page,
+        nativeTabTestPageProc,
+        702,
+        @intFromPtr(&first_provider),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(first_page, nativeTabTestPageProc, 702);
+    try testing.expect(c.SetWindowSubclass(
+        second_page,
+        nativeTabTestPageProc,
+        703,
+        @intFromPtr(&second_provider),
+    ) != 0);
+    defer _ = c.RemoveWindowSubclass(second_page, nativeTabTestPageProc, 703);
+
+    var accessibility: Accessibility = .{};
+    try accessibility.init();
+    defer accessibility.deinit();
+    const first_target = try Accessibility.Target.tabItem(tab_control, 0);
+    const second_target = try Accessibility.Target.tabItem(tab_control, 1);
+    var providers_cleaned = false;
+    defer if (!providers_cleaned) {
+        accessibility.clearTarget(first_target);
+        accessibility.clearTarget(second_target);
+        _ = c.UiaDisconnectProvider(first_provider.simpleProvider());
+        _ = c.UiaDisconnectProvider(second_provider.simpleProvider());
+        _ = NativeTabTestPageProvider.release(first_provider.simpleProvider());
+        _ = NativeTabTestPageProvider.release(second_provider.simpleProvider());
+    };
+
+    const first_accessible_name = "Tab 1 of 2: alpha 日本語";
+    const second_accessible_name = "Tab 2 of 2: beta Ελληνικά";
+    try accessibility.setNameTarget(
+        testing.allocator,
+        first_target,
+        first_accessible_name,
+    );
+    try accessibility.setNameTarget(
+        testing.allocator,
+        second_target,
+        second_accessible_name,
+    );
+    const controller_for_mode = try accessibility.setControllerFor(
+        testing.allocator,
+        first_target,
+        first_provider.simpleProvider(),
+    );
+    try testing.expect(controller_for_mode != .unavailable);
+    try testing.expectEqual(
+        controller_for_mode,
+        try accessibility.setControllerFor(
+            testing.allocator,
+            second_target,
+            second_provider.simpleProvider(),
+        ),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        second_provider.ref_count.load(.acquire),
+    );
+
+    // The legacy event behind UIA must identify the actual second native
+    // TabItem child. A zero/self ID would incorrectly report the tab control.
+    {
+        var selection_event: NativeTabWinEventRecord = .{};
+        native_tab_win_event_record = &selection_event;
+        defer native_tab_win_event_record = null;
+        const selection_hook = c.SetWinEventHook(
+            c.EVENT_OBJECT_SELECTION,
+            c.EVENT_OBJECT_SELECTION,
+            null,
+            nativeTabWinEventProc,
+            c.GetCurrentProcessId(),
+            c.GetCurrentThreadId(),
+            c.WINEVENT_OUTOFCONTEXT,
+        ) orelse return error.SetNativeTabWinEventHookFailed;
+        defer _ = c.UnhookWinEvent(selection_hook);
+        const event_foreground = Fixtures.ForegroundSnapshot.capture();
+        Accessibility.notifySelectionTarget(second_target);
+        try event_foreground.expectUnchanged();
+        try testing.expect(pumpNativeTabWinEvent(
+            &selection_event,
+            &pending_quit.code,
+            1_000,
+        ));
+        try testing.expectEqual(@as(usize, 1), selection_event.count);
+        try testing.expectEqual(tab_control, selection_event.hwnd);
+        try testing.expectEqual(c.OBJID_CLIENT, selection_event.object_id);
+        try testing.expectEqual(@as(c.LONG, 2), selection_event.child_id);
+    }
+
+    {
+        var automation_client = try Fixtures.AutomationClient.init();
+        defer automation_client.deinit();
+        const automation = automation_client.interface;
+
+        var parent_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            parent.hwnd,
+            &parent_element,
+        }));
+        try testing.expect(parent_element != null);
+        defer _ = uiaCall(parent_element.?, "Release", .{});
+        var tab_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            tab_control,
+            &tab_element,
+        }));
+        try testing.expect(tab_element != null);
+        defer _ = uiaCall(tab_element.?, "Release", .{});
+        var first_page_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            first_page,
+            &first_page_element,
+        }));
+        try testing.expect(first_page_element != null);
+        defer _ = uiaCall(first_page_element.?, "Release", .{});
+        var second_page_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            second_page,
+            &second_page_element,
+        }));
+        try testing.expect(second_page_element != null);
+        defer _ = uiaCall(second_page_element.?, "Release", .{});
+
+        var tab_type: c.CONTROLTYPEID = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            tab_element.?,
+            "get_CurrentControlType",
+            .{&tab_type},
+        ));
+        try testing.expectEqual(c.UIA_TabControlTypeId, tab_type);
+
+        var control_walker: ?*c.IUIAutomationTreeWalker = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            automation,
+            "get_ControlViewWalker",
+            .{&control_walker},
+        ));
+        try testing.expect(control_walker != null);
+        defer _ = uiaCall(control_walker.?, "Release", .{});
+        var first_tab_item: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            control_walker.?,
+            "GetFirstChildElement",
+            .{ tab_element.?, &first_tab_item },
+        ));
+        try testing.expect(first_tab_item != null);
+        defer _ = uiaCall(first_tab_item.?, "Release", .{});
+        var second_tab_item: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            control_walker.?,
+            "GetNextSiblingElement",
+            .{ first_tab_item.?, &second_tab_item },
+        ));
+        try testing.expect(second_tab_item != null);
+        defer _ = uiaCall(second_tab_item.?, "Release", .{});
+        var no_third_item: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            control_walker.?,
+            "GetNextSiblingElement",
+            .{ second_tab_item.?, &no_third_item },
+        ));
+        try testing.expect(no_third_item == null);
+
+        for ([_]*c.IUIAutomationElement{
+            first_tab_item.?,
+            second_tab_item.?,
+        }) |item| {
+            var item_type: c.CONTROLTYPEID = 0;
+            try testing.expectEqual(c.S_OK, uiaCall(
+                item,
+                "get_CurrentControlType",
+                .{&item_type},
+            ));
+            try testing.expectEqual(c.UIA_TabItemControlTypeId, item_type);
+            var invoke: ?*c.IUnknown = null;
+            const invoke_hr = uiaCall(item, "GetCurrentPattern", .{
+                c.UIA_InvokePatternId,
+                &invoke,
+            });
+            try testing.expect(invoke_hr >= 0);
+            try testing.expect(invoke == null);
+        }
+
+        var first_name: c.BSTR = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            first_tab_item.?,
+            "get_CurrentName",
+            .{&first_name},
+        ));
+        defer c.SysFreeString(first_name);
+        try testing.expectEqualSlices(
+            u16,
+            std.unicode.utf8ToUtf16LeStringLiteral(first_accessible_name),
+            first_name[0..c.SysStringLen(first_name)],
+        );
+        var second_name: c.BSTR = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            second_tab_item.?,
+            "get_CurrentName",
+            .{&second_name},
+        ));
+        defer c.SysFreeString(second_name);
+        try testing.expectEqualSlices(
+            u16,
+            std.unicode.utf8ToUtf16LeStringLiteral(second_accessible_name),
+            second_name[0..c.SysStringLen(second_name)],
+        );
+
+        var selection_unknown: ?*c.IUnknown = null;
+        try testing.expectEqual(c.S_OK, uiaCall(tab_element.?, "GetCurrentPattern", .{
+            c.UIA_SelectionPatternId,
+            &selection_unknown,
+        }));
+        try testing.expect(selection_unknown != null);
+        const selection: *c.IUIAutomationSelectionPattern = @ptrCast(
+            @alignCast(selection_unknown.?),
+        );
+        defer _ = uiaCall(selection, "Release", .{});
+        var can_select_multiple: c.BOOL = 1;
+        var selection_required: c.BOOL = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selection,
+            "get_CurrentCanSelectMultiple",
+            .{&can_select_multiple},
+        ));
+        try testing.expectEqual(@as(c.BOOL, 0), can_select_multiple);
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selection,
+            "get_CurrentIsSelectionRequired",
+            .{&selection_required},
+        ));
+        try testing.expect(selection_required != 0);
+
+        var first_item_unknown: ?*c.IUnknown = null;
+        var second_item_unknown: ?*c.IUnknown = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            first_tab_item.?,
+            "GetCurrentPattern",
+            .{ c.UIA_SelectionItemPatternId, &first_item_unknown },
+        ));
+        try testing.expectEqual(c.S_OK, uiaCall(
+            second_tab_item.?,
+            "GetCurrentPattern",
+            .{ c.UIA_SelectionItemPatternId, &second_item_unknown },
+        ));
+        try testing.expect(first_item_unknown != null);
+        try testing.expect(second_item_unknown != null);
+        const first_selection_item: *c.IUIAutomationSelectionItemPattern =
+            @ptrCast(@alignCast(first_item_unknown.?));
+        defer _ = uiaCall(first_selection_item, "Release", .{});
+        const second_selection_item: *c.IUIAutomationSelectionItemPattern =
+            @ptrCast(@alignCast(second_item_unknown.?));
+        defer _ = uiaCall(second_selection_item, "Release", .{});
+
+        var first_selected: c.BOOL = 0;
+        var second_selected: c.BOOL = 1;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            first_selection_item,
+            "get_CurrentIsSelected",
+            .{&first_selected},
+        ));
+        try testing.expectEqual(c.S_OK, uiaCall(
+            second_selection_item,
+            "get_CurrentIsSelected",
+            .{&second_selected},
+        ));
+        try testing.expect(first_selected != 0);
+        try testing.expectEqual(@as(c.BOOL, 0), second_selected);
+
+        var selection_container: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            second_selection_item,
+            "get_CurrentSelectionContainer",
+            .{&selection_container},
+        ));
+        try testing.expect(selection_container != null);
+        defer _ = uiaCall(selection_container.?, "Release", .{});
+        var elements_equal: c.BOOL = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "CompareElements", .{
+            selection_container.?,
+            tab_element.?,
+            &elements_equal,
+        }));
+        try testing.expect(elements_equal != 0);
+
+        var selected_items: ?*c.IUIAutomationElementArray = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selection,
+            "GetCurrentSelection",
+            .{&selected_items},
+        ));
+        try testing.expect(selected_items != null);
+        var selected_length: c.INT = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selected_items.?,
+            "get_Length",
+            .{&selected_length},
+        ));
+        try testing.expectEqual(@as(c.INT, 1), selected_length);
+        var selected_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selected_items.?,
+            "GetElement",
+            .{ 0, &selected_element },
+        ));
+        try testing.expect(selected_element != null);
+        elements_equal = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "CompareElements", .{
+            selected_element.?,
+            first_tab_item.?,
+            &elements_equal,
+        }));
+        try testing.expect(elements_equal != 0);
+        _ = uiaCall(selected_element.?, "Release", .{});
+        _ = uiaCall(selected_items.?, "Release", .{});
+
+        try expectUiaControllerFor(
+            automation,
+            first_tab_item.?,
+            first_page_element.?,
+        );
+        try expectUiaControllerFor(
+            automation,
+            second_tab_item.?,
+            second_page_element.?,
+        );
+
+        var raw_walker: ?*c.IUIAutomationTreeWalker = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            automation,
+            "get_RawViewWalker",
+            .{&raw_walker},
+        ));
+        try testing.expect(raw_walker != null);
+        defer _ = uiaCall(raw_walker.?, "Release", .{});
+        try expectUiaRawParent(
+            automation,
+            raw_walker.?,
+            tab_element.?,
+            parent_element.?,
+        );
+        try expectUiaRawParent(
+            automation,
+            raw_walker.?,
+            first_page_element.?,
+            parent_element.?,
+        );
+        try expectUiaRawParent(
+            automation,
+            raw_walker.?,
+            second_page_element.?,
+            parent_element.?,
+        );
+        try expectUiaRawParent(
+            automation,
+            raw_walker.?,
+            first_tab_item.?,
+            tab_element.?,
+        );
+        try expectUiaRawParent(
+            automation,
+            raw_walker.?,
+            second_tab_item.?,
+            tab_element.?,
+        );
+        try expectUiaElementsEqual(
+            automation,
+            first_page_element.?,
+            first_tab_item.?,
+            false,
+        );
+        try expectUiaElementsEqual(
+            automation,
+            second_page_element.?,
+            second_tab_item.?,
+            false,
+        );
+
+        const foreground = Fixtures.ForegroundSnapshot.capture();
+        try testing.expectEqual(c.S_OK, uiaCall(second_selection_item, "Select", .{}));
+        try foreground.expectUnchanged();
+        try parent.expectNotForeground();
+        try testing.expectEqual(@as(c.LRESULT, 1), c.SendMessageW(
+            tab_control,
+            c.TCM_GETCURSEL,
+            0,
+            0,
+        ));
+        try testing.expectEqual(@as(usize, 1), selection_probe.selected_page);
+        try testing.expectEqual(@as(usize, 1), selection_probe.transitions);
+
+        first_selected = 1;
+        second_selected = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            first_selection_item,
+            "get_CurrentIsSelected",
+            .{&first_selected},
+        ));
+        try testing.expectEqual(c.S_OK, uiaCall(
+            second_selection_item,
+            "get_CurrentIsSelected",
+            .{&second_selected},
+        ));
+        try testing.expectEqual(@as(c.BOOL, 0), first_selected);
+        try testing.expect(second_selected != 0);
+
+        selected_items = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selection,
+            "GetCurrentSelection",
+            .{&selected_items},
+        ));
+        try testing.expect(selected_items != null);
+        selected_element = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            selected_items.?,
+            "GetElement",
+            .{ 0, &selected_element },
+        ));
+        try testing.expect(selected_element != null);
+        elements_equal = 0;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "CompareElements", .{
+            selected_element.?,
+            second_tab_item.?,
+            &elements_equal,
+        }));
+        try testing.expect(elements_equal != 0);
+        _ = uiaCall(selected_element.?, "Release", .{});
+        _ = uiaCall(selected_items.?, "Release", .{});
+
+        const repeat_foreground = Fixtures.ForegroundSnapshot.capture();
+        try testing.expectEqual(c.S_OK, uiaCall(second_selection_item, "Select", .{}));
+        try repeat_foreground.expectUnchanged();
+        try testing.expectEqual(@as(usize, 1), selection_probe.transitions);
+        _ = c.SendMessageW(tab_control, c.TCM_SETCURSEL, 1, 0);
+        try testing.expectEqual(@as(usize, 1), selection_probe.transitions);
+    }
+
+    // Clear every child annotation before native indices shift. The server
+    // registration owns exactly one page-provider reference and releases it
+    // independently of the local SAFEARRAY/VARIANT data already destroyed by
+    // setControllerFor.
+    const first_before_reorder_clear = first_provider.ref_count.load(.acquire);
+    const second_before_reorder_clear = second_provider.ref_count.load(.acquire);
+    accessibility.clearControllerFor(first_target);
+    accessibility.clearControllerFor(second_target);
+    try testing.expectEqual(
+        first_before_reorder_clear - 1,
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        second_before_reorder_clear - 1,
+        second_provider.ref_count.load(.acquire),
+    );
+    accessibility.clearTarget(first_target);
+    accessibility.clearTarget(second_target);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_DELETEALLITEMS,
+        0,
+        0,
+    ) != 0);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        0,
+        ptrLParam(&second_item),
+    ) >= 0);
+    try testing.expect(c.SendMessageW(
+        tab_control,
+        c.TCM_INSERTITEMW,
+        1,
+        ptrLParam(&first_item),
+    ) >= 0);
+    try testing.expect(selection_probe.tabs.move(&model_items[1], -1));
+    _ = c.SendMessageW(tab_control, c.TCM_SETCURSEL, 0, 0);
+    try testing.expectEqual(@as(usize, 0), selection_probe.tabs.activeIndex().?);
+    try testing.expectEqual(@as(usize, 1), selection_probe.transitions);
+
+    const reordered_first_name = "Tab 1 of 2: beta Ελληνικά";
+    const reordered_second_name = "Tab 2 of 2: alpha 日本語";
+    try accessibility.setNameTarget(
+        testing.allocator,
+        first_target,
+        reordered_first_name,
+    );
+    try accessibility.setNameTarget(
+        testing.allocator,
+        second_target,
+        reordered_second_name,
+    );
+    try testing.expectEqual(
+        controller_for_mode,
+        try accessibility.setControllerFor(
+            testing.allocator,
+            first_target,
+            second_provider.simpleProvider(),
+        ),
+    );
+    try testing.expectEqual(
+        controller_for_mode,
+        try accessibility.setControllerFor(
+            testing.allocator,
+            second_target,
+            first_provider.simpleProvider(),
+        ),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 2),
+        second_provider.ref_count.load(.acquire),
+    );
+
+    // A fresh client must observe the new index-to-page mapping, never a stale
+    // relation retained from the pre-reorder child identity.
+    {
+        var automation_client = try Fixtures.AutomationClient.init();
+        defer automation_client.deinit();
+        const automation = automation_client.interface;
+        var tab_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            tab_control,
+            &tab_element,
+        }));
+        try testing.expect(tab_element != null);
+        defer _ = uiaCall(tab_element.?, "Release", .{});
+        var first_page_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            first_page,
+            &first_page_element,
+        }));
+        try testing.expect(first_page_element != null);
+        defer _ = uiaCall(first_page_element.?, "Release", .{});
+        var second_page_element: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(automation, "ElementFromHandle", .{
+            second_page,
+            &second_page_element,
+        }));
+        try testing.expect(second_page_element != null);
+        defer _ = uiaCall(second_page_element.?, "Release", .{});
+        var walker: ?*c.IUIAutomationTreeWalker = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            automation,
+            "get_ControlViewWalker",
+            .{&walker},
+        ));
+        try testing.expect(walker != null);
+        defer _ = uiaCall(walker.?, "Release", .{});
+        var reordered_first_item: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            walker.?,
+            "GetFirstChildElement",
+            .{ tab_element.?, &reordered_first_item },
+        ));
+        try testing.expect(reordered_first_item != null);
+        defer _ = uiaCall(reordered_first_item.?, "Release", .{});
+        var reordered_second_item: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            walker.?,
+            "GetNextSiblingElement",
+            .{ reordered_first_item.?, &reordered_second_item },
+        ));
+        try testing.expect(reordered_second_item != null);
+        defer _ = uiaCall(reordered_second_item.?, "Release", .{});
+
+        var first_name: c.BSTR = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            reordered_first_item.?,
+            "get_CurrentName",
+            .{&first_name},
+        ));
+        defer c.SysFreeString(first_name);
+        try testing.expectEqualSlices(
+            u16,
+            std.unicode.utf8ToUtf16LeStringLiteral(reordered_first_name),
+            first_name[0..c.SysStringLen(first_name)],
+        );
+        var second_name: c.BSTR = null;
+        try testing.expectEqual(c.S_OK, uiaCall(
+            reordered_second_item.?,
+            "get_CurrentName",
+            .{&second_name},
+        ));
+        defer c.SysFreeString(second_name);
+        try testing.expectEqualSlices(
+            u16,
+            std.unicode.utf8ToUtf16LeStringLiteral(reordered_second_name),
+            second_name[0..c.SysStringLen(second_name)],
+        );
+
+        try expectUiaControllerFor(
+            automation,
+            reordered_first_item.?,
+            second_page_element.?,
+        );
+        try expectUiaControllerFor(
+            automation,
+            reordered_second_item.?,
+            first_page_element.?,
+        );
+        try parent.expectNotForeground();
+    }
+
+    const first_before_clear = first_provider.ref_count.load(.acquire);
+    const second_before_clear = second_provider.ref_count.load(.acquire);
+    accessibility.clearControllerFor(first_target);
+    accessibility.clearControllerFor(second_target);
+    try testing.expectEqual(
+        first_before_clear - 1,
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        second_before_clear - 1,
+        second_provider.ref_count.load(.acquire),
+    );
+    accessibility.clearTarget(first_target);
+    accessibility.clearTarget(second_target);
+    try testing.expectEqual(
+        c.S_OK,
+        c.UiaDisconnectProvider(first_provider.simpleProvider()),
+    );
+    try testing.expectEqual(
+        c.S_OK,
+        c.UiaDisconnectProvider(second_provider.simpleProvider()),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        first_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 1),
+        second_provider.ref_count.load(.acquire),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        NativeTabTestPageProvider.release(first_provider.simpleProvider()),
+    );
+    try testing.expectEqual(
+        @as(c.ULONG, 0),
+        NativeTabTestPageProvider.release(second_provider.simpleProvider()),
+    );
+    providers_cleaned = true;
+    try parent.expectNotForeground();
 }
 
 test "Win32 title editor commit re-resolves exact live surface and tab" {
