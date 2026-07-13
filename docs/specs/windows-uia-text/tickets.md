@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-12) -->
 # Tickets: Windows UI Automation Text Providers
 
 ## WUIA-1: Owned UTF-16 terminal snapshot
@@ -71,35 +71,73 @@ repository suites pass without creating or activating a window.
 
 ## WUIA-3: Provider identity, discovery, and lifetime
 
-- [ ] Add the provider's Simple/Text/Text2 interfaces with canonical identity,
+- [x] Add the provider's Simple/Text/Text2 interfaces with canonical identity,
   atomic refcounting, pattern/property dispatch, and host-provider lookup.
-- [ ] Add lazy generation-stamped snapshot caching and detached-owner handling.
-- [ ] Integrate exact `UiaRootObjectId` handling in renderer `WM_GETOBJECT` while
+- [x] Add lazy generation-stamped snapshot caching and detached-owner handling.
+- [x] Integrate exact `UiaRootObjectId` handling in renderer `WM_GETOBJECT` while
   preserving every default/MSAA object-id path.
-- [ ] Detach/disconnect before Surface/HWND teardown and promote the renderer's
+- [x] Detach/disconnect before Surface/HWND teardown and promote the renderer's
   accessible control role only after Text is available.
-- [ ] Cover partial initialization, repeated detach, retained providers/ranges,
+- [x] Cover partial initialization, repeated detach, retained providers/ranges,
   and HWND destruction without callbacks into freed Zig ownership.
-- [ ] Pass hidden offscreen nonactivating native tests and commit.
+- [x] Pass hidden offscreen nonactivating native tests and commit.
+
+Implemented on 2026-07-12. Each renderer HWND owns one canonical
+`IRawElementProviderSimple`/Text/Text2 COM identity with atomic external
+ownership, host-provider lookup, live properties, tab-aware names, and a
+bounded generation cache. `WM_GETOBJECT` handles only `UiaRootObjectId`; a
+real hidden `IUIAutomation::ElementFromHandle` client consumes that path while
+all MSAA/default IDs remain untouched. Surface teardown first makes callbacks
+unavailable, removes the HWND provider map, disconnects UIA, and releases the
+owner reference before TSF, core, or HWND storage can disappear. Tests cover
+allocation rollback, repeated detach, retained ranges, stale generations,
+live geometry, and discovery without showing or activating a window.
 
 ## WUIA-4: Terminal integration and truthful ranges
 
-- [ ] Add the synchronized copied terminal-document seam and explicit
+- [x] Add the synchronized copied terminal-document seam and explicit
   accessibility generation without adding full-history work to render/input.
-- [ ] Return truthful document, visible, selection, caret, point, child, and
+- [x] Return truthful document, visible, selection, caret, point, child, and
   annotation results through Text/Text2.
-- [ ] Validate selection and viewport actions against current terminal state.
-- [ ] Handle alternate screen, resize/reflow, scrollback pruning, hidden,
+- [x] Validate selection and viewport actions against current terminal state.
+- [x] Handle alternate screen, resize/reflow, scrollback pruning, hidden,
   minimized, focused, and scrolled-history cases.
-- [ ] Add cached-query and renderer-wakeup latency regressions.
-- [ ] Pass focused integration and broad Win32 tests and commit.
+- [x] Add cached-query and renderer-wakeup latency regressions.
+- [x] Pass focused integration and broad Win32 tests and commit.
+
+Implemented on 2026-07-12. Core owns a monotonic accessibility generation
+whose no-client path is one atomic increment per relevant terminal, selection,
+viewport, config, or geometry mutation. On a cache miss, capture samples scalar
+state atomically and copies at most one independently owned page per demand-lock
+section. Text/grapheme walking and UTF indexing run unlocked, compressed history
+stays compressed, mutations abort the attempt, and only one provider retry is
+allowed. The completed DTO retains no page, pin, style, image, or Zig owner
+pointer.
+
+Text/Text2 now reports the active screen and scrollback, hard-break-aware caret
+and selection ranges, physical visible rows, blank-row point provenance,
+single selection, live focus/offscreen state, and current physical screen
+geometry. Range actions map back to copied screen points, revalidate generation
+under the renderer demand lock, and never activate or focus native UI. Cached
+queries avoid rebuilding; a compressed 4,096-line page-clone plus UTF-16
+regression must complete under 100 ms using the faster of two runs, and the
+existing end-to-end renderer wakeup gate remains in the suite.
 
 ## WUIA-5: Regression and parity completion
 
-- [ ] Audit every provider/range method, success criterion, non-goal, COM
+- [x] Audit every provider/range method, success criterion, non-goal, COM
   ownership edge, latency boundary, and native test non-interference rule.
-- [ ] Run targeted UIA/Win32 tests, native and compatibility builds, formatting,
+- [x] Run targeted UIA/Win32 tests, native and compatibility builds, formatting,
   diff/process audits, and the complete test suite.
-- [ ] Mark specs verified and check only the UI Automation Text/Text2 parity
+- [x] Mark specs verified and check only the UI Automation Text/Text2 parity
   item; leave event/live-output and manual certification items unchecked.
-- [ ] Commit locally; do not push.
+- [x] Commit locally; do not push.
+
+Completed on 2026-07-12. Focused UIA, hidden native discovery, broad Win32
+Surface and Tab, and fixture-teardown regressions pass, as do `zig build`,
+`zig build -Dapp-runtime=none`, `zig build test -Dapp-runtime=none`, and the
+complete native `zig build test --summary all` suite (50/50 build steps, 3,165
+tests passed, 55 skipped). Zig formatting, diff, status, and process audits are
+clean. Native fixtures use only hidden/offscreen, no-activate windows and do
+not activate the foreground window, inject input, move the cursor, or launch
+the application. No test Ghostty process remains.

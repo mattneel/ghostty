@@ -1978,6 +1978,7 @@ fn initReferenceOnlyTestSurface(alloc: std.mem.Allocator) !*Surface {
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
+    surface.uia_text_provider = null;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
     surface.title_state = .init(alloc);
@@ -2068,6 +2069,7 @@ test "Win32 surface host preserves renderer identity and child layout" {
     surface.child_exited_overlay = .{};
     surface.progress_enabled = true;
     surface.core_initialized = false;
+    surface.uia_text_provider = null;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
     const host = c.CreateWindowExW(
@@ -2287,6 +2289,7 @@ test "Win32 surface status actions are exact and coordinate native chrome" {
     surface.child_exited_overlay = .{};
     surface.progress_enabled = true;
     surface.core_initialized = false;
+    surface.uia_text_provider = null;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
 
@@ -2657,6 +2660,7 @@ test "Win32 split overlay is layered and input transparent" {
     ) orelse return error.CreateTestBaseChildFailed;
 
     var surface: Surface = undefined;
+    surface.uia_text_provider = null;
     const overlay = c.CreateWindowExW(
         c.WS_EX_LAYERED | c.WS_EX_TRANSPARENT | c.WS_EX_NOACTIVATE,
         overlay_class,

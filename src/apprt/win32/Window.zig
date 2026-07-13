@@ -1873,6 +1873,7 @@ test "Win32 title editor commit re-resolves exact live surface and tab" {
     surface.ref_count = 1;
     surface.ui_thread_id = c.GetCurrentThreadId();
     surface.core_initialized = false;
+    surface.uia_text_provider = null;
     surface.closing = false;
     surface.inactive_overlay_visible = false;
     surface.title_state = .init(alloc);

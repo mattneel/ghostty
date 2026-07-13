@@ -148,8 +148,9 @@ transparency work a stable native hierarchy to extend.
 
 
 The Win32 runtime now has per-Surface TSF composition, preedit, candidate
-geometry, and selection-based reconversion. UI Automation text providers and
-manual assistive-technology/IME certification remain outstanding.
+geometry, selection-based reconversion, and terminal UI Automation Text/Text2
+providers. UI Automation events and manual assistive-technology/IME
+certification remain outstanding.
 
 
 
@@ -159,7 +160,7 @@ Required:
 
 - [x] TSF text-store integration for IMEs, marked text, candidate positioning and reconversion.
 
-- [ ] UI Automation `Text`/`Text2` providers.
+- [x] UI Automation `Text`/`Text2` providers.
 
 - [ ] Caret, selection, visible-range and live-output events.
 
