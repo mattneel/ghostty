@@ -89,10 +89,10 @@ graph TD
 | Page provider | One fragment root per `Tab.hwnd` | The page is the actual custom-control/teardown boundary | Inactive page providers remain discoverable but offscreen |
 | Split hierarchy | Nested `Group` nodes with left/top subtree, divider, right/bottom subtree | Preserves topology and deterministic visual order | Adds raw/control-view nodes beyond a flat pane list |
 | Pane integration | Pane fragment is an HWND repositioning placeholder for `Surface.host_hwnd` | Avoids duplicate host/renderer elements and preserves native controls/Text2 | Requires exact HwndOverride and host-provider behavior |
-| Pane action | Fragment `SetFocus` calls exact-pane `Window.selectSurface` | Reuses selection, active-pane bookkeeping, and focus guards | Background owners change logical selection without native focus |
+| Pane action | Fragment `SetFocus` advertises `ProviderOwnsSetFocus` and calls exact-pane `Window.selectSurface` through a stable-ID adapter | Reuses selection, active-pane bookkeeping, and focus guards without UIAutomationCore focusing the owner first | Background owners change logical selection without native focus |
 | Divider semantics | `Thumb` with required `Transform.Move`; no RangeValue, Invoke, Resize, or Rotate | Matches Microsoft's Thumb/control-pattern mapping and the visible draggable control | Some clients expose Transform less prominently than RangeValue |
 | Move coordinates | Treat `Move(x,y)` as the requested divider top-left in physical screen pixels; use only the divider's movement axis | Matches Transform coordinates and the existing pixel layout | Callers must query current bounds to make relative moves |
-| Split ratio | Reuse current mouse-drag clamp and `resizeInPlace` path | UIA and pointer operations cannot disagree | Windows' current 0–100% clamp differs from macOS' accessibility-only increments |
+| Split ratio | Reuse current mouse-drag clamp and `resizeInPlace` path; geometry-only resize/equalize preserve structure generation | UIA and pointer operations cannot disagree or invalidate stable divider identity for a bounds-only change | Windows' current 0–100% clamp differs from macOS' accessibility-only increments |
 | Zoom | Navigation exposes only the visible pane and no divider; other live panes remain retained/offscreen for stable identity | Truthful visible tree without losing durable pane IDs | Structure changes on zoom/restore |
 | Events | Publish/diff immutable snapshots, then raise exact structure/property signals with self-retention | Reentrant clients immediately query coherent state | More bookkeeping than coarse `NotifyWinEvent` reorder signals |
 | Threading | STA-owned providers with `ServerSideProvider | UseComThreading`; all callbacks assert/re-enter the creating UI thread | Matches the existing provider and documented COM apartment routing | No provider call may retain an unprotected live owner across a UIA call |
@@ -107,8 +107,10 @@ graph TD
   detach, then rebuilt only after both item and page providers are stable.
 - A snapshot contains scalar IDs, copied strings, rectangles, and HWND values;
   it owns no `Tab`, `Window`, `Surface`, split-tree, or layout pointer.
-- Provider actions pass IDs to detachable callbacks. The callback re-resolves
-  current live state and validates topology generation before mutation.
+- Provider actions pass only scalar IDs to detachable callbacks. Pane actions
+  pass pane ID; divider actions pass divider ID, generation, handle index, and
+  structural orientation. The production adapter re-resolves every field from
+  current live state before mutation.
 - Page root, child, HwndOverride, and pattern interfaces share canonical COM
   identity within their owning object and obey one-reference-per-output rules.
 - Every provider entry point initializes output parameters deterministically,
@@ -132,7 +134,7 @@ ChromeSnapshot
   alloc:                Allocator
   provider_id:          u64
   revision:             u64       // every published metadata/geometry change
-  structure_generation: u64       // topology/zoom membership boundary
+  structure_generation: u64       // topology/zoom boundary, never geometry-only
   root:                 Root
   nodes:                []Node     // immutable, visual depth-first order
   children:             []u32      // immutable child-index ranges
@@ -218,7 +220,13 @@ renderer and its native siblings remain children of the host provider.
 `Navigate`, `ElementProviderFromPoint`, `GetFocus`, `GetRuntimeId`, bounds,
 properties, and pattern lookup resolve only the current immutable snapshot.
 Each returned child is a ref-counted ID wrapper; it never owns a live Zig model
-pointer. Detach clears callbacks/current state before disconnecting the root.
+pointer. Pane SetFocus and divider Transform.Move copy only scalar action keys,
+drop the snapshot, self-retain across the external callback, and revalidate
+identity afterward. The fragment root advertises `ProviderOwnsSetFocus` so UIA
+does not activate a hidden/background owner before logical pane selection.
+Divider Orientation describes the visible bar, perpendicular to the structural
+split orientation. Detach clears callbacks/current state before disconnecting
+the root.
 
 ### `Accessibility.zig`
 
@@ -249,10 +257,14 @@ screen top-left coordinate to the existing centered drag coordinate, calls
 `resizeInPlace`, completes layout, and publishes geometry.
 
 `Window` supplies detachable callbacks for exact pane selection and current
-focus eligibility. It targets actual tab-item children for annotations/events,
-rebuilds `ControllerFor` relationships after item operations, and reconciles a
-UIA-driven native tab selection with the same `activateChange` path used by
-mouse/keyboard selection.
+focus eligibility. Its WUIAC-6 adapter re-resolves stable pane/divider IDs and
+validates the complete divider scalar key before calling `Tab.moveDividerExact`.
+After pane-ID resolution, an already-selected `Window.selectSurface` no-op is
+success rather than element-unavailable; absence is decided by resolution.
+It targets actual tab-item children for annotations/events, rebuilds
+`ControllerFor` relationships after item operations, and reconciles a UIA-driven
+native tab selection with the same `activateChange` path used by mouse/keyboard
+selection.
 
 ## Native Tab Selection Contract
 

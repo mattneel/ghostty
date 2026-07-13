@@ -224,12 +224,12 @@ deterministic error/output ownership. Do not implement actions or events yet.
 
 ---
 
-## WUIAC-5: Add Exact Pane Focus and Divider Transform Actions
+## WUIAC-5: Add Exact Pane Focus and Divider Transform Actions ✅
 
 **Specs**: `core-flows.md` Flows 3 and 4; `tech-plan.md` §Design Decisions,
-§`Tab.zig` and `Window.zig`
+§`UiaChromeProvider.zig`, §`Tab.zig` and `Window.zig`
 **Files**: `src/apprt/win32/UiaChromeProvider.zig`,
-`src/apprt/win32/Tab.zig`, `src/apprt/win32/Window.zig`
+`src/apprt/win32/Tab.zig`
 **Touch list**: detachable action callbacks, Pane SetFocus, Thumb Transform,
 specific-divider ratio seam, validation/reentrancy tests
 **Dependencies**: WUIAC-4
@@ -239,36 +239,42 @@ specific-divider ratio seam, validation/reentrancy tests
 **Description**:
 
 Expose only standards-correct visible actions: Pane Fragment.SetFocus and
-divider Thumb/Transform.Move. Route Pane focus to `Window.selectSurface` and
+divider Thumb/Transform.Move. Add the detachable scalar action boundary that
+WUIAC-6 will wire through stable production IDs to `Window.selectSurface`, and
 factor the current mouse-drag math into an exact-generation/exact-handle divider
-operation. Do not add Pane SelectionItem, divider RangeValue, TabItem Invoke, or
-invisible command buttons.
+operation. Do not add Pane SelectionItem, divider RangeValue, TabItem Invoke,
+or invisible command buttons.
 
 **Implementation Steps**:
 
-1. Add detachable callbacks accepting only pane ID or divider generation/ID and
-   re-resolve live state at the call boundary.
-2. Make Pane SetFocus select the exact Surface; let existing focus eligibility
-   prevent background/minimized/hidden native focus.
+1. Add detachable callbacks accepting only pane ID or the complete scalar
+   divider key: generation, divider ID, handle index, and structural orientation.
+2. Make Pane SetFocus call the exact pane-ID callback, advertise
+   `ProviderOwnsSetFocus`, and leave native focus eligibility to the production
+   adapter added in WUIAC-6.
 3. Implement ITransformProvider only for divider nodes: CanMove true,
    CanResize/CanRotate false.
 4. Interpret Move as physical screen top-left, validate finite coordinates,
    convert to the correct axis/client coordinate, share centered drag/clamp
-   math, validate structure generation/handle, and commit layout.
+   math, carry the complete scalar key through the provider, validate live
+   visibility/generation/handle/orientation at the Tab seam, preserve generation
+   for geometry-only replacements, and commit layout. WUIAC-6 resolves the
+   stable divider ID.
 5. Self-retain and revalidate after any external callback/reentrant action.
 
 **Acceptance Criteria**:
 
-- [ ] Pane SetFocus calls only the exact live pane callback once.
-- [ ] Stale/removed pane and divider actions return element unavailable and call
+- [x] Pane SetFocus calls only the exact live pane callback once.
+- [x] Stale/removed pane and divider actions return element unavailable and call
   no owner callback.
-- [ ] Background/hidden/minimized focus tests perform logical selection without
-  foreground activation.
-- [ ] Divider Move changes only its nested split, shares mouse clamp/layout, and
+- [x] Offscreen Pane SetFocus invokes the logical-selection callback without
+  foreground activation; WUIAC-6 owns the live Window selection and focus-guard
+  integration proof.
+- [x] Divider Move changes only its nested split, shares mouse clamp/layout, and
   rejects NaN/infinity/old generations.
-- [ ] Divider exposes Transform and no RangeValue/Invoke; Resize/Rotate cannot
+- [x] Divider exposes Transform and no RangeValue/Invoke; Resize/Rotate cannot
   be performed.
-- [ ] Reentrant removal/detach during action cannot use freed owner state.
+- [x] Reentrant removal/detach during action cannot use freed owner state.
 
 **Verification**:
 
@@ -287,17 +293,18 @@ Overview, §`Accessibility.zig`, §`Tab.zig` and `Window.zig`
 **Files**: `src/apprt/win32/Accessibility.zig`,
 `src/apprt/win32/UiaChromeProvider.zig`, `src/apprt/win32/Surface.zig`,
 `src/apprt/win32/Tab.zig`, `src/apprt/win32/Window.zig`
-**Touch list**: stable production IDs, provider ownership, WM_GETOBJECT,
-snapshot publication, relation arrays, reorder/teardown ordering
+**Touch list**: stable production IDs, action adapters, provider ownership,
+WM_GETOBJECT, snapshot publication, relation arrays, reorder/teardown ordering
 **Dependencies**: WUIAC-2, WUIAC-5
 **Effort**: Medium
 **Parallel group**: —
 
 **Description**:
 
-Wire one provider into every Tab lifecycle, construct snapshots from the live
-authoritative tree/layout only after native layout commits, and connect each
-native TabItem to its page with `ControllerFor`. Consume the proven capability
+Wire one provider and its action callbacks into every Tab lifecycle, construct
+snapshots from the live authoritative tree/layout only after native layout
+commits, and connect each native TabItem to its page with `ControllerFor`.
+Consume the proven capability
 selection: direct annotation when accepted, the cached `IAccPropServer`
 fallback after `E_INVALIDARG`, or an honest sibling Pane if both documented
 paths reject the property. Preserve the native annotation/provider ownership
@@ -307,16 +314,22 @@ contract when enabling the relation in production.
 
 1. Assign process-monotonic pane/provider/node IDs; never expose a pointer as a
    runtime ID or action key.
-2. Create the page provider after the page/tree is initialized; route
+2. Build action adapters that re-resolve the current stable pane/divider ID.
+   A divider adapter must validate divider ID, generation, handle index, and
+   orientation before calling `Tab.moveDividerExact`; pane focus routes through
+   `Window.selectSurface` and its existing native-focus guards. An already
+   selected, successfully resolved pane is an idempotent success even when
+   `selectSurface` reports that no state changed.
+3. Create the page provider after the page/tree is initialized; route
    WM_GETOBJECT; detach/release before tree/HWND destruction and on NCDESTROY.
-3. Build snapshot source from recursive tree plus committed `SplitLayout`,
+4. Build snapshot source from recursive tree plus committed `SplitLayout`,
    copied titles, exact host HWNDs, physical screen origin, focus, visibility,
    and zoom.
-4. Consume `setControllerFor(Target, page_simple)`, whose one-time direct probe
+5. Consume `setControllerFor(Target, page_simple)`, whose one-time direct probe
    selects direct, server, or unsupported relation handling for the runtime.
-5. Extend the hidden relation proof through production publication, local-array
+6. Extend the hidden relation proof through production publication, local-array
    destruction, reorder/reapply, clear/detach, and zero retained refs.
-6. Clear all child relations before delete/reindex/provider detach, then reapply
+7. Clear all child relations before delete/reindex/provider detach, then reapply
    only after native items and page providers stabilize.
 
 **Acceptance Criteria**:
@@ -329,6 +342,8 @@ contract when enabling the relation in production.
 - [ ] Raw parent remains the owner Window sibling, never the TabItem.
 - [ ] Snapshot ordering/geometry/name/focus/zoom match committed production
   state and each renderer Text provider appears exactly once.
+- [ ] Production action adapters reject stale pane/divider IDs and validate the
+  divider's full scalar key before mutation.
 - [ ] Unexpected HWND destruction and ordinary teardown are idempotent and leak
   no provider/Surface/annotation references.
 

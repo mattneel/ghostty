@@ -48,6 +48,12 @@ const iid_raw_element_provider_advise_events: c.GUID = .{
     .Data3 = 0x4427,
     .Data4 = .{ 0x92, 0x92, 0x47, 0x3c, 0x7b, 0xf9, 0x32, 0x58 },
 };
+const iid_transform_provider: c.GUID = .{
+    .Data1 = 0x6829ddc4,
+    .Data2 = 0x4f91,
+    .Data3 = 0x4ffa,
+    .Data4 = .{ 0xb8, 0x6f, 0xbd, 0x3e, 0x29, 0x87, 0xcb, 0x4c },
+};
 
 const control_type_property_id: c.PROPERTYID = 30003;
 const name_property_id: c.PROPERTYID = 30005;
@@ -69,6 +75,8 @@ const thumb_control_type_id: c.LONG = 50027;
 const pane_control_type_id: c.LONG = 50033;
 
 const uia_e_element_not_available: c.HRESULT = @bitCast(@as(u32, c.UIA_E_ELEMENTNOTAVAILABLE));
+const uia_e_element_not_enabled: c.HRESULT = @bitCast(@as(u32, c.UIA_E_ELEMENTNOTENABLED));
+const uia_e_invalid_operation: c.HRESULT = @bitCast(@as(u32, c.UIA_E_INVALIDOPERATION));
 const uia_e_not_supported: c.HRESULT = @bitCast(@as(u32, c.UIA_E_NOTSUPPORTED));
 const rpc_e_wrong_thread: c.HRESULT = @bitCast(@as(u32, 0x8001010e));
 
@@ -79,6 +87,31 @@ const divider_class_name = std.unicode.utf8ToUtf16LeStringLiteral("GhosttySplitD
 const provider_description = std.unicode.utf8ToUtf16LeStringLiteral(
     "Ghostty Win32 UI Automation tab-page fragment provider",
 );
+
+/// Pointer-free identity for one exact live split divider. The orientation is
+/// structural: horizontal means a left/right split (and therefore a vertical
+/// visual divider bar), while vertical means a top/bottom split.
+pub const DividerActionKey = struct {
+    generation: u64,
+    divider_id: u64,
+    handle_index: u32,
+    structural_orientation: Model.Orientation,
+
+    fn eql(self: DividerActionKey, other: DividerActionKey) bool {
+        return self.generation == other.generation and
+            self.divider_id == other.divider_id and
+            self.handle_index == other.handle_index and
+            self.structural_orientation == other.structural_orientation;
+    }
+};
+
+/// Detachable owner callbacks. Only copied scalar identities cross this seam;
+/// provider code never retains a live Tab, Window, Surface, tree, or layout.
+pub const ActionCallbacks = struct {
+    userdata: ?*anyopaque,
+    focus_pane: *const fn (?*anyopaque, u64) c.HRESULT,
+    move_divider: *const fn (?*anyopaque, DividerActionKey, f64, f64) c.HRESULT,
+};
 
 simple: c.IRawElementProviderSimple = .{ .lpVtbl = @constCast(&root_simple_vtable) },
 fragment: c.IRawElementProviderFragment = .{ .lpVtbl = @constCast(&root_fragment_vtable) },
@@ -97,9 +130,14 @@ ui_thread_id: c.DWORD,
 hwnd: c.HWND,
 provider_id: u64,
 current: ?*Model.Shared,
+action_callbacks: ?ActionCallbacks,
 detached: bool = false,
 
-pub fn create(alloc: Allocator, initial: *Model.Shared) Allocator.Error!*UiaChromeProvider {
+pub fn create(
+    alloc: Allocator,
+    initial: *Model.Shared,
+    action_callbacks: ActionCallbacks,
+) Allocator.Error!*UiaChromeProvider {
     const self = try alloc.create(UiaChromeProvider);
     initial.addRef();
     self.* = .{
@@ -108,6 +146,7 @@ pub fn create(alloc: Allocator, initial: *Model.Shared) Allocator.Error!*UiaChro
         .hwnd = hwndFromInt(initial.value.root.hwnd),
         .provider_id = initial.value.provider_id,
         .current = initial,
+        .action_callbacks = action_callbacks,
     };
     return self;
 }
@@ -180,6 +219,7 @@ pub fn detach(self: *UiaChromeProvider) void {
     std.debug.assert(self.isUiThread());
     if (self.detached) return;
     self.detached = true;
+    self.action_callbacks = null;
     const hwnd = self.hwnd;
     self.hwnd = null;
     const previous = self.current;
@@ -231,6 +271,7 @@ fn providerRelease(self: *UiaChromeProvider) c.ULONG {
 const ChromeElement = struct {
     simple: c.IRawElementProviderSimple = .{ .lpVtbl = @constCast(&element_simple_vtable) },
     fragment: c.IRawElementProviderFragment = .{ .lpVtbl = @constCast(&element_fragment_vtable) },
+    transform: c.ITransformProvider = .{ .lpVtbl = @constCast(&element_transform_vtable) },
     ref_count: std.atomic.Value(c.ULONG) = .init(1),
     alloc: Allocator,
     owner: *UiaChromeProvider,
@@ -327,6 +368,10 @@ fn elementQueryInterface(
         output[0] = &this.simple;
     } else if (guidEqual(riid, &iid_raw_element_provider_fragment)) {
         output[0] = &this.fragment;
+    } else if (guidEqual(riid, &iid_transform_provider) and
+        this.key.kind == .divider)
+    {
+        output[0] = &this.transform;
     } else {
         return c.E_NOINTERFACE;
     }
@@ -446,10 +491,27 @@ fn elementFragmentRelease(this: [*c]c.IRawElementProviderFragment) callconv(.c) 
     return fromElementFragment(this).release();
 }
 
+fn elementTransformQueryInterface(
+    this: [*c]c.ITransformProvider,
+    riid: [*c]const c.GUID,
+    output: [*c]?*anyopaque,
+) callconv(.c) c.HRESULT {
+    return elementQueryInterface(fromElementTransform(this), riid, output);
+}
+
+fn elementTransformAddRef(this: [*c]c.ITransformProvider) callconv(.c) c.ULONG {
+    return fromElementTransform(this).addRef();
+}
+
+fn elementTransformRelease(this: [*c]c.ITransformProvider) callconv(.c) c.ULONG {
+    return fromElementTransform(this).release();
+}
+
 fn getProviderOptions(output: [*c]c.ProviderOptions) c.HRESULT {
     if (output == null) return c.E_POINTER;
     output[0] = c.ProviderOptions_ServerSideProvider |
-        c.ProviderOptions_UseComThreading;
+        c.ProviderOptions_UseComThreading |
+        c.ProviderOptions_ProviderOwnsSetFocus;
     return c.S_OK;
 }
 
@@ -483,7 +545,7 @@ fn rootSimpleGetPatternProvider(
 
 fn elementSimpleGetPatternProvider(
     this: [*c]c.IRawElementProviderSimple,
-    _: c.PATTERNID,
+    pattern_id: c.PATTERNID,
     output: [*c]?*c.IUnknown,
 ) callconv(.c) c.HRESULT {
     if (output == null) return c.E_POINTER;
@@ -492,7 +554,13 @@ fn elementSimpleGetPatternProvider(
     var index: u32 = 0;
     const hr = fromElementSimple(this).acquireResolved(&shared, &index);
     if (hr < 0) return hr;
-    shared.?.release();
+    defer shared.?.release();
+    if (pattern_id == c.UIA_TransformPatternId and
+        shared.?.value.nodes[index].kind == .divider)
+    {
+        output[0] = @ptrCast(&fromElementSimple(this).transform);
+        _ = fromElementSimple(this).addRef();
+    }
     return c.S_OK;
 }
 
@@ -573,9 +641,11 @@ fn elementSimpleGetPropertyValue(
         is_content_element_property_id => setBoolResult(output, node.isContent()),
         is_offscreen_property_id => setBoolResult(output, node.offscreen),
         orientation_property_id => switch (node.kind) {
-            .pane => c.S_OK,
-            .split_group => setI4(output, orientationValue(node.target.split_group.orientation)),
-            .divider => setI4(output, orientationValue(node.target.divider.orientation)),
+            .pane, .split_group => c.S_OK,
+            .divider => setI4(
+                output,
+                dividerVisualOrientationValue(node.target.divider.orientation),
+            ),
         },
         provider_description_property_id => setBstr(output, provider_description),
         else => c.S_OK,
@@ -756,8 +826,191 @@ fn elementFragmentSetFocus(this: [*c]c.IRawElementProviderFragment) callconv(.c)
     var index: u32 = 0;
     const hr = self.acquireResolved(&shared, &index);
     if (hr < 0) return hr;
-    shared.?.release();
-    return uia_e_not_supported;
+    const pane_id = pane_id: {
+        const node = &shared.?.value.nodes[index];
+        if (node.kind != .pane) {
+            shared.?.release();
+            return uia_e_not_supported;
+        }
+        if (!node.enabled) {
+            shared.?.release();
+            return uia_e_element_not_enabled;
+        }
+        break :pane_id node.target.pane.pane_id;
+    };
+    const callbacks = self.owner.action_callbacks orelse {
+        shared.?.release();
+        return uia_e_element_not_available;
+    };
+
+    // A reentrant owner callback may publish, remove this pane, detach the
+    // provider, and release the client's last external reference. Retain this
+    // exact COM object while holding no snapshot or live-model pointer.
+    _ = self.addRef();
+    defer _ = self.release();
+    {
+        const previous = shared.?;
+        shared = null;
+        previous.release();
+    }
+    const callback_hr = callbacks.focus_pane(callbacks.userdata, pane_id);
+
+    var current: ?*Model.Shared = null;
+    var current_index: u32 = 0;
+    const current_hr = self.acquireResolved(&current, &current_index);
+    if (current_hr < 0) return current_hr;
+    defer current.?.release();
+    const current_node = &current.?.value.nodes[current_index];
+    if (current_node.kind != .pane or
+        current_node.target.pane.pane_id != pane_id)
+    {
+        return uia_e_element_not_available;
+    }
+    return callback_hr;
+}
+
+fn dividerActionKey(node: *const Model.Node) ?DividerActionKey {
+    if (node.kind != .divider) return null;
+    return .{
+        .generation = node.target.divider.generation,
+        .divider_id = node.id,
+        .handle_index = node.target.divider.handle_index,
+        .structural_orientation = node.target.divider.orientation,
+    };
+}
+
+fn elementTransformMove(
+    this: [*c]c.ITransformProvider,
+    x: f64,
+    y: f64,
+) callconv(.c) c.HRESULT {
+    const self = fromElementTransform(this);
+    var shared: ?*Model.Shared = null;
+    var index: u32 = 0;
+    const hr = self.acquireResolved(&shared, &index);
+    if (hr < 0) return hr;
+    const key = key: {
+        const node = &shared.?.value.nodes[index];
+        const value = dividerActionKey(node) orelse {
+            shared.?.release();
+            return uia_e_not_supported;
+        };
+        if (!node.enabled) {
+            shared.?.release();
+            return uia_e_element_not_enabled;
+        }
+        if (node.offscreen) {
+            shared.?.release();
+            return uia_e_element_not_available;
+        }
+        break :key value;
+    };
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) {
+        shared.?.release();
+        return c.E_INVALIDARG;
+    }
+    const callbacks = self.owner.action_callbacks orelse {
+        shared.?.release();
+        return uia_e_element_not_available;
+    };
+
+    _ = self.addRef();
+    defer _ = self.release();
+    {
+        const previous = shared.?;
+        shared = null;
+        previous.release();
+    }
+    const callback_hr = callbacks.move_divider(callbacks.userdata, key, x, y);
+
+    var current: ?*Model.Shared = null;
+    var current_index: u32 = 0;
+    const current_hr = self.acquireResolved(&current, &current_index);
+    if (current_hr < 0) return current_hr;
+    defer current.?.release();
+    const current_key = dividerActionKey(&current.?.value.nodes[current_index]) orelse
+        return uia_e_element_not_available;
+    if (!current_key.eql(key)) return uia_e_element_not_available;
+    return callback_hr;
+}
+
+fn validateCurrentDivider(self: *ChromeElement) c.HRESULT {
+    var shared: ?*Model.Shared = null;
+    var index: u32 = 0;
+    const hr = self.acquireResolved(&shared, &index);
+    if (hr < 0) return hr;
+    defer shared.?.release();
+    const node = &shared.?.value.nodes[index];
+    if (node.kind != .divider) return uia_e_not_supported;
+    return c.S_OK;
+}
+
+fn elementTransformResize(
+    this: [*c]c.ITransformProvider,
+    _: f64,
+    _: f64,
+) callconv(.c) c.HRESULT {
+    const hr = validateCurrentDivider(fromElementTransform(this));
+    if (hr < 0) return hr;
+    return uia_e_invalid_operation;
+}
+
+fn elementTransformRotate(
+    this: [*c]c.ITransformProvider,
+    _: f64,
+) callconv(.c) c.HRESULT {
+    const hr = validateCurrentDivider(fromElementTransform(this));
+    if (hr < 0) return hr;
+    return uia_e_invalid_operation;
+}
+
+fn elementTransformGetCanMove(
+    this: [*c]c.ITransformProvider,
+    output: [*c]c.BOOL,
+) callconv(.c) c.HRESULT {
+    if (output == null) return c.E_POINTER;
+    output[0] = c.FALSE;
+    const self = fromElementTransform(this);
+    var shared: ?*Model.Shared = null;
+    var index: u32 = 0;
+    const hr = self.acquireResolved(&shared, &index);
+    if (hr < 0) return hr;
+    defer shared.?.release();
+    if (shared.?.value.nodes[index].kind != .divider) return uia_e_not_supported;
+    output[0] = c.TRUE;
+    return c.S_OK;
+}
+
+fn elementTransformGetCanResize(
+    this: [*c]c.ITransformProvider,
+    output: [*c]c.BOOL,
+) callconv(.c) c.HRESULT {
+    if (output == null) return c.E_POINTER;
+    output[0] = c.FALSE;
+    const self = fromElementTransform(this);
+    var shared: ?*Model.Shared = null;
+    var index: u32 = 0;
+    const hr = self.acquireResolved(&shared, &index);
+    if (hr < 0) return hr;
+    defer shared.?.release();
+    if (shared.?.value.nodes[index].kind != .divider) return uia_e_not_supported;
+    return c.S_OK;
+}
+
+fn elementTransformGetCanRotate(
+    this: [*c]c.ITransformProvider,
+    output: [*c]c.BOOL,
+) callconv(.c) c.HRESULT {
+    if (output == null) return c.E_POINTER;
+    output[0] = c.FALSE;
+    const self = fromElementTransform(this);
+    var shared: ?*Model.Shared = null;
+    var index: u32 = 0;
+    const hr = self.acquireResolved(&shared, &index);
+    if (hr < 0) return hr;
+    defer shared.?.release();
+    if (shared.?.value.nodes[index].kind != .divider) return uia_e_not_supported;
+    return c.S_OK;
 }
 
 fn rootFragmentGetFragmentRoot(
@@ -1019,10 +1272,10 @@ fn setBstr(output: [*c]c.VARIANT, value: []const u16) c.HRESULT {
     return c.S_OK;
 }
 
-fn orientationValue(orientation: Model.Orientation) c.LONG {
-    return switch (orientation) {
-        .horizontal => c.OrientationType_Horizontal,
-        .vertical => c.OrientationType_Vertical,
+fn dividerVisualOrientationValue(structural: Model.Orientation) c.LONG {
+    return switch (structural) {
+        .horizontal => c.OrientationType_Vertical,
+        .vertical => c.OrientationType_Horizontal,
     };
 }
 
@@ -1079,6 +1332,10 @@ fn fromElementFragment(this: [*c]c.IRawElementProviderFragment) *ChromeElement {
     return @fieldParentPtr("fragment", @as(*c.IRawElementProviderFragment, @ptrCast(this)));
 }
 
+fn fromElementTransform(this: [*c]c.ITransformProvider) *ChromeElement {
+    return @fieldParentPtr("transform", @as(*c.ITransformProvider, @ptrCast(this)));
+}
+
 const root_simple_vtable: c.IRawElementProviderSimpleVtbl = .{
     .QueryInterface = rootSimpleQueryInterface,
     .AddRef = rootSimpleAddRef,
@@ -1121,6 +1378,18 @@ const element_fragment_vtable: c.IRawElementProviderFragmentVtbl = .{
     .GetEmbeddedFragmentRoots = elementFragmentGetEmbeddedFragmentRoots,
     .SetFocus = elementFragmentSetFocus,
     .get_FragmentRoot = elementFragmentGetFragmentRoot,
+};
+
+const element_transform_vtable: c.ITransformProviderVtbl = .{
+    .QueryInterface = elementTransformQueryInterface,
+    .AddRef = elementTransformAddRef,
+    .Release = elementTransformRelease,
+    .Move = elementTransformMove,
+    .Resize = elementTransformResize,
+    .Rotate = elementTransformRotate,
+    .get_CanMove = elementTransformGetCanMove,
+    .get_CanResize = elementTransformGetCanResize,
+    .get_CanRotate = elementTransformGetCanRotate,
 };
 
 const fragment_root_vtable: c.IRawElementProviderFragmentRootVtbl = .{
@@ -1188,6 +1457,27 @@ const HiddenChildWindow = struct {
         self.* = undefined;
     }
 };
+
+fn testNoopFocusPane(_: ?*anyopaque, _: u64) c.HRESULT {
+    return c.S_OK;
+}
+
+fn testNoopMoveDivider(
+    _: ?*anyopaque,
+    _: DividerActionKey,
+    _: f64,
+    _: f64,
+) c.HRESULT {
+    return c.S_OK;
+}
+
+fn testNoopActionCallbacks() ActionCallbacks {
+    return .{
+        .userdata = null,
+        .focus_pane = testNoopFocusPane,
+        .move_divider = testNoopMoveDivider,
+    };
+}
 
 fn providerTestSubclassProc(
     hwnd: c.HWND,
@@ -1266,6 +1556,107 @@ fn testShared(
         .root_node = 2,
     });
 }
+
+fn testSinglePaneShared(
+    alloc: Allocator,
+    root_hwnd: c.HWND,
+    host_hwnd: c.HWND,
+    revision: u64,
+    structure_generation: u64,
+    pane_id: u64,
+) !*Model.Shared {
+    const source_nodes = [_]Model.SourceNode{
+        .{ .pane = .{
+            .pane_id = pane_id,
+            .name = std.unicode.utf8ToUtf16LeStringLiteral("Only pane"),
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral("only-pane"),
+            .host_hwnd = @intFromPtr(host_hwnd),
+            .bounds = .{ .x = -300, .y = -180, .width = 280, .height = 120 },
+            .active = true,
+            .focused = true,
+        } },
+    };
+    return Model.Shared.create(alloc, .{
+        .provider_id = 0x1122334455667788,
+        .revision = revision,
+        .structure_generation = structure_generation,
+        .root = .{
+            .name = std.unicode.utf8ToUtf16LeStringLiteral("Project Ω"),
+            .automation_id = std.unicode.utf8ToUtf16LeStringLiteral("tab-page"),
+            .hwnd = @intFromPtr(root_hwnd),
+            .bounds = .{ .x = -320, .y = -200, .width = 320, .height = 160 },
+        },
+        .nodes = &source_nodes,
+        .root_node = 0,
+    });
+}
+
+const FakeActionOwner = struct {
+    provider: ?*UiaChromeProvider = null,
+    focus_result: c.HRESULT = c.S_OK,
+    move_result: c.HRESULT = c.S_OK,
+    publish_on_focus: ?*Model.Shared = null,
+    publish_on_move: ?*Model.Shared = null,
+    detach_on_focus: bool = false,
+    detach_on_move: bool = false,
+    release_on_focus: ?*c.IUnknown = null,
+    release_on_move: ?*c.IUnknown = null,
+    focus_count: usize = 0,
+    move_count: usize = 0,
+    pane_id: u64 = 0,
+    divider_key: DividerActionKey = .{
+        .generation = 0,
+        .divider_id = 0,
+        .handle_index = 0,
+        .structural_orientation = .horizontal,
+    },
+    move_x: f64 = 0,
+    move_y: f64 = 0,
+    reentrant_hr: c.HRESULT = c.S_OK,
+
+    fn callbacks(self: *FakeActionOwner) ActionCallbacks {
+        return .{
+            .userdata = self,
+            .focus_pane = focusPane,
+            .move_divider = moveDivider,
+        };
+    }
+
+    fn focusPane(userdata: ?*anyopaque, pane_id: u64) c.HRESULT {
+        const self: *FakeActionOwner = @ptrCast(@alignCast(userdata.?));
+        self.focus_count += 1;
+        self.pane_id = pane_id;
+        if (self.publish_on_focus) |next|
+            self.reentrant_hr = self.provider.?.publish(next);
+        if (self.detach_on_focus) self.provider.?.detach();
+        if (self.release_on_focus) |unknown| {
+            self.release_on_focus = null;
+            _ = call(unknown, "Release", .{});
+        }
+        return self.focus_result;
+    }
+
+    fn moveDivider(
+        userdata: ?*anyopaque,
+        key: DividerActionKey,
+        x: f64,
+        y: f64,
+    ) c.HRESULT {
+        const self: *FakeActionOwner = @ptrCast(@alignCast(userdata.?));
+        self.move_count += 1;
+        self.divider_key = key;
+        self.move_x = x;
+        self.move_y = y;
+        if (self.publish_on_move) |next|
+            self.reentrant_hr = self.provider.?.publish(next);
+        if (self.detach_on_move) self.provider.?.detach();
+        if (self.release_on_move) |unknown| {
+            self.release_on_move = null;
+            _ = call(unknown, "Release", .{});
+        }
+        return self.move_result;
+    }
+};
 
 fn nodeIndex(model: *const Model, kind: Model.NodeKind, id: u64) u32 {
     for (model.nodes, 0..) |node, i| {
@@ -1352,7 +1743,11 @@ test "UIA chrome provider exposes canonical identities properties navigation and
         11,
     );
     defer shared.release();
-    const provider = try UiaChromeProvider.create(testing.allocator, shared);
+    const provider = try UiaChromeProvider.create(
+        testing.allocator,
+        shared,
+        testNoopActionCallbacks(),
+    );
     defer provider.release();
     defer provider.detach();
     try testing.expectEqual(@as(usize, 2), shared.ref_count.load(.acquire));
@@ -1360,7 +1755,9 @@ test "UIA chrome provider exposes canonical identities properties navigation and
     var options: c.ProviderOptions = c.ProviderOptions_ClientSideProvider;
     try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "get_ProviderOptions", .{&options}));
     try testing.expectEqual(
-        c.ProviderOptions_ServerSideProvider | c.ProviderOptions_UseComThreading,
+        c.ProviderOptions_ServerSideProvider |
+            c.ProviderOptions_UseComThreading |
+            c.ProviderOptions_ProviderOwnsSetFocus,
         options,
     );
 
@@ -1524,10 +1921,7 @@ test "UIA chrome provider exposes canonical identities properties navigation and
         orientation_property_id,
         &property,
     }));
-    try testing.expectEqual(
-        @as(c.LONG, c.OrientationType_Horizontal),
-        property.unnamed_0.unnamed_0.unnamed_0.lVal,
-    );
+    try testing.expectEqual(@as(c.VARTYPE, c.VT_EMPTY), property.unnamed_0.unnamed_0.vt);
     _ = c.VariantClear(&property);
     var group_host: ?*c.IRawElementProviderSimple = @ptrFromInt(
         @alignOf(c.IRawElementProviderSimple),
@@ -1597,7 +1991,7 @@ test "UIA chrome provider exposes canonical identities properties navigation and
     try testing.expectEqual(c.S_OK, call(&first_object.simple, "get_HostRawElementProvider", .{&pane_host}));
     try testing.expect(pane_host != null);
     _ = call(pane_host.?, "Release", .{});
-    try testing.expectEqual(uia_e_not_supported, call(first_pane.?, "SetFocus", .{}));
+    try testing.expectEqual(c.S_OK, call(first_pane.?, "SetFocus", .{}));
     const divider_object = fromElementFragment(divider.?);
     property = std.mem.zeroes(c.VARIANT);
     try testing.expectEqual(c.S_OK, call(&divider_object.simple, "GetPropertyValue", .{
@@ -1783,7 +2177,11 @@ test "UIA chrome lifetime retains scalar identities then detaches and rejects st
         12,
     );
     defer replacement.release();
-    const provider = try UiaChromeProvider.create(testing.allocator, initial);
+    const provider = try UiaChromeProvider.create(
+        testing.allocator,
+        initial,
+        testNoopActionCallbacks(),
+    );
 
     const equal_revision = try testShared(
         testing.allocator,
@@ -1966,7 +2364,11 @@ test "UIA chrome provider initializes E_POINTER outputs and sweeps allocation fa
     );
     defer shared.release();
 
-    const provider = try UiaChromeProvider.create(testing.allocator, shared);
+    const provider = try UiaChromeProvider.create(
+        testing.allocator,
+        shared,
+        testNoopActionCallbacks(),
+    );
     defer provider.release();
     defer provider.detach();
     try testing.expectEqual(c.E_POINTER, call(provider.simpleProvider(), "get_ProviderOptions", .{null}));
@@ -2130,7 +2532,11 @@ test "UIA chrome provider initializes E_POINTER outputs and sweeps allocation fa
             testing.allocator,
             .{ .fail_index = fail_index },
         );
-        const candidate = UiaChromeProvider.create(failing.allocator(), shared) catch |err| {
+        const candidate = UiaChromeProvider.create(
+            failing.allocator(),
+            shared,
+            testNoopActionCallbacks(),
+        ) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -2152,6 +2558,801 @@ test "UIA chrome provider initializes E_POINTER outputs and sweeps allocation fa
         candidate.release();
         if (!failing.has_induced_failure) break;
     }
+    try root_window.expectNotForeground();
+    try first_host.expectNotForeground();
+    try second_host.expectNotForeground();
+}
+
+test "UIA chrome action exposes exact pane focus and divider transform semantics" {
+    const testing = std.testing;
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var root_window = try HiddenWindow.init();
+    defer root_window.deinit();
+    var first_host = try HiddenWindow.init();
+    defer first_host.deinit();
+    var second_host = try HiddenWindow.init();
+    defer second_host.deinit();
+    try root_window.expectNotForeground();
+    try first_host.expectNotForeground();
+    try second_host.expectNotForeground();
+
+    // Pattern exposure, canonical identity, ref ownership, capabilities, and
+    // ordinary exact-scalar callbacks all share one coherent initial value.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            11,
+        );
+        defer shared.release();
+        // A hidden/offscreen page still performs logical pane selection. The
+        // owner callback decides whether native focus is currently eligible.
+        shared.value.root.offscreen = true;
+        const first_index = nodeIndex(&shared.value, .pane, 101);
+        shared.value.nodes[first_index].offscreen = true;
+
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        defer provider.detach();
+
+        const group_index = nodeIndex(&shared.value, .split_group, 1101);
+        const divider_index = nodeIndex(&shared.value, .divider, 1102);
+        const group = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(group_index),
+        );
+        defer _ = group.release();
+        const pane = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(first_index),
+        );
+        defer _ = pane.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(divider_index),
+        );
+        defer _ = divider.release();
+
+        const expected_options = c.ProviderOptions_ServerSideProvider |
+            c.ProviderOptions_UseComThreading |
+            c.ProviderOptions_ProviderOwnsSetFocus;
+        var options: c.ProviderOptions = c.ProviderOptions_ClientSideProvider;
+        try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "get_ProviderOptions", .{&options}));
+        try testing.expectEqual(expected_options, options);
+        options = c.ProviderOptions_ClientSideProvider;
+        try testing.expectEqual(c.S_OK, call(&divider.simple, "get_ProviderOptions", .{&options}));
+        try testing.expectEqual(expected_options, options);
+
+        var transform_raw: ?*anyopaque = @ptrFromInt(1);
+        try testing.expectEqual(c.E_NOINTERFACE, call(provider.simpleProvider(), "QueryInterface", .{
+            &iid_transform_provider,
+            &transform_raw,
+        }));
+        try testing.expect(transform_raw == null);
+        for ([_]*ChromeElement{ group, pane }) |element| {
+            transform_raw = @ptrFromInt(1);
+            try testing.expectEqual(c.E_NOINTERFACE, call(&element.simple, "QueryInterface", .{
+                &iid_transform_provider,
+                &transform_raw,
+            }));
+            try testing.expect(transform_raw == null);
+        }
+
+        try testing.expectEqual(@as(c.ULONG, 1), divider.ref_count.load(.acquire));
+        var pattern: ?*c.IUnknown = null;
+        try testing.expectEqual(c.S_OK, call(&divider.simple, "GetPatternProvider", .{
+            c.UIA_TransformPatternId,
+            &pattern,
+        }));
+        try testing.expect(pattern != null);
+        try testing.expect(@as(*anyopaque, @ptrCast(pattern.?)) == @as(*anyopaque, @ptrCast(&divider.transform)));
+        try testing.expectEqual(@as(c.ULONG, 2), divider.ref_count.load(.acquire));
+
+        var identity: ?*anyopaque = null;
+        try testing.expectEqual(c.S_OK, call(pattern.?, "QueryInterface", .{
+            &iid_unknown,
+            &identity,
+        }));
+        try testing.expect(identity.? == @as(*anyopaque, @ptrCast(&divider.simple)));
+        try testing.expectEqual(@as(c.ULONG, 3), divider.ref_count.load(.acquire));
+        _ = call(@as(*c.IUnknown, @ptrCast(@alignCast(identity.?))), "Release", .{});
+        try testing.expectEqual(@as(c.ULONG, 2), divider.ref_count.load(.acquire));
+        _ = call(pattern.?, "Release", .{});
+        try testing.expectEqual(@as(c.ULONG, 1), divider.ref_count.load(.acquire));
+
+        transform_raw = null;
+        try testing.expectEqual(c.S_OK, call(&divider.fragment, "QueryInterface", .{
+            &iid_transform_provider,
+            &transform_raw,
+        }));
+        try testing.expect(transform_raw.? == @as(*anyopaque, @ptrCast(&divider.transform)));
+        try testing.expectEqual(@as(c.ULONG, 2), divider.ref_count.load(.acquire));
+        _ = call(@as(*c.IUnknown, @ptrCast(@alignCast(transform_raw.?))), "Release", .{});
+        try testing.expectEqual(@as(c.ULONG, 1), divider.ref_count.load(.acquire));
+        try testing.expectEqual(c.E_POINTER, call(&divider.transform, "QueryInterface", .{
+            &iid_unknown,
+            null,
+        }));
+        var initialized_transform_qi: ?*anyopaque = @ptrFromInt(1);
+        try testing.expectEqual(c.E_POINTER, call(&divider.transform, "QueryInterface", .{
+            null,
+            &initialized_transform_qi,
+        }));
+        try testing.expect(initialized_transform_qi == null);
+        var fragment_raw: ?*anyopaque = null;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "QueryInterface", .{
+            &iid_raw_element_provider_fragment,
+            &fragment_raw,
+        }));
+        try testing.expect(fragment_raw.? == @as(*anyopaque, @ptrCast(&divider.fragment)));
+        var transform_identity: ?*anyopaque = null;
+        try testing.expectEqual(c.S_OK, call(
+            @as(*c.IUnknown, @ptrCast(@alignCast(fragment_raw.?))),
+            "QueryInterface",
+            .{ &iid_unknown, &transform_identity },
+        ));
+        try testing.expect(transform_identity.? == @as(*anyopaque, @ptrCast(&divider.simple)));
+        _ = call(@as(*c.IUnknown, @ptrCast(@alignCast(transform_identity.?))), "Release", .{});
+        _ = call(@as(*c.IUnknown, @ptrCast(@alignCast(fragment_raw.?))), "Release", .{});
+        try testing.expectEqual(@as(c.ULONG, 1), divider.ref_count.load(.acquire));
+
+        for ([_]c.PATTERNID{
+            c.UIA_InvokePatternId,
+            c.UIA_SelectionItemPatternId,
+            c.UIA_SelectionPatternId,
+            c.UIA_RangeValuePatternId,
+        }) |pattern_id| {
+            pattern = @ptrFromInt(@alignOf(c.IUnknown));
+            try testing.expectEqual(c.S_OK, call(&divider.simple, "GetPatternProvider", .{
+                pattern_id,
+                &pattern,
+            }));
+            try testing.expect(pattern == null);
+        }
+        for ([_]*c.IRawElementProviderSimple{
+            provider.simpleProvider(),
+            &group.simple,
+            &pane.simple,
+        }) |simple| {
+            pattern = @ptrFromInt(@alignOf(c.IUnknown));
+            try testing.expectEqual(c.S_OK, call(simple, "GetPatternProvider", .{
+                c.UIA_TransformPatternId,
+                &pattern,
+            }));
+            try testing.expect(pattern == null);
+        }
+
+        try testing.expectEqual(c.E_POINTER, call(&divider.transform, "get_CanMove", .{null}));
+        try testing.expectEqual(c.E_POINTER, call(&divider.transform, "get_CanResize", .{null}));
+        try testing.expectEqual(c.E_POINTER, call(&divider.transform, "get_CanRotate", .{null}));
+        var capability: c.BOOL = c.FALSE;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "get_CanMove", .{&capability}));
+        try testing.expectEqual(c.TRUE, capability);
+        capability = c.TRUE;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "get_CanResize", .{&capability}));
+        try testing.expectEqual(c.FALSE, capability);
+        capability = c.TRUE;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "get_CanRotate", .{&capability}));
+        try testing.expectEqual(c.FALSE, capability);
+
+        var property: c.VARIANT = std.mem.zeroes(c.VARIANT);
+        try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "GetPropertyValue", .{
+            orientation_property_id,
+            &property,
+        }));
+        try testing.expectEqual(@as(c.VARTYPE, c.VT_EMPTY), property.unnamed_0.unnamed_0.vt);
+        try testing.expectEqual(c.S_OK, call(&group.simple, "GetPropertyValue", .{
+            orientation_property_id,
+            &property,
+        }));
+        try testing.expectEqual(@as(c.VARTYPE, c.VT_EMPTY), property.unnamed_0.unnamed_0.vt);
+        try testing.expectEqual(c.S_OK, call(&pane.simple, "GetPropertyValue", .{
+            orientation_property_id,
+            &property,
+        }));
+        try testing.expectEqual(@as(c.VARTYPE, c.VT_EMPTY), property.unnamed_0.unnamed_0.vt);
+        try testing.expectEqual(c.S_OK, call(&divider.simple, "GetPropertyValue", .{
+            orientation_property_id,
+            &property,
+        }));
+        try testing.expectEqual(@as(c.VARTYPE, c.VT_I4), property.unnamed_0.unnamed_0.vt);
+        try testing.expectEqual(
+            @as(c.LONG, c.OrientationType_Vertical),
+            property.unnamed_0.unnamed_0.unnamed_0.lVal,
+        );
+
+        try testing.expectEqual(uia_e_not_supported, call(provider.fragmentProvider(), "SetFocus", .{}));
+        try testing.expectEqual(uia_e_not_supported, call(&group.fragment, "SetFocus", .{}));
+        try testing.expectEqual(uia_e_not_supported, call(&divider.fragment, "SetFocus", .{}));
+        try testing.expectEqual(@as(usize, 0), owner.focus_count);
+        try testing.expectEqual(c.S_OK, call(&pane.fragment, "SetFocus", .{}));
+        try testing.expectEqual(@as(usize, 1), owner.focus_count);
+        try testing.expectEqual(@as(u64, 101), owner.pane_id);
+
+        const x: f64 = -247.25;
+        const y: f64 = 91.5;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "Move", .{ x, y }));
+        try testing.expectEqual(@as(usize, 1), owner.move_count);
+        try testing.expectEqual(@as(u64, 11), owner.divider_key.generation);
+        try testing.expectEqual(@as(u64, 1102), owner.divider_key.divider_id);
+        try testing.expectEqual(@as(u32, 7), owner.divider_key.handle_index);
+        try testing.expectEqual(Model.Orientation.horizontal, owner.divider_key.structural_orientation);
+        try testing.expectEqual(x, owner.move_x);
+        try testing.expectEqual(y, owner.move_y);
+        try testing.expectEqual(uia_e_invalid_operation, call(&divider.transform, "Resize", .{ 42.5, 99.25 }));
+        try testing.expectEqual(uia_e_invalid_operation, call(&divider.transform, "Rotate", .{-33.75}));
+        try testing.expectEqual(@as(usize, 1), owner.move_count);
+
+        for ([_][2]f64{
+            .{ std.math.nan(f64), 0 },
+            .{ 0, std.math.nan(f64) },
+            .{ std.math.inf(f64), 0 },
+            .{ 0, -std.math.inf(f64) },
+        }) |coordinates| {
+            try testing.expectEqual(c.E_INVALIDARG, call(&divider.transform, "Move", .{
+                coordinates[0],
+                coordinates[1],
+            }));
+        }
+        try testing.expectEqual(@as(usize, 1), owner.move_count);
+
+        owner.focus_result = c.E_FAIL;
+        try testing.expectEqual(c.E_FAIL, call(&pane.fragment, "SetFocus", .{}));
+        owner.move_result = c.E_ABORT;
+        try testing.expectEqual(c.E_ABORT, call(&divider.transform, "Move", .{ -1.5, -2.25 }));
+        try testing.expectEqual(@as(usize, 2), owner.focus_count);
+        try testing.expectEqual(@as(usize, 2), owner.move_count);
+
+        const WrongThread = struct {
+            pane: *c.IRawElementProviderFragment,
+            transform: *c.ITransformProvider,
+            focus_hr: c.HRESULT = c.S_OK,
+            move_hr: c.HRESULT = c.S_OK,
+            resize_hr: c.HRESULT = c.S_OK,
+            capability_hr: c.HRESULT = c.S_OK,
+            capability: c.BOOL = c.TRUE,
+
+            fn run(self: *@This()) void {
+                self.focus_hr = call(self.pane, "SetFocus", .{});
+                self.move_hr = call(self.transform, "Move", .{ 1.25, 2.5 });
+                self.resize_hr = call(self.transform, "Resize", .{ 10.0, 20.0 });
+                self.capability_hr = call(self.transform, "get_CanMove", .{&self.capability});
+            }
+        };
+        var wrong_thread: WrongThread = .{
+            .pane = &pane.fragment,
+            .transform = &divider.transform,
+        };
+        const thread = try std.Thread.spawn(.{}, WrongThread.run, .{&wrong_thread});
+        thread.join();
+        try testing.expectEqual(rpc_e_wrong_thread, wrong_thread.focus_hr);
+        try testing.expectEqual(rpc_e_wrong_thread, wrong_thread.move_hr);
+        try testing.expectEqual(rpc_e_wrong_thread, wrong_thread.resize_hr);
+        try testing.expectEqual(rpc_e_wrong_thread, wrong_thread.capability_hr);
+        try testing.expectEqual(c.FALSE, wrong_thread.capability);
+        try testing.expectEqual(@as(usize, 2), owner.focus_count);
+        try testing.expectEqual(@as(usize, 2), owner.move_count);
+    }
+
+    // Disabled elements retain their capabilities but reject every action
+    // without crossing the owner callback boundary.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            21,
+        );
+        defer shared.release();
+        const pane_index = nodeIndex(&shared.value, .pane, 101);
+        const divider_index = nodeIndex(&shared.value, .divider, 2102);
+        shared.value.nodes[pane_index].enabled = false;
+        shared.value.nodes[divider_index].enabled = false;
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        defer provider.detach();
+        const pane = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(pane_index),
+        );
+        defer _ = pane.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(divider_index),
+        );
+        defer _ = divider.release();
+
+        try testing.expectEqual(uia_e_element_not_enabled, call(&pane.fragment, "SetFocus", .{}));
+        try testing.expectEqual(uia_e_element_not_enabled, call(&divider.transform, "Move", .{ 1.0, 2.0 }));
+        try testing.expectEqual(uia_e_invalid_operation, call(&divider.transform, "Resize", .{ 1.0, 2.0 }));
+        try testing.expectEqual(uia_e_invalid_operation, call(&divider.transform, "Rotate", .{1.0}));
+        var can_move: c.BOOL = c.FALSE;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "get_CanMove", .{&can_move}));
+        try testing.expectEqual(c.TRUE, can_move);
+        try testing.expectEqual(@as(usize, 0), owner.focus_count);
+        try testing.expectEqual(@as(usize, 0), owner.move_count);
+    }
+
+    // Offscreen panes remain logically focusable, but an offscreen divider is
+    // not a currently visible movable control and never reaches its callback.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            26,
+        );
+        defer shared.release();
+        const pane_index = nodeIndex(&shared.value, .pane, 101);
+        const divider_index = nodeIndex(&shared.value, .divider, 2602);
+        shared.value.nodes[pane_index].offscreen = true;
+        shared.value.nodes[divider_index].offscreen = true;
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        defer provider.detach();
+        const pane = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(pane_index),
+        );
+        defer _ = pane.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(divider_index),
+        );
+        defer _ = divider.release();
+
+        try testing.expectEqual(c.S_OK, call(&pane.fragment, "SetFocus", .{}));
+        try testing.expectEqual(@as(usize, 1), owner.focus_count);
+        try testing.expectEqual(@as(u64, 101), owner.pane_id);
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Move", .{
+            1.25,
+            2.5,
+        }));
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Move", .{
+            std.math.nan(f64),
+            std.math.inf(f64),
+        }));
+        try testing.expectEqual(@as(usize, 0), owner.move_count);
+    }
+
+    // The visual divider Orientation is perpendicular to its structural split
+    // orientation, while the owner callback receives the structural value.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            31,
+        );
+        defer shared.release();
+        const group_index = nodeIndex(&shared.value, .split_group, 3101);
+        const divider_index = nodeIndex(&shared.value, .divider, 3102);
+        shared.value.nodes[group_index].target.split_group.orientation = .vertical;
+        shared.value.nodes[divider_index].target.divider.orientation = .vertical;
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        defer provider.detach();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(divider_index),
+        );
+        defer _ = divider.release();
+        var property: c.VARIANT = std.mem.zeroes(c.VARIANT);
+        try testing.expectEqual(c.S_OK, call(&divider.simple, "GetPropertyValue", .{
+            orientation_property_id,
+            &property,
+        }));
+        try testing.expectEqual(
+            @as(c.LONG, c.OrientationType_Horizontal),
+            property.unnamed_0.unnamed_0.unnamed_0.lVal,
+        );
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "Move", .{ -3.5, 4.25 }));
+        try testing.expectEqual(Model.Orientation.vertical, owner.divider_key.structural_orientation);
+    }
+
+    // A publication that removes a pane or advances divider generation makes
+    // retained action providers unavailable before any callback is attempted.
+    {
+        const initial = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            41,
+        );
+        defer initial.release();
+        const next_generation = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            2,
+            42,
+        );
+        defer next_generation.release();
+        const removed = try testSinglePaneShared(
+            testing.allocator,
+            root_window.hwnd,
+            second_host.hwnd,
+            3,
+            43,
+            202,
+        );
+        defer removed.release();
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            initial,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        defer provider.detach();
+        const pane = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            initial.value.nodeKey(nodeIndex(&initial.value, .pane, 101)),
+        );
+        defer _ = pane.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            initial.value.nodeKey(nodeIndex(&initial.value, .divider, 4102)),
+        );
+        defer _ = divider.release();
+
+        try testing.expectEqual(c.S_OK, provider.publish(next_generation));
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Move", .{ 1.0, 2.0 }));
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Move", .{
+            std.math.nan(f64),
+            std.math.inf(f64),
+        }));
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Resize", .{ 1.0, 2.0 }));
+        var capability: c.BOOL = c.TRUE;
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "get_CanMove", .{&capability}));
+        try testing.expectEqual(c.FALSE, capability);
+        try testing.expectEqual(c.S_OK, provider.publish(removed));
+        try testing.expectEqual(uia_e_element_not_available, call(&pane.fragment, "SetFocus", .{}));
+        try testing.expectEqual(@as(usize, 0), owner.focus_count);
+        try testing.expectEqual(@as(usize, 0), owner.move_count);
+    }
+
+    // Reentrant publications are observed after the callback: retained scalar
+    // identity succeeds, while changed handle identity or removal is reported
+    // as unavailable even when the callback itself returned success.
+    {
+        const initial = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            51,
+        );
+        defer initial.release();
+        const after_focus = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            2,
+            51,
+        );
+        defer after_focus.release();
+        const after_move = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            3,
+            51,
+        );
+        defer after_move.release();
+        const changed_key = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            4,
+            51,
+        );
+        defer changed_key.release();
+        const changed_divider_index = nodeIndex(&changed_key.value, .divider, 5102);
+        changed_key.value.nodes[changed_divider_index].target.divider.handle_index = 99;
+        const removed = try testSinglePaneShared(
+            testing.allocator,
+            root_window.hwnd,
+            second_host.hwnd,
+            5,
+            52,
+            202,
+        );
+        defer removed.release();
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            initial,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        defer provider.detach();
+        const pane = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            initial.value.nodeKey(nodeIndex(&initial.value, .pane, 101)),
+        );
+        defer _ = pane.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            initial.value.nodeKey(nodeIndex(&initial.value, .divider, 5102)),
+        );
+        defer _ = divider.release();
+
+        owner.publish_on_focus = after_focus;
+        try testing.expectEqual(c.S_OK, call(&pane.fragment, "SetFocus", .{}));
+        try testing.expectEqual(c.S_OK, owner.reentrant_hr);
+        owner.publish_on_focus = null;
+        owner.publish_on_move = after_move;
+        try testing.expectEqual(c.S_OK, call(&divider.transform, "Move", .{ 6.5, -7.25 }));
+        try testing.expectEqual(c.S_OK, owner.reentrant_hr);
+        owner.publish_on_move = changed_key;
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Move", .{ 8.5, 9.25 }));
+        try testing.expectEqual(c.S_OK, owner.reentrant_hr);
+        owner.publish_on_move = null;
+        owner.publish_on_focus = removed;
+        try testing.expectEqual(uia_e_element_not_available, call(&pane.fragment, "SetFocus", .{}));
+        try testing.expectEqual(c.S_OK, owner.reentrant_hr);
+        try testing.expectEqual(@as(usize, 2), owner.focus_count);
+        try testing.expectEqual(@as(usize, 2), owner.move_count);
+    }
+
+    // Detach and release of the caller's last element reference during Move
+    // cannot free the callback frame. Post-callback identity revalidation wins
+    // and all later calls deterministically initialize outputs as unavailable.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            61,
+        );
+        defer shared.release();
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(nodeIndex(&shared.value, .divider, 6102)),
+        );
+        const retained = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(nodeIndex(&shared.value, .divider, 6102)),
+        );
+        defer _ = retained.release();
+        owner.detach_on_move = true;
+        owner.release_on_move = @ptrCast(&divider.transform);
+        try testing.expectEqual(uia_e_element_not_available, call(&divider.transform, "Move", .{
+            -10.5,
+            20.25,
+        }));
+        try testing.expectEqual(@as(usize, 1), owner.move_count);
+        try testing.expect(provider.detached);
+        try testing.expect(provider.action_callbacks == null);
+        try testing.expect(provider.current == null);
+        try testing.expectEqual(uia_e_element_not_available, call(&retained.transform, "Move", .{
+            std.math.nan(f64),
+            std.math.inf(f64),
+        }));
+        var capability: c.BOOL = c.TRUE;
+        try testing.expectEqual(uia_e_element_not_available, call(&retained.transform, "get_CanMove", .{&capability}));
+        try testing.expectEqual(c.FALSE, capability);
+
+        var pattern: ?*c.IUnknown = @ptrFromInt(@alignOf(c.IUnknown));
+        try testing.expectEqual(uia_e_element_not_available, call(provider.simpleProvider(), "GetPatternProvider", .{
+            c.UIA_TransformPatternId,
+            &pattern,
+        }));
+        try testing.expect(pattern == null);
+    }
+
+    // SetFocus has the same self-retention contract as Transform.Move. A
+    // callback may detach the owner and release the caller's last pane
+    // reference; the active frame still revalidates safely and reports the
+    // detached element unavailable.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            71,
+        );
+        defer shared.release();
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        const pane_key = shared.value.nodeKey(nodeIndex(&shared.value, .pane, 101));
+        const pane = try ChromeElement.create(testing.allocator, provider, pane_key);
+        const retained = try ChromeElement.create(testing.allocator, provider, pane_key);
+        defer _ = retained.release();
+        owner.detach_on_focus = true;
+        owner.release_on_focus = @ptrCast(&pane.fragment);
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(&pane.fragment, "SetFocus", .{}),
+        );
+        try testing.expectEqual(@as(usize, 1), owner.focus_count);
+        try testing.expectEqual(@as(u64, 101), owner.pane_id);
+        try testing.expect(provider.detached);
+        try testing.expect(provider.action_callbacks == null);
+        try testing.expect(provider.current == null);
+        try testing.expectEqual(@as(usize, 1), shared.ref_count.load(.acquire));
+        try testing.expectEqual(@as(c.ULONG, 2), provider.ref_count.load(.acquire));
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(&retained.fragment, "SetFocus", .{}),
+        );
+        try testing.expectEqual(@as(usize, 1), owner.focus_count);
+    }
+
+    // A client-owned Transform pattern remains a valid COM object after a
+    // normal owner detach, while every stateful method reports the detached
+    // element unavailable and initializes capability outputs deterministically.
+    {
+        const shared = try testShared(
+            testing.allocator,
+            root_window.hwnd,
+            first_host.hwnd,
+            second_host.hwnd,
+            1,
+            81,
+        );
+        defer shared.release();
+        var owner: FakeActionOwner = .{};
+        const provider = try UiaChromeProvider.create(
+            testing.allocator,
+            shared,
+            owner.callbacks(),
+        );
+        owner.provider = provider;
+        defer provider.release();
+        const divider = try ChromeElement.create(
+            testing.allocator,
+            provider,
+            shared.value.nodeKey(nodeIndex(&shared.value, .divider, 8102)),
+        );
+
+        var pattern: ?*c.IUnknown = null;
+        try testing.expectEqual(c.S_OK, call(&divider.simple, "GetPatternProvider", .{
+            c.UIA_TransformPatternId,
+            &pattern,
+        }));
+        try testing.expect(pattern != null);
+        var transform_raw: ?*anyopaque = null;
+        try testing.expectEqual(c.S_OK, call(pattern.?, "QueryInterface", .{
+            &iid_transform_provider,
+            &transform_raw,
+        }));
+        const transform: *c.ITransformProvider = @ptrCast(@alignCast(transform_raw.?));
+        try testing.expect(@as(*anyopaque, @ptrCast(transform)) == @as(*anyopaque, @ptrCast(&divider.transform)));
+        try testing.expectEqual(@as(c.ULONG, 3), divider.ref_count.load(.acquire));
+        _ = call(pattern.?, "Release", .{});
+        try testing.expectEqual(@as(c.ULONG, 2), divider.ref_count.load(.acquire));
+        _ = divider.release();
+        try testing.expectEqual(@as(c.ULONG, 1), divider.ref_count.load(.acquire));
+
+        provider.detach();
+        try testing.expect(provider.detached);
+        try testing.expect(provider.action_callbacks == null);
+        try testing.expect(provider.current == null);
+        try testing.expectEqual(@as(usize, 1), shared.ref_count.load(.acquire));
+        try testing.expectEqual(@as(c.ULONG, 2), provider.ref_count.load(.acquire));
+
+        var capability: c.BOOL = c.TRUE;
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(transform, "get_CanMove", .{&capability}),
+        );
+        try testing.expectEqual(c.FALSE, capability);
+        capability = c.TRUE;
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(transform, "get_CanResize", .{&capability}),
+        );
+        try testing.expectEqual(c.FALSE, capability);
+        capability = c.TRUE;
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(transform, "get_CanRotate", .{&capability}),
+        );
+        try testing.expectEqual(c.FALSE, capability);
+        try testing.expectEqual(uia_e_element_not_available, call(transform, "Move", .{
+            std.math.nan(f64),
+            std.math.inf(f64),
+        }));
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(transform, "Resize", .{ std.math.nan(f64), std.math.inf(f64) }),
+        );
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(transform, "Rotate", .{std.math.nan(f64)}),
+        );
+        try testing.expectEqual(@as(usize, 0), owner.move_count);
+
+        var identity: ?*anyopaque = null;
+        try testing.expectEqual(c.S_OK, call(transform, "QueryInterface", .{
+            &iid_unknown,
+            &identity,
+        }));
+        try testing.expect(identity.? == @as(*anyopaque, @ptrCast(&divider.simple)));
+        try testing.expectEqual(@as(c.ULONG, 2), divider.ref_count.load(.acquire));
+        _ = call(@as(*c.IUnknown, @ptrCast(@alignCast(identity.?))), "Release", .{});
+        try testing.expectEqual(@as(c.ULONG, 1), divider.ref_count.load(.acquire));
+        try testing.expectEqual(@as(c.ULONG, 0), call(transform, "Release", .{}));
+        try testing.expectEqual(@as(c.ULONG, 1), provider.ref_count.load(.acquire));
+    }
+
     try root_window.expectNotForeground();
     try first_host.expectNotForeground();
     try second_host.expectNotForeground();
