@@ -2179,322 +2179,18 @@ const FakeEventSink = struct {
     }
 };
 
-/// Shared callback state for the native UI Automation subscription regression.
-/// UIAutomationCore may deliver client callbacks on a COM worker or marshal
-/// them back through the test STA, so every payload write is synchronized and
-/// the completion counters use release/acquire ordering.
-const NativeEventRecord = struct {
-    mutex: std.Thread.Mutex = .{},
-    standard_ids: [8]c.EVENTID = undefined,
-    standard_count: std.atomic.Value(u32) = .init(0),
-    notification_count: std.atomic.Value(u32) = .init(0),
-    overflowed: std.atomic.Value(bool) = .init(false),
-    notification_kind: c.NotificationKind = c.NotificationKind_ActionCompleted,
-    notification_processing: c.NotificationProcessing = c.NotificationProcessing_All,
-    display: [128]u16 = undefined,
-    display_len: usize = 0,
-    activity: [128]u16 = undefined,
-    activity_len: usize = 0,
+const UiaTestFixtures = @import("UiaTestFixtures.zig");
+const AutomationClient = UiaTestFixtures.AutomationClient;
+const AutomationClient5 = UiaTestFixtures.AutomationClient5;
+const ComApartment = UiaTestFixtures.ComApartment;
+const HiddenWindow = UiaTestFixtures.HiddenWindow;
+const NativeEventRecord = UiaTestFixtures.NativeEventRecord;
+const NativeAutomationEventHandler = UiaTestFixtures.NativeAutomationEventHandler;
+const NativeNotificationEventHandler = UiaTestFixtures.NativeNotificationEventHandler;
+const PendingQuit = UiaTestFixtures.PendingQuit;
 
-    fn recordStandard(self: *NativeEventRecord, event_id: c.EVENTID) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const index = self.standard_count.load(.monotonic);
-        if (index >= self.standard_ids.len) {
-            self.overflowed.store(true, .release);
-            return;
-        }
-        self.standard_ids[index] = event_id;
-        self.standard_count.store(index + 1, .release);
-    }
-
-    fn recordNotification(
-        self: *NativeEventRecord,
-        kind: c.NotificationKind,
-        processing: c.NotificationProcessing,
-        display: c.BSTR,
-        activity: c.BSTR,
-    ) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.notification_kind = kind;
-        self.notification_processing = processing;
-        const display_units = if (display == null)
-            &[_]u16{}
-        else
-            display[0..c.SysStringLen(display)];
-        self.display_len = @min(display_units.len, self.display.len);
-        @memcpy(self.display[0..self.display_len], display_units[0..self.display_len]);
-        const activity_units = if (activity == null)
-            &[_]u16{}
-        else
-            activity[0..c.SysStringLen(activity)];
-        self.activity_len = @min(activity_units.len, self.activity.len);
-        @memcpy(self.activity[0..self.activity_len], activity_units[0..self.activity_len]);
-        _ = self.notification_count.fetchAdd(1, .release);
-    }
-
-    fn complete(self: *const NativeEventRecord) bool {
-        return self.standard_count.load(.acquire) >= 3 and
-            self.notification_count.load(.acquire) >= 1;
-    }
-};
-
-const NativeAutomationEventHandler = struct {
-    interface: c.IUIAutomationEventHandler = .{
-        .lpVtbl = @constCast(&native_automation_event_handler_vtable),
-    },
-    ref_count: std.atomic.Value(c.ULONG) = .init(1),
-    record: *NativeEventRecord,
-
-    fn fromInterface(this: [*c]c.IUIAutomationEventHandler) *NativeAutomationEventHandler {
-        return @fieldParentPtr(
-            "interface",
-            @as(*c.IUIAutomationEventHandler, @ptrCast(this)),
-        );
-    }
-
-    fn queryInterface(
-        this: [*c]c.IUIAutomationEventHandler,
-        riid: [*c]const c.GUID,
-        output: [*c]?*anyopaque,
-    ) callconv(.c) c.HRESULT {
-        if (riid == null or output == null) return c.E_POINTER;
-        output[0] = null;
-        if (!guidEqual(riid, &iid_unknown) and
-            !guidEqual(riid, &c.IID_IUIAutomationEventHandler))
-        {
-            return c.E_NOINTERFACE;
-        }
-        output[0] = @ptrCast(this);
-        _ = NativeAutomationEventHandler.addRef(this);
-        return c.S_OK;
-    }
-
-    fn addRef(this: [*c]c.IUIAutomationEventHandler) callconv(.c) c.ULONG {
-        const self = fromInterface(this);
-        return self.ref_count.fetchAdd(1, .monotonic) + 1;
-    }
-
-    fn release(this: [*c]c.IUIAutomationEventHandler) callconv(.c) c.ULONG {
-        const self = fromInterface(this);
-        const previous = self.ref_count.fetchSub(1, .release);
-        std.debug.assert(previous > 0);
-        if (previous == 1) _ = self.ref_count.load(.acquire);
-        return previous - 1;
-    }
-
-    fn handle(
-        this: [*c]c.IUIAutomationEventHandler,
-        _: [*c]c.IUIAutomationElement,
-        event_id: c.EVENTID,
-    ) callconv(.c) c.HRESULT {
-        fromInterface(this).record.recordStandard(event_id);
-        return c.S_OK;
-    }
-};
-
-const NativeNotificationEventHandler = struct {
-    interface: c.IUIAutomationNotificationEventHandler = .{
-        .lpVtbl = @constCast(&native_notification_event_handler_vtable),
-    },
-    ref_count: std.atomic.Value(c.ULONG) = .init(1),
-    record: *NativeEventRecord,
-
-    fn fromInterface(this: [*c]c.IUIAutomationNotificationEventHandler) *NativeNotificationEventHandler {
-        return @fieldParentPtr(
-            "interface",
-            @as(*c.IUIAutomationNotificationEventHandler, @ptrCast(this)),
-        );
-    }
-
-    fn queryInterface(
-        this: [*c]c.IUIAutomationNotificationEventHandler,
-        riid: [*c]const c.GUID,
-        output: [*c]?*anyopaque,
-    ) callconv(.c) c.HRESULT {
-        if (riid == null or output == null) return c.E_POINTER;
-        output[0] = null;
-        if (!guidEqual(riid, &iid_unknown) and
-            !guidEqual(riid, &c.IID_IUIAutomationNotificationEventHandler))
-        {
-            return c.E_NOINTERFACE;
-        }
-        output[0] = @ptrCast(this);
-        _ = NativeNotificationEventHandler.addRef(this);
-        return c.S_OK;
-    }
-
-    fn addRef(this: [*c]c.IUIAutomationNotificationEventHandler) callconv(.c) c.ULONG {
-        const self = fromInterface(this);
-        return self.ref_count.fetchAdd(1, .monotonic) + 1;
-    }
-
-    fn release(this: [*c]c.IUIAutomationNotificationEventHandler) callconv(.c) c.ULONG {
-        const self = fromInterface(this);
-        const previous = self.ref_count.fetchSub(1, .release);
-        std.debug.assert(previous > 0);
-        if (previous == 1) _ = self.ref_count.load(.acquire);
-        return previous - 1;
-    }
-
-    fn handle(
-        this: [*c]c.IUIAutomationNotificationEventHandler,
-        _: [*c]c.IUIAutomationElement,
-        kind: c.NotificationKind,
-        processing: c.NotificationProcessing,
-        display: c.BSTR,
-        activity: c.BSTR,
-    ) callconv(.c) c.HRESULT {
-        fromInterface(this).record.recordNotification(
-            kind,
-            processing,
-            display,
-            activity,
-        );
-        return c.S_OK;
-    }
-};
-
-const native_automation_event_handler_vtable: c.IUIAutomationEventHandlerVtbl = .{
-    .QueryInterface = NativeAutomationEventHandler.queryInterface,
-    .AddRef = NativeAutomationEventHandler.addRef,
-    .Release = NativeAutomationEventHandler.release,
-    .HandleAutomationEvent = NativeAutomationEventHandler.handle,
-};
-
-const native_notification_event_handler_vtable: c.IUIAutomationNotificationEventHandlerVtbl = .{
-    .QueryInterface = NativeNotificationEventHandler.queryInterface,
-    .AddRef = NativeNotificationEventHandler.addRef,
-    .Release = NativeNotificationEventHandler.release,
-    .HandleNotificationEvent = NativeNotificationEventHandler.handle,
-};
-
-const native_message_batch_limit = 64;
-
-/// Pump a bounded batch and report whether dispatch stayed within the caller's
-/// deadline. Bounding the batch prevents an unrelated steady message source
-/// from turning a nominally timed native regression into an unbounded drain.
-fn pumpNativeMessageBatch(deadline: u64, pending_quit: *?c.INT) bool {
-    if (pending_quit.* != null) return false;
-    var message: c.MSG = undefined;
-    var count: usize = 0;
-    while (count < native_message_batch_limit) {
-        if (c.GetTickCount64() > deadline) return false;
-        if (c.PeekMessageW(&message, null, 0, 0, c.PM_REMOVE) == 0) break;
-        if (message.message == c.WM_QUIT) {
-            pending_quit.* = @bitCast(@as(c.UINT, @truncate(message.wParam)));
-            return false;
-        }
-        _ = c.TranslateMessage(&message);
-        _ = c.DispatchMessageW(&message);
-        count += 1;
-    }
-    return c.GetTickCount64() <= deadline;
-}
-
-fn pumpNativeEvents(
-    record: *const NativeEventRecord,
-    pending_quit: *?c.INT,
-    timeout_ms: c.DWORD,
-) bool {
-    const deadline = c.GetTickCount64() + timeout_ms;
-    while (true) {
-        if (record.complete()) return c.GetTickCount64() <= deadline;
-        if (!pumpNativeMessageBatch(deadline, pending_quit)) return false;
-        if (record.complete()) return c.GetTickCount64() <= deadline;
-        const now = c.GetTickCount64();
-        if (now > deadline) return false;
-        const remaining: c.DWORD = @intCast(@min(deadline - now, 50));
-        _ = c.MsgWaitForMultipleObjectsEx(
-            0,
-            null,
-            remaining,
-            c.QS_ALLINPUT,
-            c.MWMO_INPUTAVAILABLE,
-        );
-    }
-}
-
-/// Drain callbacks that UIAutomationCore may still have in flight after the
-/// client removes its handlers. Counts must remain unchanged and both handler
-/// references must reach the caller's expected ownership counts for a full
-/// quiet interval before exact delivery assertions or destruction are safe.
-fn quiesceNativeEvents(
-    record: *const NativeEventRecord,
-    automation_handler: *const NativeAutomationEventHandler,
-    notification_handler: *const NativeNotificationEventHandler,
-    automation_target_refs: c.ULONG,
-    notification_target_refs: c.ULONG,
-    pending_quit: *?c.INT,
-    timeout_ms: c.DWORD,
-) bool {
-    const quiet_interval_ms: u64 = 100;
-    const deadline = c.GetTickCount64() + timeout_ms;
-    var last_standard = record.standard_count.load(.acquire);
-    var last_notification = record.notification_count.load(.acquire);
-    var quiet_since: ?u64 = null;
-
-    while (true) {
-        if (!pumpNativeMessageBatch(deadline, pending_quit)) return false;
-
-        const now = c.GetTickCount64();
-        if (now > deadline) return false;
-        const standard = record.standard_count.load(.acquire);
-        const notification = record.notification_count.load(.acquire);
-        const handlers_released =
-            automation_handler.ref_count.load(.acquire) == automation_target_refs and
-            notification_handler.ref_count.load(.acquire) == notification_target_refs;
-        if (standard != last_standard or notification != last_notification) {
-            last_standard = standard;
-            last_notification = notification;
-            quiet_since = if (handlers_released) now else null;
-        } else if (handlers_released) {
-            const stable_since = quiet_since orelse blk: {
-                quiet_since = now;
-                break :blk now;
-            };
-            if (now - stable_since >= quiet_interval_ms) return true;
-        } else {
-            quiet_since = null;
-        }
-
-        const quiet_remaining = if (quiet_since) |stable_since|
-            quiet_interval_ms -| (now - stable_since)
-        else
-            quiet_interval_ms;
-        const remaining: c.DWORD = @intCast(@min(
-            @min(deadline - now, quiet_remaining),
-            50,
-        ));
-        _ = c.MsgWaitForMultipleObjectsEx(
-            0,
-            null,
-            remaining,
-            c.QS_ALLINPUT,
-            c.MWMO_INPUTAVAILABLE,
-        );
-    }
-}
-
-fn testWindow() !c.HWND {
-    const instance: c.HINSTANCE = @ptrCast(c.GetModuleHandleW(null) orelse
-        return error.GetModuleHandleFailed);
-    return c.CreateWindowExW(
-        c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE,
-        std.unicode.utf8ToUtf16LeStringLiteral("STATIC"),
-        null,
-        c.WS_OVERLAPPED,
-        -32_000,
-        -32_000,
-        80,
-        20,
-        null,
-        null,
-        instance,
-        null,
-    ) orelse error.CreateTestWindowFailed;
-}
+const pumpNativeEvents = UiaTestFixtures.pumpNativeEvents;
+const quiesceNativeEvents = UiaTestFixtures.quiesceNativeEvents;
 
 fn providerTestSubclassProc(
     hwnd: c.HWND,
@@ -2549,15 +2245,11 @@ test "UIA point mapping retains trailing blank-row provenance" {
 
 test "UIA text provider exposes canonical Simple Text Text2 and event-advice identity" {
     const testing = std.testing;
-    const initialized = c.CoInitializeEx(
-        null,
-        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
-    );
-    if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
-        return error.CoInitializeFailed;
-    defer if (initialized >= 0) c.CoUninitialize();
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     try testing.expect(c.GetForegroundWindow() != hwnd);
     var owner: TestOwner = .{ .alloc = testing.allocator };
     const provider = try UiaTextProvider.create(
@@ -2645,15 +2337,11 @@ test "UIA text provider exposes canonical Simple Text Text2 and event-advice ide
 
 test "UIA text provider creation rolls back every allocation failure" {
     const testing = std.testing;
-    const initialized = c.CoInitializeEx(
-        null,
-        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
-    );
-    if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
-        return error.CoInitializeFailed;
-    defer if (initialized >= 0) c.CoUninitialize();
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     const Harness = struct {
         fn run(alloc: Allocator, window: c.HWND) !void {
             var owner: TestOwner = .{ .alloc = alloc };
@@ -2676,15 +2364,11 @@ test "UIA text provider creation rolls back every allocation failure" {
 
 test "UIA text provider is discovered through a consumed WM_GETOBJECT request" {
     const testing = std.testing;
-    const initialized = c.CoInitializeEx(
-        null,
-        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
-    );
-    if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
-        return error.CoInitializeFailed;
-    defer if (initialized >= 0) c.CoUninitialize();
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     try testing.expect(c.GetForegroundWindow() != hwnd);
     var owner: TestOwner = .{ .alloc = testing.allocator };
     const provider = try UiaTextProvider.create(
@@ -2703,18 +2387,9 @@ test "UIA text provider is discovered through a consumed WM_GETOBJECT request" {
     ) != 0);
     defer _ = c.RemoveWindowSubclass(hwnd, providerTestSubclassProc, 1);
 
-    var automation_raw: ?*anyopaque = null;
-    const create_hr = c.CoCreateInstance(
-        &c.CLSID_CUIAutomation,
-        null,
-        c.CLSCTX_INPROC_SERVER,
-        &c.IID_IUIAutomation,
-        &automation_raw,
-    );
-    if (create_hr < 0 or automation_raw == null)
-        return error.CreateUiAutomationFailed;
-    const automation: *c.IUIAutomation = @ptrCast(@alignCast(automation_raw.?));
-    defer _ = call(automation, "Release", .{});
+    var automation_client = try AutomationClient.init();
+    defer automation_client.deinit();
+    const automation = automation_client.interface;
 
     var element: ?*c.IUIAutomationElement = null;
     try testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
@@ -2738,18 +2413,14 @@ test "UIA text provider is discovered through a consumed WM_GETOBJECT request" {
 
 test "UIA text provider native subscriptions receive exact terminal events" {
     const testing = std.testing;
-    var pending_quit: ?c.INT = null;
-    defer if (pending_quit) |code| c.PostQuitMessage(code);
-    const initialized = c.CoInitializeEx(
-        null,
-        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
-    );
-    if (initialized == c.RPC_E_CHANGED_MODE) return error.SkipZigTest;
-    try testing.expect(initialized == c.S_OK or initialized == c.S_FALSE);
-    defer c.CoUninitialize();
+    var pending_quit: PendingQuit = .{};
+    defer pending_quit.deinit();
+    var apartment = try ComApartment.init(.require_sta);
+    defer apartment.deinit();
 
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     try testing.expect(c.GetForegroundWindow() != hwnd);
 
     var owner: EventTestOwner = .{
@@ -2772,17 +2443,9 @@ test "UIA text provider native subscriptions receive exact terminal events" {
     ) != 0);
     defer _ = c.RemoveWindowSubclass(hwnd, providerTestSubclassProc, 2);
 
-    var automation_raw: ?*anyopaque = null;
-    try testing.expectEqual(c.S_OK, c.CoCreateInstance(
-        &c.CLSID_CUIAutomation8,
-        null,
-        c.CLSCTX_INPROC_SERVER,
-        &c.IID_IUIAutomation5,
-        &automation_raw,
-    ));
-    try testing.expect(automation_raw != null);
-    const automation: *c.IUIAutomation5 = @ptrCast(@alignCast(automation_raw.?));
-    defer _ = call(automation, "Release", .{});
+    var automation_client = try AutomationClient5.init();
+    defer automation_client.deinit();
+    const automation = automation_client.interface;
 
     var element: ?*c.IUIAutomationElement = null;
     try testing.expectEqual(c.S_OK, call(automation, "ElementFromHandle", .{
@@ -2855,7 +2518,7 @@ test "UIA text provider native subscriptions receive exact terminal events" {
             notification_handler,
             @intFromBool(automation_handler_owned),
             @intFromBool(notification_handler_owned),
-            &pending_quit,
+            &pending_quit.code,
             3_000,
         )) {
             var automation_refs = automation_handler.ref_count.load(.acquire);
@@ -2920,7 +2583,7 @@ test "UIA text provider native subscriptions receive exact terminal events" {
         .visible = true,
         .output = true,
     })));
-    try testing.expect(pumpNativeEvents(record, &pending_quit, 3_000));
+    try testing.expect(pumpNativeEvents(record, &pending_quit.code, 3_000));
     try testing.expect(c.GetForegroundWindow() != hwnd);
 
     // Client-side text inspection happens on this provider STA only after all
@@ -2969,7 +2632,7 @@ test "UIA text provider native subscriptions receive exact terminal events" {
         notification_handler,
         1,
         1,
-        &pending_quit,
+        &pending_quit.code,
         3_000,
     ));
     try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
@@ -3006,15 +2669,11 @@ test "UIA text provider native subscriptions receive exact terminal events" {
 
 test "UIA text provider caches coherent snapshots and returns truthful ranges" {
     const testing = std.testing;
-    const initialized = c.CoInitializeEx(
-        null,
-        c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE,
-    );
-    if (initialized < 0 and initialized != c.RPC_E_CHANGED_MODE)
-        return error.CoInitializeFailed;
-    defer if (initialized >= 0) c.CoUninitialize();
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var apartment = try ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     try testing.expect(c.GetForegroundWindow() != hwnd);
     var owner: TestOwner = .{ .alloc = testing.allocator };
     const provider = try UiaTextProvider.create(
@@ -3137,8 +2796,9 @@ test "UIA text provider caches coherent snapshots and returns truthful ranges" {
 
 test "UIA text provider event subscription primes before first mutation without a query" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{ .listening = false };
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3206,8 +2866,9 @@ test "UIA text provider event subscription primes before first mutation without 
 
 test "UIA text provider hidden subscription baseline suppresses notifications" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{
         .alloc = testing.allocator,
         .visible = false,
@@ -3235,8 +2896,9 @@ test "UIA text provider hidden subscription baseline suppresses notifications" {
 
 test "UIA text provider failed event subscription leaves delivery disarmed" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .fail_build = true };
     var sink: FakeEventSink = .{};
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3269,8 +2931,9 @@ test "UIA text provider failed event subscription leaves delivery disarmed" {
 
 test "UIA text provider events listener gate performs no snapshot or BSTR work" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator };
     var sink: FakeEventSink = .{ .listening = false };
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3308,8 +2971,9 @@ test "UIA text provider events listener gate performs no snapshot or BSTR work" 
 
 test "UIA text provider global listener fallback requires a prior query baseline" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{};
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3339,8 +3003,9 @@ test "UIA text provider global listener fallback requires a prior query baseline
 
 test "UIA text provider event self-retain survives listener-time detach and release" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator };
     var sink: FakeEventSink = .{
         .detach_on_listen = true,
@@ -3378,8 +3043,9 @@ test "UIA text provider event self-retain survives listener-time detach and rele
 
 test "UIA text provider events publish current snapshot before ordered raises" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator };
     var sink: FakeEventSink = .{
         .query_on_raise = true,
@@ -3457,8 +3123,9 @@ test "UIA text provider events publish current snapshot before ordered raises" {
 
 test "UIA text provider standard-event reentrancy suppresses pending notification" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{ .deactivate_notification_on_automation = true };
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3500,8 +3167,9 @@ test "UIA text provider standard-event reentrancy suppresses pending notificatio
 
 test "UIA text provider new event slot starts at its own current boundary" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{};
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3565,8 +3233,9 @@ test "UIA text provider new event slot starts at its own current boundary" {
 
 test "UIA text provider event-slot churn preserves unrelated delivery" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{ .churn_subscription_on_automation = true };
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3645,8 +3314,9 @@ test "UIA text provider event-slot churn preserves unrelated delivery" {
 
 test "UIA text provider notification churn preserves later standard events" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{
         .churn_subscription_on_automation = true,
@@ -3729,8 +3399,9 @@ test "UIA text provider notification churn preserves later standard events" {
 
 test "UIA text provider prepublication churn preserves newer slot cache and echo" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{
         .churn_subscription_event_id = notification_event_id,
@@ -3801,8 +3472,9 @@ test "UIA text provider prepublication churn preserves newer slot cache and echo
 
 test "UIA text provider prepublication removal abandons the old boundary" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{
         .churn_subscription_event_id = notification_event_id,
@@ -3848,8 +3520,9 @@ test "UIA text provider prepublication removal abandons the old boundary" {
 
 test "UIA text provider event batch rejects a newer snapshot without absorbing it" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{};
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3896,8 +3569,9 @@ test "UIA text provider event batch rejects a newer snapshot without absorbing i
 
 test "UIA text provider events suppress echo and gate hidden speech" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "prompt" };
     var sink: FakeEventSink = .{};
     const provider = try UiaTextProvider.createWithEventSink(
@@ -3984,8 +3658,9 @@ test "UIA text provider events suppress echo and gate hidden speech" {
 
 test "UIA text provider activity suppression survives failed hide and restore" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{};
     const provider = try UiaTextProvider.createWithEventSink(
@@ -4066,8 +3741,9 @@ test "UIA text provider activity suppression survives failed hide and restore" {
 
 test "UIA text provider event BSTR and snapshot failures preserve publication" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "a" };
     var sink: FakeEventSink = .{ .fail_bstr_at = 0 };
     const provider = try UiaTextProvider.createWithEventSink(
@@ -4126,8 +3802,9 @@ test "UIA text provider event BSTR and snapshot failures preserve publication" {
 
 test "UIA text provider event rearm primes current cache without backlog" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{ .listening = false };
     const provider = try UiaTextProvider.createWithEventSink(
@@ -4171,8 +3848,9 @@ test "UIA text provider event rearm primes current cache without backlog" {
 
 test "UIA text provider event self-retain survives raise-time detach and release" {
     const testing = std.testing;
-    const hwnd = try testWindow();
-    defer _ = c.DestroyWindow(hwnd);
+    var test_window = try HiddenWindow.init();
+    defer test_window.deinit();
+    const hwnd = test_window.hwnd;
     var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
     var sink: FakeEventSink = .{
         .detach_on_raise = true,

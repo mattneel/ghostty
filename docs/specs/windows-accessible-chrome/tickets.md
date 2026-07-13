@@ -9,7 +9,7 @@ provider or production-integration files.
 
 ---
 
-## WUIAC-1: Extract Safe Native UIA Test Fixtures
+## WUIAC-1: Extract Safe Native UIA Test Fixtures ✅
 
 **Specs**: `tech-plan.md` §Evidence and Project-Native Patterns, §Testing Strategy
 **Files**: `src/apprt/win32/UiaTestFixtures.zig`,
@@ -42,19 +42,19 @@ SAFEARRAY, and event declaration required by later tickets.
 
 **Acceptance Criteria**:
 
-- [ ] Existing UIA text/event native tests retain identical assertions.
-- [ ] The shared fixture never calls `ShowWindow`, `SetFocus`, foreground APIs,
+- [x] Existing UIA text/event native tests retain identical assertions.
+- [x] The shared fixture never calls `ShowWindow`, `SetFocus`, foreground APIs,
   input injection, or cursor APIs.
-- [ ] Every wait/pump is bounded and preserves a received `WM_QUIT`.
-- [ ] Handler teardown proves quiescence and zero final references, or retains
+- [x] Every wait/pump is bounded and preserves a received `WM_QUIT`.
+- [x] Handler teardown proves quiescence and zero final references, or retains
   backing storage on an already-failing unsafe cleanup path.
-- [ ] Required SDK interfaces/constants compile from the central `c.zig` import.
-- [ ] Formatting and targeted text-provider tests pass with `--summary all`.
+- [x] Required SDK interfaces/constants compile from the central `c.zig` import.
+- [x] Formatting and targeted text-provider tests pass with `--summary all`.
 
 **Verification**:
 
-- `zig build test -Dtest-filter="UI Automation" --summary all`
-- `zig build test -Dtest-filter="UIA provider" --summary all`
+- `zig build test -Dtest-filter="UIA text provider" --summary all`
+- `zig build test -Dtest-filter="UIA native hidden window" --summary all`
 - `zig build -Dapp-runtime=none --summary all`
 - Foreground/process audit; no `ghostty.exe` process.
 

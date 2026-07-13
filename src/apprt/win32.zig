@@ -38,6 +38,7 @@ pub const ReadonlyOverlay = @import("win32/ReadonlyOverlay.zig");
 pub const ChildExitedOverlay = @import("win32/ChildExitedOverlay.zig");
 
 test {
+    _ = @import("win32/UiaTestFixtures.zig");
     _ = UiaTextSnapshot;
     _ = UiaTextEvents;
     _ = UiaTextRangeModel;
