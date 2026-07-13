@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-13) -->
+<!-- status: implemented and verified (2026-07-13) -->
 # Tickets: Accessible Windows Tab and Split Controls
 
 ## Execution Order
@@ -416,7 +416,7 @@ every raise safe under detach/removal/reentrant query.
 
 ---
 
-## WUIAC-8: Complete Native Parity Gates
+## WUIAC-8: Complete Native Parity Gates ✅
 
 **Specs**: all locked specs; `tech-plan.md` §Testing Strategy
 **Files**: `PARITY.md`, `docs/specs/windows-accessible-chrome/*.md`, and only
@@ -435,19 +435,19 @@ certification remains unchecked and separate.
 
 **Acceptance Criteria**:
 
-- [ ] Native v6 tab patterns, ControllerFor, page fragment navigation,
+- [x] Native v6 tab patterns, ControllerFor, page fragment navigation,
   HwndOverride/Text2 uniqueness, pane focus, divider Transform, events, zoom,
   DPI, retained teardown, and foreground invariance all pass.
-- [ ] `zig fmt .` changes nothing after final formatting.
-- [ ] Native and compatibility builds pass.
-- [ ] Complete native and compatibility suites report zero failures using
+- [x] `zig fmt .` changes nothing after final formatting.
+- [x] Native and compatibility builds pass.
+- [x] Complete native and compatibility suites report zero failures using
   `--summary all`.
-- [ ] Diff audit contains no debug shortcuts, C shim, null cursor/resource
+- [x] Diff audit contains no debug shortcuts, C shim, null cursor/resource
   placeholders, fake accessibility controls, or unrelated user changes.
-- [ ] No Ghostty process is launched or left running.
-- [ ] Only `PARITY.md` accessible tab/split controls is checked; manual AT/IME
+- [x] No Ghostty process is launched or left running.
+- [x] Only `PARITY.md` accessible tab/split controls is checked; manual AT/IME
   certification remains unchecked.
-- [ ] Spec status headers say implemented and verified with the completion date.
+- [x] Spec status headers say implemented and verified with the completion date.
 
 **Verification**:
 
@@ -457,6 +457,22 @@ certification remains unchecked and separate.
 - `zig build test --summary all`
 - `zig build test -Dapp-runtime=none --summary all`
 - `git diff --check`; `git status --short`; process audit.
+
+Completed on 2026-07-13. The focused native matrix passed the v6 tab,
+ControllerFor, fragment composition/lifetime, real pane-focus and divider-Move,
+96/144/192-DPI geometry, chrome-event, and renderer-wakeup regressions. The
+broad `UIA chrome` filter passed all 109 tests. The native application build
+passed all 87 steps and the runtime-none compatibility build passed all 70.
+The complete native suite passed 3,296 tests with 56 platform skips out of
+3,352 total in 238.7 seconds; the complete compatibility suite passed 3,038
+tests with the same 56 skips out of 3,094 total in 226.3 seconds. Both reported
+zero failures using `--summary all`.
+
+`zig fmt .` produced no changes, `git diff --check` was clean, and the final
+process audit was empty. Native fixtures were hidden or offscreen,
+nonactivating, and fixture-local; verification launched no Ghostty application,
+moved no cursor, injected no input, manipulated no unrelated desktop window,
+and left no Ghostty, test, Zig, or build process running.
 
 **Rollback**: Revert only the final parity/spec commit if gates were recorded
 incorrectly; implementation commits remain independently revertible.

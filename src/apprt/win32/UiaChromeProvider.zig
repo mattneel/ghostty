@@ -2901,6 +2901,25 @@ fn nativeElementHasPattern(
     return false;
 }
 
+fn expectNativeAutomationId(
+    element: *c.IUIAutomationElement,
+    expected: []const u16,
+) !void {
+    var automation_id: c.BSTR = null;
+    try std.testing.expectEqual(c.S_OK, call(
+        element,
+        "get_CurrentAutomationId",
+        .{&automation_id},
+    ));
+    try std.testing.expect(automation_id != null);
+    defer c.SysFreeString(automation_id);
+    try std.testing.expectEqualSlices(
+        u16,
+        expected,
+        automation_id[0..c.SysStringLen(automation_id)],
+    );
+}
+
 fn inspectNativeTextSubtree(
     automation: *c.IUIAutomation,
     walker: *c.IUIAutomationTreeWalker,
@@ -5404,11 +5423,13 @@ test "UIA chrome native zoom restore composes only reachable renderer Text" {
         restored_generation,
     );
     defer restored.release();
+    var action_owner: FakeActionOwner = .{};
     const provider = try UiaChromeProvider.create(
         testing.allocator,
         normal,
-        testNoopActionCallbacks(),
+        action_owner.callbacks(),
     );
+    action_owner.provider = provider;
     var provider_live = true;
     defer if (provider_live) {
         provider.detach();
@@ -5471,13 +5492,222 @@ test "UIA chrome native zoom restore composes only reachable renderer Text" {
     try expectNativePageTextProviders(page.hwnd, &both_renderers);
     try owner.expectNotForeground();
 
+    // Exercise the restored fragment through the real client API. ControlView
+    // must preserve the visual split order rather than exposing the HWND host
+    // hierarchy as duplicate controls.
+    {
+        var automation = try AutomationClient.init();
+        defer automation.deinit();
+        var native_page: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, call(
+            automation.interface,
+            "ElementFromHandle",
+            .{ page.hwnd, &native_page },
+        ));
+        try testing.expect(native_page != null);
+        defer _ = call(native_page.?, "Release", .{});
+
+        var walker: ?*c.IUIAutomationTreeWalker = null;
+        try testing.expectEqual(c.S_OK, call(
+            automation.interface,
+            "get_ControlViewWalker",
+            .{&walker},
+        ));
+        try testing.expect(walker != null);
+        defer _ = call(walker.?, "Release", .{});
+
+        var control_type: c.CONTROLTYPEID = 0;
+        try testing.expectEqual(c.S_OK, call(
+            native_page.?,
+            "get_CurrentControlType",
+            .{&control_type},
+        ));
+        try testing.expectEqual(
+            @as(c.CONTROLTYPEID, pane_control_type_id),
+            control_type,
+        );
+        try expectNativeAutomationId(
+            native_page.?,
+            std.unicode.utf8ToUtf16LeStringLiteral("tab-page"),
+        );
+
+        var native_group: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, call(
+            walker.?,
+            "GetFirstChildElement",
+            .{ native_page.?, &native_group },
+        ));
+        try testing.expect(native_group != null);
+        defer _ = call(native_group.?, "Release", .{});
+        control_type = 0;
+        try testing.expectEqual(c.S_OK, call(
+            native_group.?,
+            "get_CurrentControlType",
+            .{&control_type},
+        ));
+        try testing.expectEqual(
+            @as(c.CONTROLTYPEID, group_control_type_id),
+            control_type,
+        );
+        try expectNativeAutomationId(
+            native_group.?,
+            std.unicode.utf8ToUtf16LeStringLiteral("split-group"),
+        );
+
+        var extra_group: ?*c.IUIAutomationElement = @ptrFromInt(
+            @alignOf(c.IUIAutomationElement),
+        );
+        try testing.expectEqual(c.S_OK, call(
+            walker.?,
+            "GetNextSiblingElement",
+            .{ native_group.?, &extra_group },
+        ));
+        try testing.expect(extra_group == null);
+
+        var first_pane: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, call(
+            walker.?,
+            "GetFirstChildElement",
+            .{ native_group.?, &first_pane },
+        ));
+        try testing.expect(first_pane != null);
+        defer _ = call(first_pane.?, "Release", .{});
+
+        var divider: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, call(
+            walker.?,
+            "GetNextSiblingElement",
+            .{ first_pane.?, &divider },
+        ));
+        try testing.expect(divider != null);
+        defer _ = call(divider.?, "Release", .{});
+
+        var second_pane: ?*c.IUIAutomationElement = null;
+        try testing.expectEqual(c.S_OK, call(
+            walker.?,
+            "GetNextSiblingElement",
+            .{ divider.?, &second_pane },
+        ));
+        try testing.expect(second_pane != null);
+        defer _ = call(second_pane.?, "Release", .{});
+
+        const ordered_children = [_]struct {
+            element: *c.IUIAutomationElement,
+            control_type: c.CONTROLTYPEID,
+            automation_id: []const u16,
+        }{
+            .{
+                .element = first_pane.?,
+                .control_type = pane_control_type_id,
+                .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                    "pane-101",
+                ),
+            },
+            .{
+                .element = divider.?,
+                .control_type = thumb_control_type_id,
+                .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                    "split-divider",
+                ),
+            },
+            .{
+                .element = second_pane.?,
+                .control_type = pane_control_type_id,
+                .automation_id = std.unicode.utf8ToUtf16LeStringLiteral(
+                    "pane-202",
+                ),
+            },
+        };
+        for (ordered_children) |child| {
+            control_type = 0;
+            try testing.expectEqual(c.S_OK, call(
+                child.element,
+                "get_CurrentControlType",
+                .{&control_type},
+            ));
+            try testing.expectEqual(child.control_type, control_type);
+            try expectNativeAutomationId(
+                child.element,
+                child.automation_id,
+            );
+        }
+        var extra_child: ?*c.IUIAutomationElement = @ptrFromInt(
+            @alignOf(c.IUIAutomationElement),
+        );
+        try testing.expectEqual(c.S_OK, call(
+            walker.?,
+            "GetNextSiblingElement",
+            .{ second_pane.?, &extra_child },
+        ));
+        try testing.expect(extra_child == null);
+
+        try testing.expectEqual(c.S_OK, call(first_pane.?, "SetFocus", .{}));
+        try testing.expectEqual(@as(usize, 1), action_owner.focus_count);
+        try testing.expectEqual(@as(u64, 101), action_owner.pane_id);
+        try owner.expectNotForeground();
+
+        var transform_raw: ?*anyopaque = null;
+        try testing.expectEqual(c.S_OK, call(
+            divider.?,
+            "GetCurrentPatternAs",
+            .{
+                c.UIA_TransformPatternId,
+                &c.IID_IUIAutomationTransformPattern,
+                &transform_raw,
+            },
+        ));
+        try testing.expect(transform_raw != null);
+        const transform: *c.IUIAutomationTransformPattern = @ptrCast(
+            @alignCast(transform_raw.?),
+        );
+        defer _ = call(transform, "Release", .{});
+        const move_x = -123.5;
+        const move_y = 456.25;
+        try testing.expectEqual(c.S_OK, call(
+            transform,
+            "Move",
+            .{ move_x, move_y },
+        ));
+        try testing.expectEqual(@as(usize, 1), action_owner.move_count);
+        try testing.expectEqual(
+            restored_generation,
+            action_owner.divider_key.generation,
+        );
+        try testing.expectEqual(
+            restored_generation * 100 + 2,
+            action_owner.divider_key.divider_id,
+        );
+        try testing.expectEqual(
+            @as(u32, 7),
+            action_owner.divider_key.handle_index,
+        );
+        try testing.expectEqual(
+            Model.Orientation.horizontal,
+            action_owner.divider_key.structural_orientation,
+        );
+        try testing.expectEqual(move_x, action_owner.move_x);
+        try testing.expectEqual(move_y, action_owner.move_y);
+        try owner.expectNotForeground();
+
+        // The client-side element may outlive its detached live page. Calls
+        // remain memory-safe and report the provider's terminal state.
+        provider.detach();
+        try testing.expectEqual(
+            uia_e_element_not_available,
+            call(first_pane.?, "SetFocus", .{}),
+        );
+        try testing.expectEqual(@as(usize, 1), action_owner.focus_count);
+        try testing.expectEqual(@as(usize, 1), action_owner.move_count);
+        try owner.expectNotForeground();
+    }
+    try testing.expectEqual(@as(c.ULONG, 1), provider.ref_count.load(.acquire));
+
     try testing.expect(c.RemoveWindowSubclass(
         page.hwnd,
         providerTestSubclassProc,
         113,
     ) != 0);
     page_subclass_installed = false;
-    provider.detach();
     try testing.expectEqual(@as(usize, 1), restored.ref_count.load(.acquire));
     provider.release();
     provider_live = false;

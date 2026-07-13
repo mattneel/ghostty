@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-13) -->
+<!-- status: implemented and verified (2026-07-13) -->
 # Core Flows: Accessible Windows Tab and Split Controls
 
 ## Accessible Tree

@@ -166,7 +166,7 @@ Required:
 
 - [x] Caret, selection, visible-range and live-output events.
 
-- [ ] Accessible tab and split controls.
+- [x] Accessible tab and split controls.
 
 - [ ] Testing with Microsoft IMEs, Narrator, Accessibility Insights and common third-party screen readers.
 

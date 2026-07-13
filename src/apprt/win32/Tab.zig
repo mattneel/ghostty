@@ -1905,7 +1905,10 @@ pub fn windowProc(
 }
 
 fn dividerThickness(hwnd: c.HWND) i32 {
-    const dpi = c.GetDpiForWindow(hwnd);
+    return dividerThicknessForDpi(c.GetDpiForWindow(hwnd));
+}
+
+fn dividerThicknessForDpi(dpi: c.UINT) i32 {
     if (dpi == 0) return 4;
     return @max(1, c.MulDiv(4, @intCast(dpi), c.USER_DEFAULT_SCREEN_DPI));
 }
@@ -3800,6 +3803,410 @@ test "Win32 Tab builds hidden zoom chrome from production tree and HWND geometry
     try testing.expect(!tab.uia_chrome_recovery_pending);
     try testing.expect(c.GetForegroundWindow() != owner.hwnd);
     try testing.expect(c.GetForegroundWindow() != page.hwnd);
+}
+
+test "Win32 Tab UIA chrome uses physical geometry at 96 144 and 192 DPI" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const Fixtures = @import("UiaTestFixtures.zig");
+    const Case = struct {
+        dpi: c.UINT,
+        client: SplitLayout.Rect,
+        divider_thickness: i32,
+        panes: [3]SplitLayout.Rect,
+        root_divider: SplitLayout.Rect,
+        nested_group: SplitLayout.Rect,
+        nested_divider: SplitLayout.Rect,
+    };
+    const cases = [_]Case{
+        .{
+            .dpi = 96,
+            .client = .{ .width = 320, .height = 180 },
+            .divider_thickness = 4,
+            .panes = .{
+                .{ .width = 158, .height = 180 },
+                .{ .x = 162, .width = 158, .height = 88 },
+                .{ .x = 162, .y = 92, .width = 158, .height = 88 },
+            },
+            .root_divider = .{ .x = 158, .width = 4, .height = 180 },
+            .nested_group = .{ .x = 162, .width = 158, .height = 180 },
+            .nested_divider = .{
+                .x = 162,
+                .y = 88,
+                .width = 158,
+                .height = 4,
+            },
+        },
+        .{
+            .dpi = 144,
+            .client = .{ .width = 480, .height = 270 },
+            .divider_thickness = 6,
+            .panes = .{
+                .{ .width = 237, .height = 270 },
+                .{ .x = 243, .width = 237, .height = 132 },
+                .{ .x = 243, .y = 138, .width = 237, .height = 132 },
+            },
+            .root_divider = .{ .x = 237, .width = 6, .height = 270 },
+            .nested_group = .{ .x = 243, .width = 237, .height = 270 },
+            .nested_divider = .{
+                .x = 243,
+                .y = 132,
+                .width = 237,
+                .height = 6,
+            },
+        },
+        .{
+            .dpi = 192,
+            .client = .{ .width = 640, .height = 360 },
+            .divider_thickness = 8,
+            .panes = .{
+                .{ .width = 316, .height = 360 },
+                .{ .x = 324, .width = 316, .height = 176 },
+                .{ .x = 324, .y = 184, .width = 316, .height = 176 },
+            },
+            .root_divider = .{ .x = 316, .width = 8, .height = 360 },
+            .nested_group = .{ .x = 324, .width = 316, .height = 360 },
+            .nested_divider = .{
+                .x = 324,
+                .y = 176,
+                .width = 316,
+                .height = 8,
+            },
+        },
+    };
+    const Helpers = struct {
+        fn leafRect(
+            layout_: *const LayoutResult,
+            handle: Tree.Node.Handle,
+        ) ?SplitLayout.Rect {
+            for (layout_.leaves) |leaf| {
+                if (leaf.handle == handle) return leaf.rect;
+            }
+            return null;
+        }
+
+        fn divider(
+            layout_: *const LayoutResult,
+            handle: Tree.Node.Handle,
+        ) ?LayoutDivider {
+            for (layout_.dividers) |value| {
+                if (value.handle == handle) return value;
+            }
+            return null;
+        }
+
+        fn expectScreenRect(
+            actual: UiaChromeModel.Rect,
+            origin: c.POINT,
+            local: SplitLayout.Rect,
+        ) !void {
+            try testing.expect(actual.eql(chromeScreenRect(origin, local)));
+        }
+
+        fn expectNotForeground(hwnds: []const c.HWND) !void {
+            const foreground = c.GetForegroundWindow();
+            for (hwnds) |hwnd| try testing.expect(hwnd != foreground);
+        }
+
+        fn expectCompleteBoundsDiff(
+            old: *const UiaChromeModel,
+            new: *const UiaChromeModel,
+        ) !void {
+            var changes = try UiaChromeModel.diff(alloc, old, new, .{
+                .structure = true,
+                .bounds = true,
+            });
+            defer changes.deinit();
+            try testing.expect(!changes.structure_changed);
+            try testing.expectEqual(old.nodes.len + 1, changes.properties.len);
+            for (changes.properties, 0..) |change, index| {
+                try testing.expectEqual(UiaChromeModel.Property.bounds, change.property);
+                if (index == 0) {
+                    switch (change.subject) {
+                        .root => {},
+                        .node => return error.UnexpectedBoundsDiffSubject,
+                    }
+                    continue;
+                }
+                const key = switch (change.subject) {
+                    .root => return error.UnexpectedBoundsDiffSubject,
+                    .node => |value| value,
+                };
+                try testing.expect(key.eql(old.nodeKey(@intCast(index - 1))));
+            }
+        }
+    };
+
+    var apartment = try Fixtures.ComApartment.init(.allow_changed_mode);
+    defer apartment.deinit();
+    var owner = try ChromeSnapshotTestWindow.init(640, 360);
+    defer owner.deinit();
+    var page = try ChromeSnapshotTestWindow.init(320, 180);
+    defer page.deinit();
+    var first_host = try ChromeSnapshotTestWindow.init(100, 60);
+    defer first_host.deinit();
+    var second_host = try ChromeSnapshotTestWindow.init(100, 60);
+    defer second_host.deinit();
+    var third_host = try ChromeSnapshotTestWindow.init(100, 60);
+    defer third_host.deinit();
+
+    const hwnds = [_]c.HWND{
+        owner.hwnd,
+        page.hwnd,
+        first_host.hwnd,
+        second_host.hwnd,
+        third_host.hwnd,
+    };
+    for (hwnds) |hwnd| {
+        try testing.expect(c.IsWindow(hwnd) != 0);
+        try testing.expect(c.IsWindowVisible(hwnd) == 0);
+        try testing.expect(c.MonitorFromWindow(
+            hwnd,
+            c.MONITOR_DEFAULTTONULL,
+        ) == null);
+    }
+    try Helpers.expectNotForeground(&hwnds);
+
+    var window: Window = .{ .app = undefined, .hwnd = owner.hwnd };
+    var nested = try initReferenceNestedTree(alloc);
+    var tab: Tab = .{
+        .window = &window,
+        .title_alloc = alloc,
+        .hwnd = page.hwnd,
+        .tree = nested.tree,
+        .active_surface = nested.first,
+        .uia_chrome_provider_id = Accessibility.allocateStableId(),
+        .structure_generation = 24,
+        .parent_visible = true,
+        .initialized = true,
+    };
+    nested.tree = .empty;
+    defer {
+        var clear_hosts = tab.tree.iterator();
+        while (clear_hosts.next()) |entry| entry.view.host_hwnd = null;
+        if (tab.split_layout) |*value| value.deinit(alloc);
+        if (tab.uia_chrome_split_identities.len > 0)
+            alloc.free(tab.uia_chrome_split_identities);
+        tab.tree.deinit();
+    }
+
+    const root_split = switch (tab.tree.nodes[Tree.Node.Handle.root.idx()]) {
+        .split => |value| value,
+        .leaf => return error.UnexpectedDpiTestTopology,
+    };
+    try testing.expectEqual(Tree.Split.Layout.horizontal, root_split.layout);
+    const nested_handle = root_split.right;
+    const nested_split = switch (tab.tree.nodes[nested_handle.idx()]) {
+        .split => |value| value,
+        .leaf => return error.UnexpectedDpiTestTopology,
+    };
+    try testing.expectEqual(Tree.Split.Layout.vertical, nested_split.layout);
+    const pane_handles = [_]Tree.Node.Handle{
+        root_split.left,
+        nested_split.left,
+        nested_split.right,
+    };
+    var panes: [3]*Surface = undefined;
+    for (pane_handles, 0..) |handle, index| {
+        panes[index] = switch (tab.tree.nodes[handle.idx()]) {
+            .leaf => |surface| surface,
+            .split => return error.UnexpectedDpiTestTopology,
+        };
+    }
+    try testing.expectEqual(nested.first, panes[0]);
+
+    const host_hwnds = [_]c.HWND{
+        first_host.hwnd,
+        second_host.hwnd,
+        third_host.hwnd,
+    };
+    var pane_ids: [3]u64 = undefined;
+    for (panes, host_hwnds, 0..) |surface, host, index| {
+        surface.window = &window;
+        surface.host_hwnd = host;
+        surface.accessibility_id = Accessibility.allocateStableId();
+        try surface.title_state.setRaw(switch (index) {
+            0 => "DPI alpha",
+            1 => "DPI beta",
+            2 => "DPI gamma",
+            else => unreachable,
+        });
+        pane_ids[index] = surface.accessibility_id;
+    }
+
+    var previous: ?*UiaChromeModel.Shared = null;
+    defer if (previous) |value| value.release();
+    for (cases, 0..) |case, case_index| {
+        try testing.expectEqual(
+            case.divider_thickness,
+            dividerThicknessForDpi(case.dpi),
+        );
+        try testing.expect(c.SetWindowPos(
+            page.hwnd,
+            null,
+            0,
+            0,
+            case.client.width,
+            case.client.height,
+            c.SWP_NOMOVE | c.SWP_NOACTIVATE | c.SWP_NOZORDER,
+        ) != 0);
+        try Helpers.expectNotForeground(&hwnds);
+        try testing.expect(c.IsWindowVisible(page.hwnd) == 0);
+        try testing.expect(c.MonitorFromWindow(
+            page.hwnd,
+            c.MONITOR_DEFAULTTONULL,
+        ) == null);
+
+        var client: c.RECT = undefined;
+        try testing.expect(c.GetClientRect(page.hwnd, &client) != 0);
+        const client_bounds = clientRectBounds(client) orelse
+            return error.InvalidDpiTestClientBounds;
+        try testing.expectEqual(case.client, client_bounds);
+        if (tab.split_layout) |*value| value.deinit(alloc);
+        tab.split_layout = try SplitLayout.project(
+            Tree,
+            alloc,
+            &tab.tree,
+            client_bounds,
+            case.divider_thickness,
+        );
+        try testing.expectEqual(@as(usize, 3), tab.split_layout.?.leaves.len);
+        try testing.expectEqual(@as(usize, 2), tab.split_layout.?.dividers.len);
+        for (pane_handles, case.panes) |handle, expected| {
+            try testing.expectEqual(
+                expected,
+                Helpers.leafRect(&tab.split_layout.?, handle) orelse
+                    return error.MissingDpiTestLeaf,
+            );
+        }
+        const root_commit = Helpers.divider(
+            &tab.split_layout.?,
+            Tree.Node.Handle.root,
+        ) orelse return error.MissingDpiTestDivider;
+        const nested_commit = Helpers.divider(
+            &tab.split_layout.?,
+            nested_handle,
+        ) orelse return error.MissingDpiTestDivider;
+        try testing.expectEqual(case.client, root_commit.bounds);
+        try testing.expectEqual(case.root_divider, root_commit.rect);
+        try testing.expectEqual(case.nested_group, nested_commit.bounds);
+        try testing.expectEqual(case.nested_divider, nested_commit.rect);
+
+        var screen_origin: c.POINT = .{ .x = 0, .y = 0 };
+        try testing.expect(c.ClientToScreen(page.hwnd, &screen_origin) != 0);
+        try testing.expect(screen_origin.x < 0 and screen_origin.y < 0);
+        const shared = try tab.buildUiaChromeSnapshotWithAllocator(
+            alloc,
+            @intCast(case_index + 1),
+        );
+        var shared_owned = true;
+        errdefer if (shared_owned) shared.release();
+        const snapshot = &shared.value;
+        try testing.expect(snapshot.root.offscreen);
+        try Helpers.expectScreenRect(snapshot.root.bounds, screen_origin, case.client);
+        try testing.expectEqual(@as(usize, 7), snapshot.nodes.len);
+
+        var pane_nodes: [3]u32 = undefined;
+        for (pane_ids, case.panes, 0..) |pane_id, expected, index| {
+            const node_index = snapshot.resolve(.{
+                .kind = .pane,
+                .id = pane_id,
+                .generation = null,
+            }) orelse return error.MissingDpiTestPane;
+            pane_nodes[index] = node_index;
+            try testing.expect(snapshot.nodes[node_index].offscreen);
+            try Helpers.expectScreenRect(
+                snapshot.nodes[node_index].bounds,
+                screen_origin,
+                expected,
+            );
+        }
+
+        const root_identity = tab.uia_chrome_split_identities[
+            Tree.Node.Handle.root.idx()
+        ];
+        const nested_identity = tab.uia_chrome_split_identities[nested_handle.idx()];
+        const root_group_node = snapshot.resolve(.{
+            .kind = .split_group,
+            .id = root_identity.group_id,
+            .generation = tab.structure_generation,
+        }) orelse return error.MissingDpiTestSplitGroup;
+        const root_divider_node = snapshot.resolve(.{
+            .kind = .divider,
+            .id = root_identity.divider_id,
+            .generation = tab.structure_generation,
+        }) orelse return error.MissingDpiTestDivider;
+        const nested_group_node = snapshot.resolve(.{
+            .kind = .split_group,
+            .id = nested_identity.group_id,
+            .generation = tab.structure_generation,
+        }) orelse return error.MissingDpiTestSplitGroup;
+        const nested_divider_node = snapshot.resolve(.{
+            .kind = .divider,
+            .id = nested_identity.divider_id,
+            .generation = tab.structure_generation,
+        }) orelse return error.MissingDpiTestDivider;
+        try Helpers.expectScreenRect(
+            snapshot.nodes[root_group_node].bounds,
+            screen_origin,
+            case.client,
+        );
+        try Helpers.expectScreenRect(
+            snapshot.nodes[root_divider_node].bounds,
+            screen_origin,
+            case.root_divider,
+        );
+        try Helpers.expectScreenRect(
+            snapshot.nodes[nested_group_node].bounds,
+            screen_origin,
+            case.nested_group,
+        );
+        try Helpers.expectScreenRect(
+            snapshot.nodes[nested_divider_node].bounds,
+            screen_origin,
+            case.nested_divider,
+        );
+        const root_target = snapshot.nodes[root_divider_node].target.divider;
+        const nested_target = snapshot.nodes[nested_divider_node].target.divider;
+        try testing.expectEqual(
+            @as(f64, @floatFromInt(case.divider_thickness)),
+            root_target.thickness,
+        );
+        try testing.expectEqual(root_target.thickness, nested_target.thickness);
+        try Helpers.expectScreenRect(
+            root_target.containing_bounds,
+            screen_origin,
+            case.client,
+        );
+        try Helpers.expectScreenRect(
+            nested_target.containing_bounds,
+            screen_origin,
+            case.nested_group,
+        );
+
+        const pane_one = snapshot.nodes[pane_nodes[0]].bounds;
+        const pane_two = snapshot.nodes[pane_nodes[1]].bounds;
+        const pane_three = snapshot.nodes[pane_nodes[2]].bounds;
+        const root_thumb = snapshot.nodes[root_divider_node].bounds;
+        const nested_thumb = snapshot.nodes[nested_divider_node].bounds;
+        const nested_bounds = snapshot.nodes[nested_group_node].bounds;
+        try testing.expectEqual(pane_one.x + pane_one.width, root_thumb.x);
+        try testing.expectEqual(root_thumb.x + root_thumb.width, nested_bounds.x);
+        try testing.expectEqual(pane_two.y + pane_two.height, nested_thumb.y);
+        try testing.expectEqual(nested_thumb.y + nested_thumb.height, pane_three.y);
+
+        if (previous) |old| {
+            try testing.expect(old.value.root.bounds.width != snapshot.root.bounds.width);
+            try testing.expect(old.value.root.bounds.height != snapshot.root.bounds.height);
+            try Helpers.expectCompleteBoundsDiff(&old.value, snapshot);
+            old.release();
+        }
+        previous = shared;
+        shared_owned = false;
+        try Helpers.expectNotForeground(&hwnds);
+    }
+    try Helpers.expectNotForeground(&hwnds);
+    for (hwnds) |hwnd| try testing.expect(c.IsWindowVisible(hwnd) == 0);
 }
 
 test "UIA chrome event publication commits the Tab revision before page flush" {
