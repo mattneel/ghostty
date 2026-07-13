@@ -23,6 +23,8 @@ const NativeProgressOverlay = @import("ProgressOverlay.zig");
 const TitleState = @import("TitleState.zig");
 const TsfManager = @import("TsfManager.zig");
 const TsfTextStore = @import("TsfTextStore.zig");
+const UiaTextProvider = @import("UiaTextProvider.zig");
+const UiaTextSnapshot = @import("UiaTextSnapshot.zig");
 const win32_input = @import("input.zig");
 
 const log = std.log.scoped(.win32);
@@ -31,6 +33,8 @@ const clipboard_read_timer: usize = 1;
 const clipboard_write_timer: usize = 2;
 const clipboard_retry_ms: c.UINT = 10;
 const clipboard_max_attempts: u8 = 8;
+const uia_e_element_not_available: c.HRESULT = @bitCast(@as(u32, 0x80040201));
+const uia_e_invalid_operation: c.HRESULT = @bitCast(@as(u32, 0x80131509));
 
 pub const Tree = datastruct.SplitTree(Surface);
 
@@ -68,6 +72,7 @@ renderer_recovery_started: bool = false,
 renderer_visible: bool = true,
 inactive_overlay_visible: bool = false,
 tsf_document: ?TsfManager.Document = null,
+uia_text_provider: ?*UiaTextProvider = null,
 
 const PendingClipboardRead = struct {
     request: apprt.ClipboardRequest,
@@ -188,6 +193,22 @@ pub fn init(
         self.core_initialized = false;
     }
 
+    self.uia_text_provider = try UiaTextProvider.create(
+        app.core_app.alloc,
+        hwnd,
+        "Terminal content: Ghostty",
+        .{
+            .userdata = self,
+            .generation = uiaGeneration,
+            .build_snapshot = uiaBuildSnapshot,
+            .state = uiaState,
+            .geometry = uiaGeometry,
+            .select = uiaSelect,
+            .scroll_into_view = uiaScrollIntoView,
+        },
+    );
+    errdefer self.detachUiaTextProvider();
+
     try self.scrollbar.init(
         app.instance,
         host_hwnd,
@@ -283,6 +304,7 @@ pub fn deinit(self: *Surface) void {
     if (self.closing) return;
     self.closing = true;
 
+    self.detachUiaTextProvider();
     self.cancelClipboardOperations();
     if (self.tsf_document) |*document| document.deinit();
     self.tsf_document = null;
@@ -513,6 +535,11 @@ pub fn setTitle(self: *Surface, title: [:0]const u8) !void {
 pub fn setTitleOverride(self: *Surface, title: ?[]const u8) !void {
     try self.title_state.setOverride(title);
     self.window.surfaceTitleChanged(self);
+}
+
+pub fn setAccessibilityName(self: *Surface, name: []const u8) !void {
+    const provider = self.uia_text_provider orelse return;
+    try provider.setName(name);
 }
 
 pub fn titleOverride(self: *const Surface) ?[:0]const u8 {
@@ -862,6 +889,157 @@ fn childExitedClose(userdata: *anyopaque) void {
     self.app.requestCloseSurface(self, false);
 }
 
+fn detachUiaTextProvider(self: *Surface) void {
+    const provider = self.uia_text_provider orelse return;
+    self.uia_text_provider = null;
+    provider.detach();
+    provider.release();
+}
+
+fn uiaSurface(userdata: ?*anyopaque) ?*Surface {
+    const self: *Surface = @ptrCast(@alignCast(userdata orelse return null));
+    if (self.closing or !self.core_initialized or self.hwnd == null or
+        c.IsWindow(self.hwnd) == 0)
+    {
+        return null;
+    }
+    return self;
+}
+
+fn uiaGeneration(userdata: ?*anyopaque, output: *u64) c.HRESULT {
+    const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
+    output.* = self.core_surface.accessibilityTextGeneration();
+    return c.S_OK;
+}
+
+fn uiaGeometry(
+    userdata: ?*anyopaque,
+    output: *UiaTextSnapshot.Geometry,
+) c.HRESULT {
+    const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
+    var client: c.RECT = undefined;
+    if (c.GetClientRect(self.hwnd, &client) == 0)
+        return uia_e_element_not_available;
+    var origin: c.POINT = .{ .x = 0, .y = 0 };
+    if (c.ClientToScreen(self.hwnd, &origin) == 0)
+        return uia_e_element_not_available;
+
+    const width = @max(client.right - client.left, 0);
+    const height = @max(client.bottom - client.top, 0);
+    const metrics = self.core_surface.accessibilityTextSize();
+    const focused = c.GetFocus() == self.hwnd;
+    const visible = self.renderer_visible and width > 0 and height > 0 and
+        c.IsWindowVisible(self.hwnd) != 0 and
+        c.IsWindowVisible(self.host_hwnd) != 0 and
+        c.IsWindowVisible(self.window.hwnd) != 0 and
+        c.IsIconic(self.window.hwnd) == 0;
+    output.* = .{
+        .screen_x = origin.x,
+        .screen_y = origin.y,
+        .client_width = @intCast(width),
+        .client_height = @intCast(height),
+        .padding_x = @floatFromInt(metrics.padding.left),
+        .padding_y = @floatFromInt(metrics.padding.top),
+        .cell_width = @floatFromInt(metrics.cell.width),
+        .cell_height = @floatFromInt(metrics.cell.height),
+        .visible = visible,
+        .focused = focused,
+    };
+    return c.S_OK;
+}
+
+fn uiaState(userdata: ?*anyopaque, output: *UiaTextProvider.State) c.HRESULT {
+    const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
+    var geometry: UiaTextSnapshot.Geometry = .{};
+    const geometry_hr = uiaGeometry(userdata, &geometry);
+    if (geometry_hr < 0) return geometry_hr;
+    output.* = .{
+        .focused = geometry.focused,
+        .focusable = self.window.canFocusSurface(self),
+        .enabled = !self.closing,
+        .offscreen = !geometry.visible,
+    };
+    return c.S_OK;
+}
+
+fn uiaBuildSnapshot(
+    userdata: ?*anyopaque,
+    output: *?*UiaTextSnapshot.Shared,
+) c.HRESULT {
+    output.* = null;
+    const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
+    var capture = self.core_surface.accessibilityTextCapture(
+        self.app.core_app.alloc,
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => c.E_OUTOFMEMORY,
+        // A positive S_FALSE tells the provider cache to consume its one
+        // bounded retry without publishing a mixed-generation candidate.
+        error.TerminalChanged => c.S_FALSE,
+    };
+    defer capture.deinit();
+    var geometry: UiaTextSnapshot.Geometry = .{};
+    const geometry_hr = uiaGeometry(userdata, &geometry);
+    if (geometry_hr < 0) return geometry_hr;
+    output.* = UiaTextSnapshot.Shared.create(self.app.core_app.alloc, .{
+        .generation = capture.generation,
+        .utf8 = capture.utf8,
+        .rows = capture.rows,
+        .cells = capture.cells,
+        .viewport = capture.viewport,
+        .selection = capture.selection,
+        .caret = capture.caret,
+        .geometry = geometry,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => c.E_OUTOFMEMORY,
+        else => c.E_UNEXPECTED,
+    };
+    return c.S_OK;
+}
+
+fn uiaSelect(
+    userdata: ?*anyopaque,
+    generation: u64,
+    range: ?UiaTextSnapshot.PointRange,
+    rectangle: bool,
+) c.HRESULT {
+    const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
+    const applied = self.core_surface.accessibilityTextSelect(
+        generation,
+        range,
+        rectangle,
+    ) catch |err| return uiaActionError(err);
+    return if (applied) c.S_OK else uia_e_invalid_operation;
+}
+
+fn uiaScrollIntoView(
+    userdata: ?*anyopaque,
+    generation: u64,
+    rows: UiaTextSnapshot.RowRange,
+    align_to_top: bool,
+) c.HRESULT {
+    const self = uiaSurface(userdata) orelse return uia_e_element_not_available;
+    const grid_rows = @max(
+        self.core_surface.accessibilityTextSize().grid().rows,
+        1,
+    );
+    const target = if (align_to_top)
+        rows.first
+    else
+        rows.last -| @as(u32, grid_rows - 1);
+    const applied = self.core_surface.accessibilityTextScroll(
+        generation,
+        target,
+    ) catch |err| return uiaActionError(err);
+    return if (applied) c.S_OK else uia_e_invalid_operation;
+}
+
+fn uiaActionError(err: anyerror) c.HRESULT {
+    return switch (err) {
+        error.OutOfMemory => c.E_OUTOFMEMORY,
+        else => c.E_FAIL,
+    };
+}
+
 pub fn present(self: *Surface) void {
     _ = self.window.selectSurface(self);
     self.window.present();
@@ -924,6 +1102,10 @@ pub fn hostWindowProc(
             surface.setRendererVisible(
                 wparam != 0 and surface.window.isSurfaceEffectivelyVisible(surface),
             );
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_WINDOWPOSCHANGED => {
+            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_SETFOCUS => {
@@ -991,6 +1173,11 @@ pub fn windowProc(
     };
 
     const surface = self orelse return c.DefWindowProcW(hwnd, message, wparam, lparam);
+    if (message == c.WM_GETOBJECT) {
+        if (surface.uia_text_provider) |provider| {
+            if (provider.wmGetObject(wparam, lparam)) |result| return result;
+        }
+    }
     switch (message) {
         c.WM_ERASEBKGND => return 1,
         c.WM_CLOSE => {
@@ -1001,6 +1188,7 @@ pub fn windowProc(
             return 0;
         },
         c.WM_NCDESTROY => {
+            surface.detachUiaTextProvider();
             _ = c.SetWindowLongPtrW(hwnd, c.GWLP_USERDATA, 0);
             surface.hwnd = null;
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1014,6 +1202,7 @@ pub fn windowProc(
             return 0;
         },
         c.WM_SIZE => {
+            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             surface.notifySize();
             surface.setRendererVisible(
                 wparam != c.SIZE_MINIMIZED and
@@ -1022,6 +1211,7 @@ pub fn windowProc(
             return 0;
         },
         c.WM_SHOWWINDOW => {
+            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             surface.setRendererVisible(
                 wparam != 0 and
                     surface.window.isSurfaceEffectivelyVisible(surface),
@@ -1029,6 +1219,7 @@ pub fn windowProc(
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_SETFOCUS, c.WM_KILLFOCUS => {
+            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
             if (message == c.WM_KILLFOCUS) {
                 surface.utf16_input.reset();
                 win32_input.clearDeadKeyState();
@@ -1139,6 +1330,10 @@ pub fn windowProc(
             surface.handleTimer(wparam);
             return 0;
         },
+        c.WM_WINDOWPOSCHANGED => {
+            if (surface.core_initialized) surface.core_surface.accessibilityTextInvalidate();
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
         else => {},
     }
     return c.DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1223,6 +1418,7 @@ pub fn notifySize(self: *Surface) void {
 pub fn setRendererVisible(self: *Surface, visible: bool) void {
     if (!self.core_initialized or self.closing or
         self.renderer_visible == visible) return;
+    self.core_surface.accessibilityTextInvalidate();
     self.renderer_visible = visible;
     if (!visible) {
         self.cancelTsfComposition();
@@ -1230,6 +1426,11 @@ pub fn setRendererVisible(self: *Surface, visible: bool) void {
     self.core_surface.occlusionCallback(visible) catch |err|
         log.warn("occlusion callback failed error={}", .{err});
     if (self.tsfStore()) |store| store.notifyLayoutChanged();
+}
+
+pub fn accessibilityGeometryChanged(self: *Surface) void {
+    if (!self.core_initialized or self.closing) return;
+    self.core_surface.accessibilityTextInvalidate();
 }
 
 pub fn notifyContentScale(self: *Surface, dpi_x: u16, dpi_y: u16) void {

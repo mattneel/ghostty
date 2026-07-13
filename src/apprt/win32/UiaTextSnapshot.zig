@@ -10,6 +10,7 @@ const UiaTextSnapshot = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const CoreText = @import("../../AccessibilityTextTypes.zig");
 
 pub const Error = Allocator.Error || error{
     DocumentTooLarge,
@@ -26,15 +27,11 @@ pub const Range = struct {
     }
 };
 
-pub const Point = struct {
-    row: u32,
-    column: u32,
-};
-
-pub const ActiveEnd = enum {
-    start,
-    end,
-};
+pub const Point = CoreText.Point;
+pub const ActiveEnd = CoreText.ActiveEnd;
+pub const Affinity = CoreText.Affinity;
+pub const SourceCaret = CoreText.Caret;
+pub const PointRange = CoreText.PointRange;
 
 pub const Selection = struct {
     range: Range,
@@ -55,44 +52,10 @@ pub const Geometry = struct {
     focused: bool = false,
 };
 
-/// One physical terminal row in a copied capture. `wrap` means the row
-/// continues into the following physical row without a logical line break.
-pub const SourceRow = struct {
-    columns: u32,
-    wrap: bool = false,
-};
-
-/// One authored terminal cell. Empty cells are omitted from the capture; the
-/// builder materializes only the empty spaces needed before later content.
-/// `text` must address one complete terminal grapheme in `Source.utf8`.
-pub const SourceCell = struct {
-    text_start: u32,
-    text_len: u32,
-    row: u32,
-    column: u32,
-    width: u16 = 1,
-    /// True when the cell's leading codepoint belongs to Ghostty's configured
-    /// terminal word-boundary set.
-    word_boundary: bool = false,
-
-    pub fn text(self: SourceCell, utf8: []const u8) []const u8 {
-        return utf8[self.text_start..][0..self.text_len];
-    }
-};
-
-pub const SourceSelection = struct {
-    /// Inclusive terminal-cell endpoints. The builder converts the leading
-    /// edge of `start` and trailing edge of `end` to a half-open UIA range.
-    start: Point,
-    end: Point,
-    active_end: ActiveEnd = .end,
-    rectangle: bool = false,
-};
-
-pub const RowRange = struct {
-    first: u32,
-    last: u32,
-};
+pub const SourceRow = CoreText.Row;
+pub const SourceCell = CoreText.Cell;
+pub const SourceSelection = CoreText.Selection;
+pub const RowRange = CoreText.RowRange;
 
 /// Pointer-free input copied while the terminal is synchronized. Rows and
 /// cells must be in physical document order and cells within a row must not
@@ -104,7 +67,7 @@ pub const Source = struct {
     cells: []const SourceCell,
     viewport: ?RowRange = null,
     selection: ?SourceSelection = null,
-    caret: ?Point = null,
+    caret: ?SourceCaret = null,
     geometry: Geometry = .{},
 };
 
@@ -155,6 +118,8 @@ visible_range: ?Range,
 visible_rows: ?RowRange,
 selection: ?Selection,
 caret: ?u32,
+caret_row: ?u32,
+document_end_row: u32,
 geometry: Geometry,
 
 /// Refcounted ownership used by COM providers and ranges. The terminal
@@ -199,17 +164,25 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
     errdefer alloc.free(rows);
 
     if (source.rows.len == 0) {
+        const owned_text = try text.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_text);
+        const owned_spans = try spans.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_spans);
+        const owned_lines = try lines.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_lines);
         return .{
             .alloc = alloc,
             .generation = source.generation,
-            .text = try text.toOwnedSlice(alloc),
-            .spans = try spans.toOwnedSlice(alloc),
+            .text = owned_text,
+            .spans = owned_spans,
             .rows = rows,
-            .lines = try lines.toOwnedSlice(alloc),
+            .lines = owned_lines,
             .visible_range = null,
             .visible_rows = null,
             .selection = null,
             .caret = null,
+            .caret_row = null,
+            .document_end_row = 0,
             .geometry = source.geometry,
         };
     }
@@ -218,6 +191,17 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
         source.cells[source.cells.len - 1].row
     else
         null;
+    const last_relevant_row: ?usize = relevant: {
+        var result = last_content_row;
+        if (source.caret) |caret| {
+            result = @max(result orelse 0, @as(usize, caret.row));
+        }
+        if (source.selection) |selection| {
+            result = @max(result orelse 0, @as(usize, selection.start.row));
+            result = @max(result.?, @as(usize, selection.end.row));
+        }
+        break :relevant result;
+    };
 
     var cell_index: usize = 0;
     var row_index: usize = 0;
@@ -233,9 +217,9 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
         const line_start = try offset32(text.items.len);
         var line_content_end = line_start;
 
-        const represented = if (last_content_row) |last| first_row <= last else false;
+        const represented = if (last_relevant_row) |last| first_row <= last else false;
         const line_last_content_row: ?usize = if (represented)
-            @min(last_row, last_content_row.?)
+            if (last_content_row) |last| @min(last_row, last) else null
         else
             null;
 
@@ -296,7 +280,7 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
         }
 
         var line_end = line_content_end;
-        if (last_content_row) |last| {
+        if (last_relevant_row) |last| {
             if (last_row < last) {
                 try appendNewline(
                     alloc,
@@ -351,20 +335,26 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
     } else null;
 
     const selection: ?Selection = if (source.selection) |value| selection: {
-        const start = pointOffset(rows, spans.items, value.start, .leading);
-        const end = pointOffset(rows, spans.items, value.end, .trailing);
+        const reversed = pointOrder(value.start, value.end) == .gt;
+        const first = if (reversed) value.end else value.start;
+        const last = if (reversed) value.start else value.end;
+        const start = pointOffset(rows, spans.items, first, .leading);
+        const end = pointOffset(rows, spans.items, last, .trailing);
         break :selection .{
-            .range = if (start <= end)
-                .{ .start = start, .end = end }
-            else
-                .{ .start = end, .end = start },
-            .active_end = value.active_end,
+            .range = .{ .start = start, .end = end },
+            .active_end = if (reversed) switch (value.active_end) {
+                .start => .end,
+                .end => .start,
+            } else value.active_end,
             .rectangle = value.rectangle,
         };
     } else null;
 
     const caret: ?u32 = if (source.caret) |value|
-        pointOffset(rows, spans.items, value, .leading)
+        pointOffset(rows, spans.items, .{
+            .row = value.row,
+            .column = value.column,
+        }, value.affinity)
     else
         null;
 
@@ -386,6 +376,8 @@ pub fn init(alloc: Allocator, source: Source) Error!UiaTextSnapshot {
         .visible_rows = source.viewport,
         .selection = selection,
         .caret = caret,
+        .caret_row = if (source.caret) |value| value.row else null,
+        .document_end_row = @intCast(last_relevant_row orelse 0),
         .geometry = source.geometry,
     };
 }
@@ -402,10 +394,102 @@ pub fn documentRange(self: *const UiaTextSnapshot) Range {
     return .{ .end = @intCast(self.text.len) };
 }
 
-const Affinity = enum {
-    leading,
-    trailing,
-};
+pub fn offsetForPoint(
+    self: *const UiaTextSnapshot,
+    point: Point,
+    affinity: Affinity,
+) ?u32 {
+    if (point.row >= self.rows.len or point.column >= self.rows[point.row].columns)
+        return null;
+    return pointOffset(self.rows, self.spans, point, affinity);
+}
+
+/// Map a normalized, nondegenerate UTF-16 range back to inclusive terminal
+/// cells. A terminal selection cannot represent a line break independently of
+/// a cell, so an intersecting CRLF span maps to the final addressable cell of
+/// the physical row which owns that line break.
+pub fn pointRange(self: *const UiaTextSnapshot, range: Range) ?PointRange {
+    if (range.start >= range.end or range.end > self.text.len) return null;
+
+    var start: ?Point = null;
+    var end: ?Point = null;
+    for (self.spans) |span| {
+        if (!rangesIntersect(range, span.range)) continue;
+
+        const leading, const trailing = self.spanPoints(span);
+        if (start == null) start = leading;
+        end = trailing;
+    }
+
+    return .{
+        .start = start orelse return null,
+        .end = end orelse return null,
+    };
+}
+
+/// Return the physical rows touched by a UTF-16 range. Degenerate ranges map
+/// to the row containing the insertion point. The document endpoint maps to
+/// the final addressable row, including a trailing unwritten grid row.
+pub fn rowRange(self: *const UiaTextSnapshot, range: Range) ?RowRange {
+    if (range.start > range.end or range.end > self.text.len or self.rows.len == 0)
+        return null;
+
+    if (range.start == range.end) {
+        if (range.start == self.text.len) {
+            return .{
+                .first = self.document_end_row,
+                .last = self.document_end_row,
+            };
+        }
+
+        for (self.spans) |span| {
+            // At a shared boundary the insertion point belongs to the span on
+            // its right. This naturally maps a soft-wrap or CRLF endpoint to
+            // the following physical row.
+            if (range.start < span.range.end) {
+                return .{ .first = span.row, .last = span.row };
+            }
+        }
+        return null;
+    }
+
+    var first: ?u32 = null;
+    var last: ?u32 = null;
+    for (self.spans) |span| {
+        if (!rangesIntersect(range, span.range)) continue;
+        if (first == null) first = span.row;
+        last = span.row;
+    }
+
+    return .{
+        .first = first orelse return null,
+        .last = last orelse return null,
+    };
+}
+
+fn spanPoints(self: *const UiaTextSnapshot, span: Span) struct { Point, Point } {
+    return switch (span.kind) {
+        .cell => .{
+            .{ .row = span.row, .column = span.column },
+            .{
+                .row = span.row,
+                .column = span.column + span.width - 1,
+            },
+        },
+        .newline => newline: {
+            const row = self.rows[span.row];
+            const point: Point = .{
+                .row = span.row,
+                .column = row.columns - 1,
+            };
+            break :newline .{ point, point };
+        },
+    };
+}
+
+fn rangesIntersect(a: Range, b: Range) bool {
+    return a.start < b.end and b.start < a.end;
+}
 
 fn pointOffset(
     rows: []const Row,
@@ -529,7 +613,10 @@ fn validateSource(source: Source) Error!void {
         try validatePoint(source.rows, selection.start);
         try validatePoint(source.rows, selection.end);
     }
-    if (source.caret) |caret| try validatePoint(source.rows, caret);
+    if (source.caret) |caret| try validatePoint(source.rows, .{
+        .row = caret.row,
+        .column = caret.column,
+    });
 
     var previous: ?SourceCell = null;
     for (source.cells) |cell| {
@@ -561,6 +648,12 @@ fn validateSource(source: Source) Error!void {
 fn validatePoint(rows: []const SourceRow, point: Point) Error!void {
     if (point.row >= rows.len or point.column >= rows[point.row].columns)
         return error.InvalidCapture;
+}
+
+fn pointOrder(a: Point, b: Point) std.math.Order {
+    const row_order = std.math.order(a.row, b.row);
+    if (row_order != .eq) return row_order;
+    return std.math.order(a.column, b.column);
 }
 
 fn offset32(value: usize) Error!u32 {
@@ -627,6 +720,73 @@ test "UIA text snapshot uses UTF-16 units for emoji and one cell span for combin
     try testing.expectEqual(Range{ .start = 0, .end = 4 }, snapshot.selection.?.range);
 }
 
+test "UIA text snapshot maps a pending-wrap caret to the cell trailing edge" {
+    const testing = std.testing;
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 1,
+        .utf8 = "x",
+        .rows = &.{.{ .columns = 1 }},
+        .cells = &.{.{
+            .text_start = 0,
+            .text_len = 1,
+            .row = 0,
+            .column = 0,
+        }},
+        .caret = .{
+            .row = 0,
+            .column = 0,
+            .affinity = .trailing,
+        },
+    });
+    defer snapshot.deinit();
+    try testing.expectEqual(@as(?u32, 1), snapshot.caret);
+}
+
+test "UIA text snapshot preserves a hard break through a blank caret row" {
+    const testing = std.testing;
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 1,
+        .utf8 = "x",
+        .rows = &.{
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+        },
+        .cells = &.{.{
+            .text_start = 0,
+            .text_len = 1,
+            .row = 0,
+            .column = 0,
+        }},
+        .caret = .{ .row = 1, .column = 0 },
+    });
+    defer snapshot.deinit();
+    try testing.expectEqualSlices(u16, &.{ 'x', '\r', '\n' }, snapshot.text);
+    try testing.expectEqual(@as(?u32, 3), snapshot.caret);
+    try testing.expectEqual(@as(?u32, 1), snapshot.caret_row);
+    try testing.expectEqual(@as(u32, 3), snapshot.rows[2].start);
+    try testing.expectEqual(@as(u32, 3), snapshot.rows[2].end);
+}
+
+test "UIA empty terminal snapshot retains its live caret" {
+    const testing = std.testing;
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 1,
+        .utf8 = "",
+        .rows = &.{
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+        },
+        .cells = &.{},
+        .caret = .{ .row = 0, .column = 0 },
+    });
+    defer snapshot.deinit();
+    try testing.expectEqual(@as(usize, 0), snapshot.text.len);
+    try testing.expectEqual(@as(?u32, 0), snapshot.caret);
+    try testing.expectEqual(@as(?u32, 0), snapshot.caret_row);
+    try testing.expectEqual(@as(u32, 0), snapshot.document_end_row);
+}
+
 test "UIA text snapshot unwraps soft rows and emits hard CRLF" {
     const testing = std.testing;
     const cells = [_]SourceCell{
@@ -664,7 +824,7 @@ test "UIA text snapshot unwraps soft rows and emits hard CRLF" {
     try testing.expectEqual(@as(u32, 2), snapshot.rows[4].line);
 }
 
-test "UIA text snapshot maps selection through wide cells and empty trailing rows" {
+test "UIA text snapshot maps selection through wide cells and a blank row" {
     const testing = std.testing;
     const cells = [_]SourceCell{
         .{ .text_start = 0, .text_len = 4, .row = 0, .column = 1, .width = 2 },
@@ -684,11 +844,158 @@ test "UIA text snapshot maps selection through wide cells and empty trailing row
     });
     defer snapshot.deinit();
 
-    try testing.expectEqualSlices(u16, &.{ ' ', 0xD83D, 0xDE42 }, snapshot.text);
-    try testing.expectEqual(Range{ .start = 1, .end = 3 }, snapshot.selection.?.range);
+    try testing.expectEqualSlices(u16, &.{ ' ', 0xD83D, 0xDE42, '\r', '\n' }, snapshot.text);
+    try testing.expectEqual(Range{ .start = 1, .end = 5 }, snapshot.selection.?.range);
     try testing.expectEqual(ActiveEnd.start, snapshot.selection.?.active_end);
     try testing.expect(snapshot.selection.?.rectangle);
-    try testing.expectEqual(@as(?u32, 3), snapshot.caret);
+    try testing.expectEqual(@as(?u32, 5), snapshot.caret);
+}
+
+test "UIA text snapshot maps reverse inclusive selection without dropping endpoints" {
+    const testing = std.testing;
+    const cells = [_]SourceCell{
+        .{ .text_start = 0, .text_len = 1, .row = 0, .column = 1 },
+        .{ .text_start = 1, .text_len = 4, .row = 0, .column = 3, .width = 2 },
+        .{ .text_start = 5, .text_len = 1, .row = 0, .column = 6 },
+    };
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 4,
+        .utf8 = "a🙂z",
+        .rows = &.{.{ .columns = 8 }},
+        .cells = &cells,
+        .selection = .{
+            .start = .{ .row = 0, .column = 6 },
+            .end = .{ .row = 0, .column = 1 },
+            .active_end = .start,
+        },
+    });
+    defer snapshot.deinit();
+
+    try testing.expectEqual(Range{ .start = 1, .end = 7 }, snapshot.selection.?.range);
+    try testing.expectEqual(ActiveEnd.end, snapshot.selection.?.active_end);
+    try testing.expectEqualSlices(
+        u16,
+        &.{ 'a', ' ', 0xD83D, 0xDE42, ' ', 'z' },
+        snapshot.text[snapshot.selection.?.range.start..snapshot.selection.?.range.end],
+    );
+}
+
+test "UIA text snapshot maps UTF-16 ranges back to inclusive terminal cells" {
+    const testing = std.testing;
+    const cells = [_]SourceCell{
+        .{ .text_start = 0, .text_len = 1, .row = 0, .column = 1 },
+        .{ .text_start = 1, .text_len = 4, .row = 2, .column = 1, .width = 2 },
+    };
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 5,
+        .utf8 = "a🙂",
+        .rows = &.{
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+        },
+        .cells = &cells,
+    });
+    defer snapshot.deinit();
+
+    try testing.expectEqualSlices(
+        u16,
+        &.{ ' ', 'a', '\r', '\n', '\r', '\n', ' ', 0xD83D, 0xDE42 },
+        snapshot.text,
+    );
+    try testing.expectEqual(PointRange{
+        .start = .{ .row = 2, .column = 1 },
+        .end = .{ .row = 2, .column = 2 },
+    }, snapshot.pointRange(.{ .start = 7, .end = 9 }).?);
+
+    // CRLF cannot be selected independently in the terminal's inclusive-cell
+    // model, so it maps to the prior physical row's final addressable cell.
+    try testing.expectEqual(PointRange{
+        .start = .{ .row = 0, .column = 3 },
+        .end = .{ .row = 0, .column = 3 },
+    }, snapshot.pointRange(.{ .start = 2, .end = 4 }).?);
+    try testing.expectEqual(PointRange{
+        .start = .{ .row = 0, .column = 3 },
+        .end = .{ .row = 1, .column = 3 },
+    }, snapshot.pointRange(.{ .start = 2, .end = 6 }).?);
+    try testing.expectEqual(PointRange{
+        .start = .{ .row = 0, .column = 1 },
+        .end = .{ .row = 0, .column = 3 },
+    }, snapshot.pointRange(.{ .start = 1, .end = 4 }).?);
+
+    try testing.expect(snapshot.pointRange(.{ .start = 2, .end = 2 }) == null);
+    try testing.expect(snapshot.pointRange(.{ .start = 0, .end = 10 }) == null);
+}
+
+test "UIA text snapshot maps ranges and insertion points to physical rows" {
+    const testing = std.testing;
+    const cells = [_]SourceCell{
+        .{ .text_start = 0, .text_len = 1, .row = 0, .column = 1 },
+        .{ .text_start = 1, .text_len = 4, .row = 2, .column = 1, .width = 2 },
+    };
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 6,
+        .utf8 = "a🙂",
+        .rows = &.{
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+        },
+        .cells = &cells,
+    });
+    defer snapshot.deinit();
+
+    try testing.expectEqual(
+        RowRange{ .first = 0, .last = 2 },
+        snapshot.rowRange(snapshot.documentRange()).?,
+    );
+    try testing.expectEqual(
+        RowRange{ .first = 1, .last = 1 },
+        snapshot.rowRange(.{ .start = 4, .end = 6 }).?,
+    );
+    try testing.expectEqual(
+        RowRange{ .first = 0, .last = 0 },
+        snapshot.rowRange(.{ .start = 0, .end = 0 }).?,
+    );
+    try testing.expectEqual(
+        RowRange{ .first = 0, .last = 0 },
+        snapshot.rowRange(.{ .start = 2, .end = 2 }).?,
+    );
+    try testing.expectEqual(
+        RowRange{ .first = 1, .last = 1 },
+        snapshot.rowRange(.{ .start = 4, .end = 4 }).?,
+    );
+    try testing.expectEqual(
+        RowRange{ .first = 2, .last = 2 },
+        snapshot.rowRange(.{ .start = 6, .end = 6 }).?,
+    );
+
+    // Without private point provenance, a document-end insertion maps to the
+    // final represented row rather than an arbitrary trailing grid row.
+    try testing.expectEqual(
+        RowRange{ .first = 2, .last = 2 },
+        snapshot.rowRange(.{ .start = 9, .end = 9 }).?,
+    );
+    try testing.expect(snapshot.rowRange(.{ .start = 0, .end = 10 }) == null);
+}
+
+test "UIA empty snapshot maps its document endpoint to the first row" {
+    const testing = std.testing;
+    var snapshot = try UiaTextSnapshot.init(testing.allocator, .{
+        .generation = 7,
+        .utf8 = "",
+        .rows = &.{ .{ .columns = 4 }, .{ .columns = 4 } },
+        .cells = &.{},
+    });
+    defer snapshot.deinit();
+
+    try testing.expectEqual(
+        RowRange{ .first = 0, .last = 0 },
+        snapshot.rowRange(.{}).?,
+    );
+    try testing.expect(snapshot.pointRange(.{}) == null);
 }
 
 test "UIA text snapshot rejects malformed captures transactionally" {
@@ -724,4 +1031,95 @@ test "UIA text snapshot allocation failures do not leak" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{});
+}
+
+test "UIA empty text snapshot allocation failures do not leak" {
+    const testing = std.testing;
+    const Harness = struct {
+        fn run(alloc: Allocator) !void {
+            const shared = try Shared.create(alloc, .{
+                .generation = 10,
+                .utf8 = "",
+                .rows = &.{},
+                .cells = &.{},
+            });
+            shared.release();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{});
+}
+
+test "UIA large-history snapshot stays below the input-stall budget" {
+    const testing = std.testing;
+    const terminal = @import("../../terminal/main.zig");
+    const Capture = @import("../../AccessibilityText.zig");
+    const RendererState = @import("../../renderer/State.zig");
+    const alloc = testing.allocator;
+
+    var screen = try terminal.Screen.init(alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback = 8 * 1024 * 1024,
+    });
+    defer screen.deinit();
+    for (0..4096) |_| {
+        try screen.testWriteString(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n",
+        );
+    }
+    _ = screen.pages.compress(.full);
+    const compressed_before = screen.pages.memoryStats().compressed_pages;
+    var mutex: std.Thread.Mutex = .{};
+    var renderer_state: RendererState = .{
+        .mutex = &mutex,
+        .terminal = undefined,
+    };
+
+    var best: u64 = std.math.maxInt(u64);
+    for (0..2) |_| {
+        var timer = try std.time.Timer.start();
+        var builder: Capture.Builder = .init(alloc, &.{});
+        defer builder.deinit();
+        var page_index: usize = 0;
+        while (true) : (page_index += 1) {
+            // Match Core Surface's pointer-free production traversal: each
+            // page lookup restarts at the list head before its bounded clone.
+            var node = screen.pages.pages.first;
+            for (0..page_index) |_| node = (node orelse break).next;
+            const current = node orelse break;
+            renderer_state.lockDemand();
+            var preserved = current.pagePreservingState(alloc) catch |err| {
+                renderer_state.unlockDemand();
+                return err;
+            };
+            defer preserved.deinit();
+            var page = preserved.page().clone() catch |err| {
+                renderer_state.unlockDemand();
+                return err;
+            };
+            renderer_state.unlockDemand();
+            defer page.deinit();
+            try builder.appendPage(&page);
+        }
+        var capture = try builder.finish(.{ .generation = 1 });
+        defer capture.deinit();
+        var snapshot = try UiaTextSnapshot.init(alloc, .{
+            .generation = capture.generation,
+            .utf8 = capture.utf8,
+            .rows = capture.rows,
+            .cells = capture.cells,
+        });
+        defer snapshot.deinit();
+        try testing.expect(snapshot.text.len > 200_000);
+        best = @min(best, timer.read());
+    }
+
+    // Use the faster of two attempts so unrelated machine load does not make
+    // this a scheduler benchmark. This guards the original near-second input
+    // regression while leaving ample headroom for debug-mode CI.
+    try testing.expect(best < 100 * std.time.ns_per_ms);
+    try testing.expectEqual(
+        compressed_before,
+        screen.pages.memoryStats().compressed_pages,
+    );
 }

@@ -30,8 +30,9 @@ pub const Callbacks = struct {
     add_ref: *const fn (?*anyopaque) void,
     release: *const fn (?*anyopaque) void,
     get_enclosing: *const fn (?*anyopaque, [*c]?*c.IRawElementProviderSimple) c.HRESULT,
-    select: *const fn (?*anyopaque, u64, Snapshot.Range, bool) c.HRESULT,
-    scroll_into_view: *const fn (?*anyopaque, u64, Snapshot.Range, bool) c.HRESULT,
+    geometry: *const fn (?*anyopaque, u64, *Snapshot.Geometry) c.HRESULT,
+    select: *const fn (?*anyopaque, *Snapshot.Shared, Snapshot.Range, bool) c.HRESULT,
+    scroll_into_view: *const fn (?*anyopaque, *Snapshot.Shared, Snapshot.Range, ?u32, bool) c.HRESULT,
 };
 
 interface: c.ITextRangeProvider = .{ .lpVtbl = @constCast(&vtable) },
@@ -40,12 +41,24 @@ alloc: Allocator,
 shared: *Snapshot.Shared,
 model: Model,
 callbacks: Callbacks,
+degenerate_row: ?u32 = null,
 
 pub fn create(
     alloc: Allocator,
     shared: *Snapshot.Shared,
     range: Snapshot.Range,
     rectangle: bool,
+    callbacks: Callbacks,
+) (Allocator.Error || Model.Error)!*UiaTextRange {
+    return createAtRow(alloc, shared, range, rectangle, null, callbacks);
+}
+
+pub fn createAtRow(
+    alloc: Allocator,
+    shared: *Snapshot.Shared,
+    range: Snapshot.Range,
+    rectangle: bool,
+    degenerate_row: ?u32,
     callbacks: Callbacks,
 ) (Allocator.Error || Model.Error)!*UiaTextRange {
     const model = try Model.init(&shared.value, range, rectangle);
@@ -57,6 +70,10 @@ pub fn create(
         .shared = shared,
         .model = model,
         .callbacks = callbacks,
+        .degenerate_row = if (model.range.start == model.range.end)
+            degenerate_row
+        else
+            null,
     };
     return self;
 }
@@ -120,11 +137,12 @@ fn rangeClone(
     if (output == null) return c.E_POINTER;
     output[0] = null;
     const self = fromInterface(this);
-    const clone = create(
+    const clone = createAtRow(
         self.alloc,
         self.shared,
         self.model.range,
         self.model.rectangle,
+        self.degenerate_row,
         self.callbacks,
     ) catch |err| return errorHresult(err);
     output[0] = &clone.interface;
@@ -171,7 +189,9 @@ fn rangeExpandToEnclosingUnit(
     unit: c.TextUnit,
 ) callconv(.c) c.HRESULT {
     const requested = modelUnit(unit) orelse return c.E_INVALIDARG;
-    fromInterface(this).model.expandToEnclosingUnit(requested);
+    const self = fromInterface(this);
+    self.model.expandToEnclosingUnit(requested);
+    self.degenerate_row = null;
     return c.S_OK;
 }
 
@@ -249,7 +269,17 @@ fn rangeGetBoundingRectangles(
     if (output == null) return c.E_POINTER;
     output[0] = null;
     const self = fromInterface(this);
-    const rectangles = self.model.boundingRectangles(self.alloc) catch |err|
+    var geometry = self.shared.value.geometry;
+    const geometry_hr = self.callbacks.geometry(
+        self.callbacks.userdata,
+        self.shared.value.generation,
+        &geometry,
+    );
+    if (geometry_hr < 0) return geometry_hr;
+    const rectangles = self.model.boundingRectanglesWithGeometry(
+        self.alloc,
+        geometry,
+    ) catch |err|
         return errorHresult(err);
     defer self.alloc.free(rectangles);
     const value_count = std.math.mul(usize, rectangles.len, 4) catch
@@ -313,7 +343,9 @@ fn rangeMove(
     if (output == null) return c.E_POINTER;
     output[0] = 0;
     const requested = modelUnit(unit) orelse return c.E_INVALIDARG;
-    output[0] = fromInterface(this).model.move(requested, count);
+    const self = fromInterface(this);
+    output[0] = self.model.move(requested, count);
+    if (count != 0) self.degenerate_row = null;
     return c.S_OK;
 }
 
@@ -328,11 +360,13 @@ fn rangeMoveEndpointByUnit(
     output[0] = 0;
     const requested_endpoint = modelEndpoint(endpoint) orelse return c.E_INVALIDARG;
     const requested_unit = modelUnit(unit) orelse return c.E_INVALIDARG;
-    output[0] = fromInterface(this).model.moveEndpointByUnit(
+    const self = fromInterface(this);
+    output[0] = self.model.moveEndpointByUnit(
         requested_endpoint,
         requested_unit,
         count,
     );
+    if (count != 0) self.degenerate_row = null;
     return c.S_OK;
 }
 
@@ -349,6 +383,7 @@ fn rangeMoveEndpointByRange(
         other.model,
         modelEndpoint(target_endpoint) orelse return c.E_INVALIDARG,
     ) catch return c.E_INVALIDARG;
+    self.degenerate_row = null;
     return c.S_OK;
 }
 
@@ -356,7 +391,7 @@ fn rangeSelect(this: [*c]c.ITextRangeProvider) callconv(.c) c.HRESULT {
     const self = fromInterface(this);
     return self.callbacks.select(
         self.callbacks.userdata,
-        self.shared.value.generation,
+        self.shared,
         self.model.range,
         self.model.rectangle,
     );
@@ -377,8 +412,9 @@ fn rangeScrollIntoView(
     const self = fromInterface(this);
     return self.callbacks.scroll_into_view(
         self.callbacks.userdata,
-        self.shared.value.generation,
+        self.shared,
         self.model.range,
+        self.degenerate_row,
         align_to_top != 0,
     );
 }
@@ -518,6 +554,7 @@ const TestOwner = struct {
     refs: usize = 1,
     selected: ?Snapshot.Range = null,
     scrolled: ?Snapshot.Range = null,
+    scrolled_row: ?u32 = null,
     detached: bool = false,
 
     fn addRef(userdata: ?*anyopaque) void {
@@ -545,7 +582,7 @@ const TestOwner = struct {
 
     fn select(
         userdata: ?*anyopaque,
-        _: u64,
+        _: *Snapshot.Shared,
         range: Snapshot.Range,
         _: bool,
     ) c.HRESULT {
@@ -555,15 +592,26 @@ const TestOwner = struct {
         return c.S_OK;
     }
 
+    fn geometry(
+        _: ?*anyopaque,
+        _: u64,
+        output: *Snapshot.Geometry,
+    ) c.HRESULT {
+        output.screen_x += 5;
+        return c.S_OK;
+    }
+
     fn scroll(
         userdata: ?*anyopaque,
-        _: u64,
+        _: *Snapshot.Shared,
         range: Snapshot.Range,
+        row: ?u32,
         _: bool,
     ) c.HRESULT {
         const self: *TestOwner = @ptrCast(@alignCast(userdata.?));
         if (self.detached) return @bitCast(@as(u32, 0x80040201));
         self.scrolled = range;
+        self.scrolled_row = row;
         return c.S_OK;
     }
 
@@ -574,6 +622,7 @@ const TestOwner = struct {
             .add_ref = TestOwner.addRef,
             .release = TestOwner.release,
             .get_enclosing = TestOwner.getEnclosing,
+            .geometry = TestOwner.geometry,
             .select = TestOwner.select,
             .scroll_into_view = TestOwner.scroll,
         };
@@ -700,6 +749,19 @@ test "UIA COM text range marshals arrays attributes find and actions" {
     try testing.expectEqual(shared.value.documentRange(), owner.selected.?);
     try testing.expectEqual(c.S_OK, call(range.textRange(), "ScrollIntoView", .{c.TRUE}));
     try testing.expectEqual(shared.value.documentRange(), owner.scrolled.?);
+    try testing.expect(owner.scrolled_row == null);
+
+    const row_anchored = try UiaTextRange.createAtRow(
+        testing.allocator,
+        shared,
+        .{ .start = 0, .end = 0 },
+        false,
+        1,
+        owner.callbacks(),
+    );
+    defer row_anchored.release();
+    try testing.expectEqual(c.S_OK, call(row_anchored.textRange(), "ScrollIntoView", .{c.TRUE}));
+    try testing.expectEqual(@as(?u32, 1), owner.scrolled_row);
     try testing.expectEqual(uia_e_invalid_operation, call(range.textRange(), "AddToSelection", .{}));
     try testing.expectEqual(uia_e_invalid_operation, call(range.textRange(), "RemoveFromSelection", .{}));
 

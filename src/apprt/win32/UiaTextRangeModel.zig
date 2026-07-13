@@ -49,12 +49,16 @@ pub fn init(
 ) Error!UiaTextRangeModel {
     if (range.start > range.end or range.end > snapshot.text.len)
         return error.InvalidRange;
+    const normalized = if (range.start == range.end) normalized: {
+        const boundary = snapBackward(snapshot, range.start);
+        break :normalized Snapshot.Range{ .start = boundary, .end = boundary };
+    } else Snapshot.Range{
+        .start = snapBackward(snapshot, range.start),
+        .end = snapForward(snapshot, range.end),
+    };
     return .{
         .snapshot = snapshot,
-        .range = .{
-            .start = snapBackward(snapshot, range.start),
-            .end = snapForward(snapshot, range.end),
-        },
+        .range = normalized,
         .rectangle = rectangle,
     };
 }
@@ -184,15 +188,24 @@ pub fn boundingRectangles(
     self: UiaTextRangeModel,
     alloc: Allocator,
 ) Error![]Rect {
+    return self.boundingRectanglesWithGeometry(alloc, self.snapshot.geometry);
+}
+
+/// Allocate rectangles using current native geometry. Text ranges retain an
+/// immutable document snapshot, but their screen coordinates must follow a
+/// moved, resized, hidden, or restored HWND.
+pub fn boundingRectanglesWithGeometry(
+    self: UiaTextRangeModel,
+    alloc: Allocator,
+    geometry: Snapshot.Geometry,
+) Error![]Rect {
     var result: std.ArrayList(Rect) = .empty;
     defer result.deinit(alloc);
-    if (self.range.start == self.range.end or !self.snapshot.geometry.visible)
+    if (self.range.start == self.range.end or !geometry.visible)
         return result.toOwnedSlice(alloc);
     const visible = self.snapshot.visible_rows orelse
         return result.toOwnedSlice(alloc);
-    if (self.snapshot.geometry.cell_width <= 0 or
-        self.snapshot.geometry.cell_height <= 0)
-    {
+    if (geometry.cell_width <= 0 or geometry.cell_height <= 0) {
         return result.toOwnedSlice(alloc);
     }
 
@@ -202,18 +215,17 @@ pub fn boundingRectangles(
         var first_column: ?u32 = null;
         var last_column: u32 = 0;
         for (row_spans) |span| {
-            if (span.kind != .cell or
-                span.range.end <= self.range.start or
+            if (span.range.end <= self.range.start or
                 span.range.start >= self.range.end)
             {
                 continue;
             }
+            if (span.kind == .newline) continue;
             first_column = @min(first_column orelse span.column, span.column);
             last_column = @max(last_column, span.column + span.width);
         }
         const first = first_column orelse continue;
 
-        const geometry = self.snapshot.geometry;
         const row_offset: f64 = @floatFromInt(row_index - visible.first);
         const left_unclipped = @as(f64, @floatFromInt(geometry.screen_x)) +
             geometry.padding_x + @as(f64, @floatFromInt(first)) * geometry.cell_width;
@@ -563,6 +575,11 @@ test "UIA range character movement preserves terminal grapheme and CRLF spans" {
     range.expandToEnclosingUnit(.character);
     try testing.expectEqual(Snapshot.Range{ .start = 11, .end = 13 }, range.range);
     try testing.expectEqualSlices(u16, &.{ '\r', '\n' }, try range.text(-1));
+
+    const emoji_caret = try UiaTextRangeModel.init(&snapshot, .{ .start = 5, .end = 5 }, false);
+    try testing.expectEqual(Snapshot.Range{ .start = 4, .end = 4 }, emoji_caret.range);
+    const newline_caret = try UiaTextRangeModel.init(&snapshot, .{ .start = 12, .end = 12 }, false);
+    try testing.expectEqual(Snapshot.Range{ .start = 11, .end = 11 }, newline_caret.range);
 }
 
 test "UIA range unsupported units promote and endpoint crossing collapses" {
@@ -634,6 +651,41 @@ test "UIA range rectangles are visible clipped physical row segments" {
     try testing.expectEqual(@as(usize, 2), rectangles.len);
     try testing.expectEqual(Rect{ .left = 104, .top = 202, .width = 40, .height = 16 }, rectangles[0]);
     try testing.expectEqual(Rect{ .left = 104, .top = 218, .width = 40, .height = 16 }, rectangles[1]);
+}
+
+test "UIA range rectangles omit CRLF-only rows" {
+    const testing = std.testing;
+    var snapshot = try Snapshot.init(testing.allocator, .{
+        .generation = 43,
+        .utf8 = "ab",
+        .rows = &.{
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+            .{ .columns = 4 },
+        },
+        .cells = &.{
+            .{ .text_start = 0, .text_len = 1, .row = 0, .column = 0 },
+            .{ .text_start = 1, .text_len = 1, .row = 2, .column = 0 },
+        },
+        .viewport = .{ .first = 0, .last = 2 },
+        .geometry = .{
+            .screen_x = 10,
+            .screen_y = 20,
+            .client_width = 40,
+            .client_height = 30,
+            .cell_width = 10,
+            .cell_height = 10,
+            .visible = true,
+        },
+    });
+    defer snapshot.deinit();
+
+    const range = UiaTextRangeModel.document(&snapshot);
+    const rectangles = try range.boundingRectangles(testing.allocator);
+    defer testing.allocator.free(rectangles);
+    try testing.expectEqual(@as(usize, 2), rectangles.len);
+    try testing.expectEqual(Rect{ .left = 10, .top = 20, .width = 10, .height = 10 }, rectangles[0]);
+    try testing.expectEqual(Rect{ .left = 10, .top = 40, .width = 10, .height = 10 }, rectangles[1]);
 }
 
 test "UIA range degenerate movement clamps and range endpoints require one snapshot" {

@@ -17,6 +17,7 @@ pub const c = @cImport({
     @cInclude("textstor.h");
     @cInclude("UIAutomationCore.h");
     @cInclude("UIAutomationCoreApi.h");
+    @cInclude("UIAutomationClient.h");
     @cInclude("d3d11.h");
     @cInclude("dxgi1_3.h");
     @cInclude("d3dcompiler.h");
@@ -33,6 +34,7 @@ test {
     _ = c.ITextStoreACP;
     _ = c.ITextRangeProvider;
     _ = c.UiaReturnRawElementProvider;
+    _ = c.IUIAutomation;
     _ = c.D3D11CreateDevice;
     _ = c.D3DCompile;
 }

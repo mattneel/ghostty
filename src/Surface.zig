@@ -840,7 +840,6 @@ pub fn deinit(self: *Surface) void {
     // Clean up our render state
     if (self.renderer_state.preedit) |p| self.alloc.free(p.codepoints);
     self.alloc.destroy(self.renderer_state.mutex);
-    self.renderer_state.markAccessibilityDirty();
     self.config.deinit();
 
     log.info("surface closed addr={x}", .{@intFromPtr(self)});
@@ -1210,6 +1209,7 @@ fn selectionScrollTick(self: *Surface) !void {
     defer self.renderer_state.mutex.unlock();
     const t: *terminal.Terminal = self.renderer_state.terminal;
 
+    self.renderer_state.markAccessibilityDirty();
     const selection = self.mouse.selection_gesture.autoscrollTick(t, .{
         .viewport = pos_vp,
         .xpos = pos.x,
@@ -1758,6 +1758,7 @@ pub fn updateConfig(
         log.err("error updating configuration err={}", .{err});
         return;
     };
+    self.renderer_state.markAccessibilityDirty();
     self.config.deinit();
     self.config = derived;
 
@@ -2072,70 +2073,198 @@ pub fn accessibilityTextInvalidate(self: *Surface) void {
     self.renderer_state.markAccessibilityDirty();
 }
 
+/// Return the current physical-pixel grid metrics used to position platform
+/// accessibility text rectangles.
+pub fn accessibilityTextSize(self: *const Surface) rendererpkg.Size {
+    return self.size;
+}
+
 /// Capture an immutable, pointer-free terminal document for a platform
 /// accessibility API. Only the compact text DTO is copied under the renderer
 /// demand lock; no terminal pages, styles, images, or live pins are retained.
 pub fn accessibilityTextCapture(
     self: *Surface,
     alloc: Allocator,
-) Allocator.Error!AccessibilityText {
+) (Allocator.Error || error{TerminalChanged})!AccessibilityText {
+    // A mutation between page snapshots invalidates the attempt. The provider
+    // owns the single bounded outer retry, so core never multiplies scans.
+    for (0..1) |_| {
+        self.renderer_state.lockDemand();
+        const screen = self.io.terminal.screens.active;
+        const generation = self.renderer_state.accessibilityGeneration();
+        const viewport: ?AccessibilityText.RowRange = viewport: {
+            const first = screen.pages.pointFromPin(
+                .screen,
+                screen.pages.getTopLeft(.viewport),
+            ) orelse break :viewport null;
+            const last_pin = screen.pages.getBottomRight(.viewport) orelse
+                break :viewport null;
+            const last = screen.pages.pointFromPin(.screen, last_pin) orelse
+                break :viewport null;
+            break :viewport .{
+                .first = @intCast(first.screen.y),
+                .last = @intCast(last.screen.y),
+            };
+        };
+        const selection: ?AccessibilityText.Selection = if (screen.selection) |sel| selection: {
+            const start = screen.pages.pointFromPin(.screen, sel.start()) orelse
+                break :selection null;
+            const end = screen.pages.pointFromPin(.screen, sel.end()) orelse
+                break :selection null;
+            break :selection .{
+                .start = .{
+                    .row = @intCast(start.screen.y),
+                    .column = @intCast(start.screen.x),
+                },
+                .end = .{
+                    .row = @intCast(end.screen.y),
+                    .column = @intCast(end.screen.x),
+                },
+                .active_end = .end,
+                .rectangle = sel.rectangle,
+            };
+        } else null;
+        const cursor = screen.pages.pointFromPin(
+            .screen,
+            screen.cursor.page_pin.*,
+        );
+        const caret: ?AccessibilityText.Caret = if (cursor) |point| .{
+            .row = @intCast(point.screen.y),
+            .column = @intCast(point.screen.x),
+            .affinity = if (screen.cursor.pending_wrap) .trailing else .leading,
+        } else null;
+        self.renderer_state.unlockDemand();
+
+        var builder: AccessibilityText.Builder = .init(
+            alloc,
+            self.config.selection_word_chars,
+        );
+        defer builder.deinit();
+
+        var page_index: usize = 0;
+        var changed = false;
+        while (true) : (page_index += 1) {
+            self.renderer_state.lockDemand();
+            if (self.renderer_state.accessibilityGeneration() != generation) {
+                self.renderer_state.unlockDemand();
+                changed = true;
+                break;
+            }
+
+            var node = self.io.terminal.screens.active.pages.pages.first;
+            for (0..page_index) |_| {
+                node = (node orelse break).next;
+            }
+            const current = node orelse {
+                self.renderer_state.unlockDemand();
+                break;
+            };
+
+            var preserved = current.pagePreservingState(alloc) catch |err| {
+                self.renderer_state.unlockDemand();
+                return err;
+            };
+            var cloned: ?terminal.Page = switch (preserved) {
+                .borrowed => |page| page.clone() catch |err| {
+                    preserved.deinit();
+                    self.renderer_state.unlockDemand();
+                    return err;
+                },
+                .owned => null,
+            };
+            self.renderer_state.unlockDemand();
+            defer preserved.deinit();
+            defer if (cloned) |*page| page.deinit();
+            try builder.appendPage(if (cloned) |*page|
+                page
+            else
+                preserved.page());
+        }
+
+        self.renderer_state.lockDemand();
+        changed = changed or
+            self.renderer_state.accessibilityGeneration() != generation;
+        self.renderer_state.unlockDemand();
+        if (changed) continue;
+
+        return builder.finish(.{
+            .generation = generation,
+            .viewport = viewport,
+            .selection = selection,
+            .caret = caret,
+            .word_boundary_codepoints = self.config.selection_word_chars,
+        });
+    }
+
+    return error.TerminalChanged;
+}
+
+/// Apply a UI Automation selection against the terminal generation that was
+/// used to create its immutable range. A null endpoint pair represents a
+/// degenerate UIA range and clears the terminal selection.
+pub fn accessibilityTextSelect(
+    self: *Surface,
+    expected_generation: u64,
+    points: ?AccessibilityText.PointRange,
+    rectangle: bool,
+) !bool {
     self.renderer_state.lockDemand();
+    if (self.renderer_state.accessibilityGeneration() != expected_generation) {
+        self.renderer_state.unlockDemand();
+        return false;
+    }
 
     const screen = self.io.terminal.screens.active;
-    const generation = self.renderer_state.accessibilityGeneration();
-    const viewport: ?AccessibilityText.RowRange = viewport: {
-        const first = screen.pages.pointFromPin(
-            .screen,
-            screen.pages.getTopLeft(.viewport),
-        ) orelse break :viewport null;
-        const last_pin = screen.pages.getBottomRight(.viewport) orelse
-            break :viewport null;
-        const last = screen.pages.pointFromPin(.screen, last_pin) orelse
-            break :viewport null;
-        break :viewport .{
-            .first = @intCast(first.screen.y),
-            .last = @intCast(last.screen.y),
+    const selection: ?terminal.Selection = if (points) |value| selection: {
+        const start = screen.pages.pin(.{ .screen = .{
+            .x = @intCast(value.start.column),
+            .y = @intCast(value.start.row),
+        } }) orelse {
+            self.renderer_state.unlockDemand();
+            return false;
         };
-    };
-    const selection: ?AccessibilityText.Selection = if (screen.selection) |sel| selection: {
-        const start = screen.pages.pointFromPin(.screen, sel.start()) orelse
-            break :selection null;
-        const end = screen.pages.pointFromPin(.screen, sel.end()) orelse
-            break :selection null;
-        break :selection .{
-            .start = .{
-                .row = @intCast(start.screen.y),
-                .column = @intCast(start.screen.x),
-            },
-            .end = .{
-                .row = @intCast(end.screen.y),
-                .column = @intCast(end.screen.x),
-            },
-            .active_end = .end,
-            .rectangle = sel.rectangle,
+        const end = screen.pages.pin(.{ .screen = .{
+            .x = @intCast(value.end.column),
+            .y = @intCast(value.end.row),
+        } }) orelse {
+            self.renderer_state.unlockDemand();
+            return false;
         };
-    } else null;
-    const cursor = screen.pages.pointFromPin(
-        .screen,
-        screen.cursor.page_pin.*,
-    );
-    const caret: ?AccessibilityText.Point = if (cursor) |point| .{
-        .row = @intCast(point.screen.y),
-        .column = @intCast(point.screen.x),
+        break :selection terminal.Selection.init(start, end, rectangle);
     } else null;
 
-    const result = AccessibilityText.init(alloc, screen, .{
-        .generation = generation,
-        .viewport = viewport,
-        .selection = selection,
-        .caret = caret,
-        .word_boundary_codepoints = self.config.selection_word_chars,
-    }) catch |err| {
+    self.setSelection(selection) catch |err| {
         self.renderer_state.unlockDemand();
         return err;
     };
     self.renderer_state.unlockDemand();
-    return result;
+    try self.queueRender();
+    return true;
+}
+
+/// Scroll a physical terminal row into view after validating that the
+/// originating UIA range still describes the current terminal generation.
+pub fn accessibilityTextScroll(
+    self: *Surface,
+    expected_generation: u64,
+    row: u32,
+) !bool {
+    self.renderer_state.lockDemand();
+    if (self.renderer_state.accessibilityGeneration() != expected_generation) {
+        self.renderer_state.unlockDemand();
+        return false;
+    }
+
+    const screen = self.io.terminal.screens.active;
+    if (screen.pages.pin(.{ .screen = .{ .x = 0, .y = @intCast(row) } }) == null) {
+        self.renderer_state.unlockDemand();
+        return false;
+    }
+    self.renderer_state.markAccessibilityDirty();
+    screen.scroll(.{ .row = row });
+    self.renderer_state.unlockDemand();
+    try self.queueRender();
+    return true;
 }
 
 /// Returns the selected text. This is allocated.

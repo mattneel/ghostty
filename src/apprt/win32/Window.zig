@@ -317,9 +317,40 @@ pub fn canFocusSurface(self: *const Window, surface: *const Surface) bool {
         tab.isSurfaceStructurallyVisible(surface);
 }
 
+fn invalidateAccessibilityGeometry(self: *Window) void {
+    for (self.tabs.slice()) |tab| {
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| entry.view.accessibilityGeometryChanged();
+    }
+}
+
+fn refreshUiaTextNames(self: *Window) void {
+    const alloc = self.app.core_app.alloc;
+    for (self.tabs.slice()) |tab| {
+        var it = tab.tree.iterator();
+        while (it.next()) |entry| {
+            const surface = entry.view;
+            const name = Accessibility.terminalName(
+                alloc,
+                tab.effectiveTitleForSurface(surface),
+            ) catch |err| {
+                log.warn("unable to allocate UIA terminal name error={}", .{err});
+                continue;
+            };
+            defer alloc.free(name);
+            surface.setAccessibilityName(name) catch |err|
+                log.warn("unable to update UIA terminal name error={}", .{err});
+        }
+    }
+}
+
 fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
-    if (!self.app.accessibility.available() or self.hwnd == null or
-        c.IsWindow(self.hwnd) == 0) return;
+    if (self.hwnd == null or c.IsWindow(self.hwnd) == 0) return;
+    switch (event) {
+        .none, .name, .reorder => self.refreshUiaTextNames(),
+        .selection, .state => {},
+    }
+    if (!self.app.accessibility.available()) return;
     const alloc = self.app.core_app.alloc;
     self.app.accessibility.setDescription(
         alloc,
@@ -398,9 +429,9 @@ fn refreshAccessibility(self: *Window, event: AccessibilityEvent) void {
             self.app.accessibility.setDescription(
                 alloc,
                 surface.hwnd,
-                "Terminal content; text access is provided separately",
+                "Terminal text content",
             ) catch |err| log.warn("unable to describe terminal content error={}", .{err});
-            self.app.accessibility.setRole(surface.hwnd, c.ROLE_SYSTEM_PANE) catch |err|
+            self.app.accessibility.setRole(surface.hwnd, c.ROLE_SYSTEM_DOCUMENT) catch |err|
                 log.warn("unable to set terminal content role error={}", .{err});
 
             const structurally_visible = tab_selected and
@@ -849,11 +880,12 @@ fn confirmTabClose(self: *Window) bool {
 
 pub fn surfaceTitleChanged(self: *Window, surface: *Surface) void {
     const tab = self.findTab(surface) orelse return;
-    if (tab.activeSurface() != surface) return;
-    const index = self.tabs.indexOf(tab).?;
-    self.updateControlItem(index, tab);
-    if (self.tabs.active() == tab) self.updateWindowTitle();
-    self.refreshTabOverview();
+    if (tab.activeSurface() == surface) {
+        const index = self.tabs.indexOf(tab).?;
+        self.updateControlItem(index, tab);
+        if (self.tabs.active() == tab) self.updateWindowTitle();
+        self.refreshTabOverview();
+    }
     self.refreshAccessibility(.name);
 }
 
@@ -1634,6 +1666,10 @@ pub fn windowProc(
             window.updateSurfaceVisibilityForParent(
                 wparam != 0 and c.IsIconic(hwnd) == 0,
             );
+            return c.DefWindowProcW(hwnd, message, wparam, lparam);
+        },
+        c.WM_WINDOWPOSCHANGED => {
+            window.invalidateAccessibilityGeometry();
             return c.DefWindowProcW(hwnd, message, wparam, lparam);
         },
         c.WM_NOTIFY => {
