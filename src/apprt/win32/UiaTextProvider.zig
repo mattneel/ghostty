@@ -4,7 +4,10 @@ const UiaTextProvider = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.uia_text_provider);
 const Snapshot = @import("UiaTextSnapshot.zig");
+const AccessibilityEvent = @import("../../AccessibilityEvent.zig");
+const UiaTextEvents = @import("UiaTextEvents.zig");
 const UiaTextRange = @import("UiaTextRange.zig");
 const c = @import("../../os/windows/c.zig").c;
 
@@ -19,6 +22,12 @@ const iid_raw_element_provider_simple: c.GUID = .{
     .Data2 = 0x86fd,
     .Data3 = 0x4332,
     .Data4 = .{ 0x86, 0x66, 0x9a, 0xbe, 0xde, 0xa2, 0xd2, 0x4c },
+};
+const iid_raw_element_provider_advise_events: c.GUID = .{
+    .Data1 = 0xa407b27b,
+    .Data2 = 0x0f6d,
+    .Data3 = 0x4427,
+    .Data4 = .{ 0x92, 0x92, 0x47, 0x3c, 0x7b, 0xf9, 0x32, 0x58 },
 };
 const iid_text_provider: c.GUID = .{
     .Data1 = 0x3589c92c,
@@ -47,6 +56,11 @@ const is_content_element_property_id: c.PROPERTYID = 30017;
 const native_window_handle_property_id: c.PROPERTYID = 30020;
 const is_offscreen_property_id: c.PROPERTYID = 30022;
 const provider_description_property_id: c.PROPERTYID = 30107;
+const live_setting_property_id: c.PROPERTYID = 30135;
+const layout_invalidated_event_id: c.EVENTID = 20008;
+const text_selection_changed_event_id: c.EVENTID = 20014;
+const text_changed_event_id: c.EVENTID = 20015;
+const notification_event_id: c.EVENTID = 20035;
 const document_control_type_id: c.LONG = 50030;
 const uia_e_element_not_available: c.HRESULT = @bitCast(@as(u32, 0x80040201));
 const uia_e_invalid_operation: c.HRESULT = @bitCast(@as(u32, 0x80131509));
@@ -54,6 +68,9 @@ const uia_e_invalid_operation: c.HRESULT = @bitCast(@as(u32, 0x80131509));
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("GhosttyTerminal");
 const provider_description = std.unicode.utf8ToUtf16LeStringLiteral(
     "Ghostty Win32 UI Automation terminal text provider",
+);
+const terminal_output_activity = std.unicode.utf8ToUtf16LeStringLiteral(
+    "GhosttyTerminalTextOutput",
 );
 
 pub const State = struct {
@@ -71,10 +88,28 @@ pub const Callbacks = struct {
     geometry: *const fn (?*anyopaque, *Snapshot.Geometry) c.HRESULT,
     select: *const fn (?*anyopaque, u64, ?Snapshot.PointRange, bool) c.HRESULT,
     scroll_into_view: *const fn (?*anyopaque, u64, Snapshot.RowRange, bool) c.HRESULT,
+    /// The core event coalescer is armed only after exact UIA discovery and is
+    /// synchronously disarmed before Surface ownership is detached.
+    set_events_armed: ?*const fn (?*anyopaque, bool) void = null,
+};
+
+/// UIAutomationCore's process-global listener and event entry points are kept
+/// behind this narrow seam so the provider's ordering, ownership, and failure
+/// behavior can be tested without registering a desktop UIA client.
+pub const EventSink = struct {
+    userdata: ?*anyopaque = null,
+    clients_are_listening: *const fn (?*anyopaque) bool = productionClientsAreListening,
+    raise_automation: *const fn (?*anyopaque, *c.IRawElementProviderSimple, c.EVENTID) c.HRESULT = productionRaiseAutomation,
+    raise_notification: *const fn (?*anyopaque, *c.IRawElementProviderSimple, c.NotificationKind, c.NotificationProcessing, c.BSTR, c.BSTR) c.HRESULT = productionRaiseNotification,
+    alloc_bstr: *const fn (?*anyopaque, []const u16) ?c.BSTR = productionAllocBstr,
+    free_bstr: *const fn (?*anyopaque, c.BSTR) void = productionFreeBstr,
 };
 
 simple: c.IRawElementProviderSimple = .{ .lpVtbl = @constCast(&simple_vtable) },
 text_2: c.ITextProvider2 = .{ .lpVtbl = @constCast(&text_vtable) },
+advise_events: c.IRawElementProviderAdviseEvents = .{
+    .lpVtbl = @constCast(&advise_events_vtable),
+},
 ref_count: std.atomic.Value(c.ULONG) = .init(1),
 alloc: Allocator,
 ui_thread_id: c.DWORD,
@@ -83,13 +118,50 @@ name: []u16,
 automation_id: []u16,
 callbacks: Callbacks,
 cached_snapshot: ?*Snapshot.Shared = null,
+event_baseline: ?*Snapshot.Shared = null,
+echo_fifo: UiaTextEvents.EchoFifo,
+event_sink: EventSink = .{},
+events_armed: bool = false,
+flushing_events: bool = false,
+event_subscriptions: EventSubscriptions = .{},
 detached: bool = false,
+
+const EventSubscriptions = struct {
+    text: u32 = 0,
+    selection: u32 = 0,
+    layout: u32 = 0,
+    notification: u32 = 0,
+
+    fn count(self: EventSubscriptions) u64 {
+        return @as(u64, self.text) + self.selection + self.layout + self.notification;
+    }
+
+    fn slot(self: *EventSubscriptions, event_id: c.EVENTID) ?*u32 {
+        return switch (event_id) {
+            text_changed_event_id => &self.text,
+            text_selection_changed_event_id => &self.selection,
+            layout_invalidated_event_id => &self.layout,
+            notification_event_id => &self.notification,
+            else => null,
+        };
+    }
+};
 
 pub fn create(
     alloc: Allocator,
     hwnd: c.HWND,
     name_utf8: []const u8,
     callbacks: Callbacks,
+) !*UiaTextProvider {
+    return createWithEventSink(alloc, hwnd, name_utf8, callbacks, .{});
+}
+
+pub fn createWithEventSink(
+    alloc: Allocator,
+    hwnd: c.HWND,
+    name_utf8: []const u8,
+    callbacks: Callbacks,
+    event_sink: EventSink,
 ) !*UiaTextProvider {
     if (hwnd == null) return error.InvalidWindow;
     const name = try std.unicode.utf8ToUtf16LeAlloc(alloc, name_utf8);
@@ -110,6 +182,8 @@ pub fn create(
         .name = name,
         .automation_id = automation_id,
         .callbacks = callbacks,
+        .echo_fifo = UiaTextEvents.EchoFifo.init(alloc),
+        .event_sink = event_sink,
     };
     return self;
 }
@@ -120,6 +194,10 @@ pub fn simpleProvider(self: *UiaTextProvider) *c.IRawElementProviderSimple {
 
 pub fn textProvider2(self: *UiaTextProvider) *c.ITextProvider2 {
     return &self.text_2;
+}
+
+pub fn adviseEventsProvider(self: *UiaTextProvider) *c.IRawElementProviderAdviseEvents {
+    return &self.advise_events;
 }
 
 pub fn addRef(self: *UiaTextProvider) void {
@@ -147,7 +225,320 @@ pub fn wmGetObject(
 ) ?c.LRESULT {
     self.assertUiThread();
     if (self.detached or lparam != c.UiaRootObjectId) return null;
+    self.setEventsArmed(true);
     return c.UiaReturnRawElementProvider(self.hwnd, wparam, lparam, &self.simple);
+}
+
+/// Record UI-thread input before it is sent to the terminal. Matching leading
+/// child output is suppressed from the next polite live notification only;
+/// the Text document and its standard events remain unchanged.
+pub fn recordInputEcho(self: *UiaTextProvider, input: []const u16) !void {
+    self.assertUiThread();
+    if (self.detached or !self.events_armed) return;
+    try self.echo_fifo.record(input);
+}
+
+/// Flush one coalesced batch of accessibility reasons. Snapshot construction,
+/// event comparison, and BSTR allocation complete before current cache and
+/// event baseline are published together. UIA raises may query re-entrantly
+/// and will therefore always observe the newly published snapshot.
+pub fn accessibilityChanged(
+    self: *UiaTextProvider,
+    batch: AccessibilityEvent.Batch,
+) c.HRESULT {
+    const reasons = batch.reasons;
+    self.assertUiThread();
+    if (self.detached) return uia_e_element_not_available;
+    if (!self.events_armed) return c.S_FALSE;
+    if (self.flushing_events) return uia_e_invalid_operation;
+
+    // A sink may synchronously detach and release Surface ownership while an
+    // event is being raised. Keep the COM allocation alive for the full batch.
+    _ = providerAddRef(self);
+    defer _ = providerRelease(self);
+    self.flushing_events = true;
+    defer self.flushing_events = false;
+
+    const advised = self.event_subscriptions.count() > 0;
+    if (!advised) {
+        const globally_listening = self.event_sink.clients_are_listening(
+            self.event_sink.userdata,
+        );
+        if (self.detached or !self.events_armed) return uia_e_element_not_available;
+        if (!globally_listening or self.event_baseline == null) {
+            // IRawElementProviderAdviseEvents counts are the exact per-provider
+            // subscription contract. The process-global fallback is safe only
+            // when an ordinary client query already established the old
+            // snapshot; otherwise a first post-discovery mutation cannot be
+            // compared truthfully and must not become its own baseline.
+            self.setEventsArmed(false);
+            return c.S_FALSE;
+        }
+    }
+    if (self.detached or !self.events_armed) return uia_e_element_not_available;
+
+    var current: ?*Snapshot.Shared = null;
+    const snapshot_hr = self.buildSnapshotAtGeneration(batch.generation, &current);
+    if (snapshot_hr < 0) return snapshot_hr;
+    defer current.?.release();
+
+    const previous = self.event_baseline orelse return uia_e_invalid_operation;
+
+    var delta = UiaTextEvents.compare(
+        self.alloc,
+        &previous.value,
+        &current.?.value,
+        .{ .output = reasons.output },
+    ) catch return c.E_OUTOFMEMORY;
+    defer delta.deinit();
+
+    const suppression = self.echo_fifo.planSuppression(delta.output);
+    const spoken = delta.output[suppression.omit..];
+    const announce = reasons.output and spoken.len > 0 and
+        previous.value.geometry.focused and
+        previous.value.geometry.visible and
+        current.?.value.geometry.focused and
+        current.?.value.geometry.visible;
+
+    var display: c.BSTR = null;
+    var activity: c.BSTR = null;
+    if (announce) {
+        display = self.event_sink.alloc_bstr(self.event_sink.userdata, spoken) orelse
+            return c.E_OUTOFMEMORY;
+        activity = self.event_sink.alloc_bstr(
+            self.event_sink.userdata,
+            terminal_output_activity,
+        ) orelse {
+            self.event_sink.free_bstr(self.event_sink.userdata, display);
+            return c.E_OUTOFMEMORY;
+        };
+    }
+    defer if (display != null)
+        self.event_sink.free_bstr(self.event_sink.userdata, display);
+    defer if (activity != null)
+        self.event_sink.free_bstr(self.event_sink.userdata, activity);
+
+    if (self.detached or !self.events_armed) return uia_e_element_not_available;
+
+    self.publishEventSnapshot(current.?);
+    self.echo_fifo.commitSuppression(suppression);
+
+    if (reasons.text and delta.text_changed) {
+        const hr = self.event_sink.raise_automation(
+            self.event_sink.userdata,
+            &self.simple,
+            text_changed_event_id,
+        );
+        if (hr < 0) log.warn("TextChanged raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+        if (self.detached) return c.S_OK;
+    }
+    if (reasons.selection and delta.selection_changed) {
+        const hr = self.event_sink.raise_automation(
+            self.event_sink.userdata,
+            &self.simple,
+            text_selection_changed_event_id,
+        );
+        if (hr < 0) log.warn("TextSelectionChanged raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+        if (self.detached) return c.S_OK;
+    }
+    if (reasons.visible and delta.visible_changed) {
+        const hr = self.event_sink.raise_automation(
+            self.event_sink.userdata,
+            &self.simple,
+            layout_invalidated_event_id,
+        );
+        if (hr < 0) log.warn("LayoutInvalidated raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+        if (self.detached) return c.S_OK;
+    }
+    if (announce) {
+        const hr = self.event_sink.raise_notification(
+            self.event_sink.userdata,
+            &self.simple,
+            c.NotificationKind_ActionCompleted,
+            c.NotificationProcessing_All,
+            display,
+            activity,
+        );
+        if (hr < 0) log.warn("notification raise failed hr=0x{X}", .{@as(u32, @bitCast(hr))});
+    }
+    return c.S_OK;
+}
+
+fn setEventsArmed(self: *UiaTextProvider, armed: bool) void {
+    if (self.events_armed == armed) return;
+    self.events_armed = armed;
+    if (armed) {
+        if (self.event_baseline) |previous| {
+            self.event_baseline = null;
+            previous.release();
+        }
+        self.primeEventBaselineFromCache();
+    } else {
+        self.echo_fifo.clear();
+    }
+    if (self.callbacks.set_events_armed) |callback| {
+        callback(self.callbacks.userdata, armed);
+    }
+}
+
+/// Establish the subscription boundary from a coherent current snapshot. UIA
+/// calls AdviseEventAdded synchronously while registering a handler, so changes
+/// completed before this returns belong to the baseline while later changes
+/// are represented by armed core reason batches.
+fn primeEventSubscription(self: *UiaTextProvider) c.HRESULT {
+    var current: ?*Snapshot.Shared = null;
+    const hr = self.buildCurrentSnapshot(&current);
+    if (hr < 0) return hr;
+    defer current.?.release();
+    if (self.detached or !self.events_armed) return uia_e_element_not_available;
+    self.publishEventSnapshot(current.?);
+    return c.S_OK;
+}
+
+fn primeEventBaselineFromCache(self: *UiaTextProvider) void {
+    if (!self.events_armed or self.detached or self.event_baseline != null) return;
+    const cached = self.cached_snapshot orelse return;
+    var generation: u64 = 0;
+    if (self.callbacks.generation(self.callbacks.userdata, &generation) < 0 or
+        cached.value.generation != generation)
+    {
+        return;
+    }
+    cached.addRef();
+    self.event_baseline = cached;
+}
+
+/// Construct or retain a snapshot at the currently observed generation
+/// without changing either provider publication slot. Unlike ordinary query
+/// acquisition, a twice-raced candidate is rejected because event baselines
+/// must only advance to a snapshot known to be current.
+fn buildCurrentSnapshot(
+    self: *UiaTextProvider,
+    output: *?*Snapshot.Shared,
+) c.HRESULT {
+    output.* = null;
+    if (self.detached) return uia_e_element_not_available;
+
+    var attempt: usize = 0;
+    while (attempt < 2) : (attempt += 1) {
+        var generation: u64 = 0;
+        const generation_hr = self.callbacks.generation(
+            self.callbacks.userdata,
+            &generation,
+        );
+        if (generation_hr < 0) return generation_hr;
+        if (self.cached_snapshot) |cached| {
+            if (cached.value.generation == generation) {
+                cached.addRef();
+                output.* = cached;
+                return c.S_OK;
+            }
+        }
+
+        var candidate: ?*Snapshot.Shared = null;
+        const build_hr = self.callbacks.build_snapshot(
+            self.callbacks.userdata,
+            &candidate,
+        );
+        if (build_hr == c.S_FALSE and candidate == null) {
+            if (attempt + 1 < 2) continue;
+            return uia_e_invalid_operation;
+        }
+        if (build_hr < 0) return build_hr;
+        const built = candidate orelse return c.E_UNEXPECTED;
+
+        var current_generation: u64 = 0;
+        const current_hr = self.callbacks.generation(
+            self.callbacks.userdata,
+            &current_generation,
+        );
+        if (current_hr < 0) {
+            built.release();
+            return current_hr;
+        }
+        if (built.value.generation == current_generation) {
+            output.* = built;
+            return c.S_OK;
+        }
+        built.release();
+    }
+    return uia_e_invalid_operation;
+}
+
+/// Construct or retain only the snapshot covered by a consumed event batch.
+/// A producer that advanced the terminal after consume publishes a newer
+/// generation/reason batch; accepting that snapshot here would absorb its
+/// semantic change into the older baseline before its own event is delivered.
+fn buildSnapshotAtGeneration(
+    self: *UiaTextProvider,
+    expected_generation: u64,
+    output: *?*Snapshot.Shared,
+) c.HRESULT {
+    output.* = null;
+    if (self.detached) return uia_e_element_not_available;
+
+    var attempt: usize = 0;
+    while (attempt < 2) : (attempt += 1) {
+        var generation: u64 = 0;
+        const generation_hr = self.callbacks.generation(
+            self.callbacks.userdata,
+            &generation,
+        );
+        if (generation_hr < 0) return generation_hr;
+        if (generation != expected_generation) return uia_e_invalid_operation;
+        if (self.cached_snapshot) |cached| {
+            if (cached.value.generation == expected_generation) {
+                cached.addRef();
+                output.* = cached;
+                return c.S_OK;
+            }
+        }
+
+        var candidate: ?*Snapshot.Shared = null;
+        const build_hr = self.callbacks.build_snapshot(
+            self.callbacks.userdata,
+            &candidate,
+        );
+        if (build_hr == c.S_FALSE and candidate == null) {
+            if (attempt + 1 < 2) continue;
+            return uia_e_invalid_operation;
+        }
+        if (build_hr < 0) return build_hr;
+        const built = candidate orelse return c.E_UNEXPECTED;
+
+        var current_generation: u64 = 0;
+        const current_hr = self.callbacks.generation(
+            self.callbacks.userdata,
+            &current_generation,
+        );
+        if (current_hr < 0) {
+            built.release();
+            return current_hr;
+        }
+        if (built.value.generation != expected_generation or
+            current_generation != expected_generation)
+        {
+            built.release();
+            return uia_e_invalid_operation;
+        }
+        output.* = built;
+        return c.S_OK;
+    }
+    unreachable;
+}
+
+fn publishEventSnapshot(
+    self: *UiaTextProvider,
+    snapshot: *Snapshot.Shared,
+) void {
+    snapshot.addRef();
+    snapshot.addRef();
+    const previous_cache = self.cached_snapshot;
+    const previous_baseline = self.event_baseline;
+    self.cached_snapshot = snapshot;
+    self.event_baseline = snapshot;
+    if (previous_cache) |previous| previous.release();
+    if (previous_baseline) |previous| previous.release();
 }
 
 /// Disconnect Surface ownership before HWND/core teardown. Retained ranges
@@ -155,6 +546,8 @@ pub fn wmGetObject(
 pub fn detach(self: *UiaTextProvider) void {
     self.assertUiThread();
     if (self.detached) return;
+    self.setEventsArmed(false);
+    self.event_subscriptions = .{};
     self.detached = true;
     const hwnd = self.hwnd;
     self.hwnd = null;
@@ -162,6 +555,11 @@ pub fn detach(self: *UiaTextProvider) void {
         self.cached_snapshot = null;
         snapshot.release();
     }
+    if (self.event_baseline) |snapshot| {
+        self.event_baseline = null;
+        snapshot.release();
+    }
+    self.echo_fifo.clear();
     if (hwnd != null) {
         _ = c.UiaReturnRawElementProvider(hwnd, 0, 0, null);
         _ = c.UiaDisconnectProvider(&self.simple);
@@ -176,6 +574,7 @@ fn destroy(self: *UiaTextProvider) void {
     std.debug.assert(self.detached);
     self.alloc.free(self.name);
     self.alloc.free(self.automation_id);
+    self.echo_fifo.deinit();
     const alloc = self.alloc;
     self.* = undefined;
     alloc.destroy(self);
@@ -207,6 +606,10 @@ fn acquireSnapshot(
         if (generation_hr < 0) return generation_hr;
         if (self.cached_snapshot) |cached| {
             if (cached.value.generation == generation) {
+                if (self.events_armed and self.event_baseline == null) {
+                    cached.addRef();
+                    self.event_baseline = cached;
+                }
                 cached.addRef();
                 output.* = cached;
                 return c.S_OK;
@@ -237,6 +640,10 @@ fn acquireSnapshot(
         if (candidate.value.generation == current_generation) {
             if (self.cached_snapshot) |previous| previous.release();
             self.cached_snapshot = candidate;
+            if (self.events_armed and self.event_baseline == null) {
+                candidate.addRef();
+                self.event_baseline = candidate;
+            }
             candidate.addRef();
             output.* = candidate;
             return c.S_OK;
@@ -386,6 +793,60 @@ fn textRelease(this: [*c]c.ITextProvider2) callconv(.c) c.ULONG {
     return providerRelease(fromText(this));
 }
 
+fn adviseQueryInterface(
+    this: [*c]c.IRawElementProviderAdviseEvents,
+    riid: [*c]const c.GUID,
+    output: [*c]?*anyopaque,
+) callconv(.c) c.HRESULT {
+    return queryInterface(fromAdviseEvents(this), riid, output);
+}
+
+fn adviseAddRef(this: [*c]c.IRawElementProviderAdviseEvents) callconv(.c) c.ULONG {
+    return providerAddRef(fromAdviseEvents(this));
+}
+
+fn adviseRelease(this: [*c]c.IRawElementProviderAdviseEvents) callconv(.c) c.ULONG {
+    return providerRelease(fromAdviseEvents(this));
+}
+
+fn adviseEventAdded(
+    this: [*c]c.IRawElementProviderAdviseEvents,
+    event_id: c.EVENTID,
+    _: [*c]c.SAFEARRAY,
+) callconv(.c) c.HRESULT {
+    const self = fromAdviseEvents(this);
+    self.assertUiThread();
+    if (self.detached) return uia_e_element_not_available;
+    const count = self.event_subscriptions.slot(event_id) orelse return c.S_OK;
+    if (count.* == std.math.maxInt(u32)) return c.E_UNEXPECTED;
+
+    if (self.event_subscriptions.count() == 0 or !self.events_armed) {
+        self.setEventsArmed(true);
+        const hr = self.primeEventSubscription();
+        if (hr < 0) {
+            self.setEventsArmed(false);
+            return hr;
+        }
+    }
+    count.* += 1;
+    return c.S_OK;
+}
+
+fn adviseEventRemoved(
+    this: [*c]c.IRawElementProviderAdviseEvents,
+    event_id: c.EVENTID,
+    _: [*c]c.SAFEARRAY,
+) callconv(.c) c.HRESULT {
+    const self = fromAdviseEvents(this);
+    self.assertUiThread();
+    if (self.detached) return uia_e_element_not_available;
+    const count = self.event_subscriptions.slot(event_id) orelse return c.S_OK;
+    if (count.* == 0) return c.S_OK;
+    count.* -= 1;
+    if (self.event_subscriptions.count() == 0) self.setEventsArmed(false);
+    return c.S_OK;
+}
+
 fn queryInterface(
     self: *UiaTextProvider,
     riid: [*c]const c.GUID,
@@ -401,6 +862,8 @@ fn queryInterface(
         guidEqual(riid, &iid_text_provider_2))
     {
         output[0] = &self.text_2;
+    } else if (guidEqual(riid, &iid_raw_element_provider_advise_events)) {
+        output[0] = &self.advise_events;
     } else {
         return c.E_NOINTERFACE;
     }
@@ -426,7 +889,8 @@ fn simpleGetProviderOptions(
     output: [*c]c.ProviderOptions,
 ) callconv(.c) c.HRESULT {
     if (output == null) return c.E_POINTER;
-    output[0] = c.ProviderOptions_ServerSideProvider;
+    output[0] = c.ProviderOptions_ServerSideProvider |
+        c.ProviderOptions_UseComThreading;
     return c.S_OK;
 }
 
@@ -476,6 +940,7 @@ fn simpleGetPropertyValue(
         ),
         is_offscreen_property_id => setBool(output, state.offscreen),
         provider_description_property_id => return setBstr(output, provider_description),
+        live_setting_property_id => setI4(output, @intCast(c.Polite)),
         else => {},
     }
     return c.S_OK;
@@ -779,12 +1244,59 @@ fn setBstr(output: [*c]c.VARIANT, value: []const u16) c.HRESULT {
     return c.S_OK;
 }
 
+fn productionClientsAreListening(_: ?*anyopaque) bool {
+    return c.UiaClientsAreListening() != 0;
+}
+
+fn productionRaiseAutomation(
+    _: ?*anyopaque,
+    provider: *c.IRawElementProviderSimple,
+    event_id: c.EVENTID,
+) c.HRESULT {
+    return c.UiaRaiseAutomationEvent(provider, event_id);
+}
+
+fn productionRaiseNotification(
+    _: ?*anyopaque,
+    provider: *c.IRawElementProviderSimple,
+    kind: c.NotificationKind,
+    processing: c.NotificationProcessing,
+    display: c.BSTR,
+    activity: c.BSTR,
+) c.HRESULT {
+    return c.UiaRaiseNotificationEvent(
+        provider,
+        kind,
+        processing,
+        display,
+        activity,
+    );
+}
+
+fn productionAllocBstr(_: ?*anyopaque, value: []const u16) ?c.BSTR {
+    return c.SysAllocStringLen(
+        if (value.len == 0) null else value.ptr,
+        @intCast(value.len),
+    );
+}
+
+fn productionFreeBstr(_: ?*anyopaque, value: c.BSTR) void {
+    c.SysFreeString(value);
+}
+
 fn fromSimple(this: [*c]c.IRawElementProviderSimple) *UiaTextProvider {
     return @fieldParentPtr("simple", @as(*c.IRawElementProviderSimple, @ptrCast(this)));
 }
 
 fn fromText(this: [*c]c.ITextProvider2) *UiaTextProvider {
     return @fieldParentPtr("text_2", @as(*c.ITextProvider2, @ptrCast(this)));
+}
+
+fn fromAdviseEvents(this: [*c]c.IRawElementProviderAdviseEvents) *UiaTextProvider {
+    return @fieldParentPtr(
+        "advise_events",
+        @as(*c.IRawElementProviderAdviseEvents, @ptrCast(this)),
+    );
 }
 
 fn guidEqual(a: [*c]const c.GUID, b: *const c.GUID) bool {
@@ -815,6 +1327,14 @@ const text_vtable: c.ITextProvider2Vtbl = .{
     .GetCaretRange = textGetCaretRange,
 };
 
+const advise_events_vtable: c.IRawElementProviderAdviseEventsVtbl = .{
+    .QueryInterface = adviseQueryInterface,
+    .AddRef = adviseAddRef,
+    .Release = adviseRelease,
+    .AdviseEventAdded = adviseEventAdded,
+    .AdviseEventRemoved = adviseEventRemoved,
+};
+
 inline fn call(
     object: anytype,
     comptime method: []const u8,
@@ -835,6 +1355,8 @@ const TestOwner = struct {
     caret_present: bool = true,
     selected: ?Snapshot.PointRange = null,
     scrolled: ?Snapshot.RowRange = null,
+    events_armed: bool = false,
+    arm_count: usize = 0,
 
     fn generation(userdata: ?*anyopaque, output: *u64) c.HRESULT {
         const self: *TestOwner = @ptrCast(@alignCast(userdata.?));
@@ -931,6 +1453,12 @@ const TestOwner = struct {
         return c.S_OK;
     }
 
+    fn setEventsArmed(userdata: ?*anyopaque, armed: bool) void {
+        const self: *TestOwner = @ptrCast(@alignCast(userdata.?));
+        self.events_armed = armed;
+        self.arm_count += 1;
+    }
+
     fn callbacks(self: *TestOwner) Callbacks {
         return .{
             .userdata = self,
@@ -940,7 +1468,280 @@ const TestOwner = struct {
             .geometry = TestOwner.geometry,
             .select = TestOwner.select,
             .scroll_into_view = TestOwner.scroll,
+            .set_events_armed = TestOwner.setEventsArmed,
         };
+    }
+};
+
+const EventTestOwner = struct {
+    alloc: Allocator,
+    generation_value: u64 = 1,
+    utf8: []const u8 = "old",
+    caret_column: ?u32 = 0,
+    selection_end: ?u32 = null,
+    visible: bool = true,
+    focused: bool = true,
+    screen_x: i32 = 10,
+    build_count: usize = 0,
+    fail_build: bool = false,
+    race_builds: usize = 0,
+    events_armed: bool = false,
+    arm_count: usize = 0,
+
+    fn batch(self: *const EventTestOwner, reasons: AccessibilityEvent.Reasons) AccessibilityEvent.Batch {
+        return .{ .reasons = reasons, .generation = self.generation_value };
+    }
+
+    fn generation(userdata: ?*anyopaque, output: *u64) c.HRESULT {
+        const self: *EventTestOwner = @ptrCast(@alignCast(userdata.?));
+        output.* = self.generation_value;
+        return c.S_OK;
+    }
+
+    fn buildSnapshot(
+        userdata: ?*anyopaque,
+        output: *?*Snapshot.Shared,
+    ) c.HRESULT {
+        const self: *EventTestOwner = @ptrCast(@alignCast(userdata.?));
+        output.* = null;
+        if (self.fail_build) return c.E_OUTOFMEMORY;
+        if (self.utf8.len > 128) return c.E_INVALIDARG;
+        var cells: [128]Snapshot.SourceCell = undefined;
+        for (self.utf8, 0..) |_, index| {
+            cells[index] = .{
+                .text_start = @intCast(index),
+                .text_len = 1,
+                .row = 0,
+                .column = @intCast(index),
+            };
+        }
+        const selection: ?Snapshot.SourceSelection = if (self.selection_end) |end|
+            .{
+                .start = .{ .row = 0, .column = 0 },
+                .end = .{ .row = 0, .column = end },
+            }
+        else
+            null;
+        const caret: ?Snapshot.SourceCaret = if (self.caret_column) |column|
+            .{ .row = 0, .column = column }
+        else
+            null;
+        output.* = Snapshot.Shared.create(self.alloc, .{
+            .generation = self.generation_value,
+            .utf8 = self.utf8,
+            .rows = &.{.{ .columns = 128 }},
+            .cells = cells[0..self.utf8.len],
+            .viewport = .{ .first = 0, .last = 0 },
+            .selection = selection,
+            .caret = caret,
+            .geometry = .{
+                .screen_x = self.screen_x,
+                .client_width = 1280,
+                .client_height = 20,
+                .cell_width = 10,
+                .cell_height = 20,
+                .visible = self.visible,
+                .focused = self.focused,
+            },
+        }) catch return c.E_OUTOFMEMORY;
+        self.build_count += 1;
+        if (self.race_builds > 0) {
+            self.race_builds -= 1;
+            self.generation_value += 1;
+        }
+        return c.S_OK;
+    }
+
+    fn state(userdata: ?*anyopaque, output: *State) c.HRESULT {
+        const self: *EventTestOwner = @ptrCast(@alignCast(userdata.?));
+        output.* = .{
+            .focused = self.focused,
+            .offscreen = !self.visible,
+        };
+        return c.S_OK;
+    }
+
+    fn geometry(userdata: ?*anyopaque, output: *Snapshot.Geometry) c.HRESULT {
+        const self: *EventTestOwner = @ptrCast(@alignCast(userdata.?));
+        output.* = .{
+            .screen_x = self.screen_x,
+            .client_width = 1280,
+            .client_height = 20,
+            .cell_width = 10,
+            .cell_height = 20,
+            .visible = self.visible,
+            .focused = self.focused,
+        };
+        return c.S_OK;
+    }
+
+    fn select(_: ?*anyopaque, _: u64, _: ?Snapshot.PointRange, _: bool) c.HRESULT {
+        return c.S_OK;
+    }
+
+    fn scroll(_: ?*anyopaque, _: u64, _: Snapshot.RowRange, _: bool) c.HRESULT {
+        return c.S_OK;
+    }
+
+    fn setEventsArmed(userdata: ?*anyopaque, armed: bool) void {
+        const self: *EventTestOwner = @ptrCast(@alignCast(userdata.?));
+        self.events_armed = armed;
+        self.arm_count += 1;
+    }
+
+    fn callbacks(self: *EventTestOwner) Callbacks {
+        return .{
+            .userdata = self,
+            .generation = EventTestOwner.generation,
+            .build_snapshot = EventTestOwner.buildSnapshot,
+            .state = EventTestOwner.state,
+            .geometry = EventTestOwner.geometry,
+            .select = EventTestOwner.select,
+            .scroll_into_view = EventTestOwner.scroll,
+            .set_events_armed = EventTestOwner.setEventsArmed,
+        };
+    }
+};
+
+const FakeEventSink = struct {
+    listening: bool = true,
+    listener_calls: usize = 0,
+    bstr_allocations: usize = 0,
+    bstr_frees: usize = 0,
+    fail_bstr_at: ?usize = null,
+    calls: [16]c.EVENTID = undefined,
+    call_count: usize = 0,
+    notification_count: usize = 0,
+    notification_kind: c.NotificationKind = c.NotificationKind_ActionCompleted,
+    notification_processing: c.NotificationProcessing = c.NotificationProcessing_All,
+    display: [128]u16 = undefined,
+    display_len: usize = 0,
+    activity_matches: bool = false,
+    provider: ?*UiaTextProvider = null,
+    query_on_raise: bool = false,
+    queried_text: [128]u16 = undefined,
+    queried_text_len: usize = 0,
+    reenter_flush: bool = false,
+    reentrant_hr: c.HRESULT = c.S_OK,
+    detach_on_raise: bool = false,
+    detach_on_listen: bool = false,
+    release_surface_ref: bool = false,
+    fail_raises: bool = false,
+
+    fn eventSink(self: *FakeEventSink) EventSink {
+        return .{
+            .userdata = self,
+            .clients_are_listening = FakeEventSink.clientsAreListening,
+            .raise_automation = FakeEventSink.raiseAutomation,
+            .raise_notification = FakeEventSink.raiseNotification,
+            .alloc_bstr = FakeEventSink.allocBstr,
+            .free_bstr = FakeEventSink.freeBstr,
+        };
+    }
+
+    fn clientsAreListening(userdata: ?*anyopaque) bool {
+        const self: *FakeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.listener_calls += 1;
+        if (self.detach_on_listen) {
+            self.detach_on_listen = false;
+            const provider = self.provider.?;
+            provider.detach();
+            if (self.release_surface_ref) {
+                self.release_surface_ref = false;
+                provider.release();
+            }
+        }
+        return self.listening;
+    }
+
+    fn raiseAutomation(
+        userdata: ?*anyopaque,
+        provider: *c.IRawElementProviderSimple,
+        event_id: c.EVENTID,
+    ) c.HRESULT {
+        const self: *FakeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.calls[self.call_count] = event_id;
+        self.call_count += 1;
+        const owner = fromSimple(provider);
+        _ = providerAddRef(owner);
+        defer _ = providerRelease(owner);
+        self.onRaise(owner);
+        return if (self.fail_raises) c.E_FAIL else c.S_OK;
+    }
+
+    fn raiseNotification(
+        userdata: ?*anyopaque,
+        provider: *c.IRawElementProviderSimple,
+        kind: c.NotificationKind,
+        processing: c.NotificationProcessing,
+        display: c.BSTR,
+        activity: c.BSTR,
+    ) c.HRESULT {
+        const self: *FakeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.notification_count += 1;
+        self.notification_kind = kind;
+        self.notification_processing = processing;
+        const display_units = display[0..c.SysStringLen(display)];
+        self.display_len = @min(display_units.len, self.display.len);
+        @memcpy(self.display[0..self.display_len], display_units[0..self.display_len]);
+        self.activity_matches = std.mem.eql(
+            u16,
+            activity[0..c.SysStringLen(activity)],
+            terminal_output_activity,
+        );
+        const owner = fromSimple(provider);
+        _ = providerAddRef(owner);
+        defer _ = providerRelease(owner);
+        self.onRaise(owner);
+        return if (self.fail_raises) c.E_FAIL else c.S_OK;
+    }
+
+    fn onRaise(self: *FakeEventSink, provider: *UiaTextProvider) void {
+        if (self.query_on_raise and self.queried_text_len == 0) {
+            var range: ?*c.ITextRangeProvider = null;
+            if (call(provider.textProvider2(), "get_DocumentRange", .{&range}) == c.S_OK) {
+                defer _ = call(range.?, "Release", .{});
+                var value: c.BSTR = null;
+                if (call(range.?, "GetText", .{ -1, &value }) == c.S_OK) {
+                    defer c.SysFreeString(value);
+                    const units = value[0..c.SysStringLen(value)];
+                    self.queried_text_len = @min(units.len, self.queried_text.len);
+                    @memcpy(self.queried_text[0..self.queried_text_len], units[0..self.queried_text_len]);
+                }
+            }
+        }
+        if (self.reenter_flush) {
+            self.reenter_flush = false;
+            self.reentrant_hr = provider.accessibilityChanged(.{
+                .reasons = .{ .text = true },
+                .generation = 0,
+            });
+        }
+        if (self.detach_on_raise) {
+            self.detach_on_raise = false;
+            provider.detach();
+            if (self.release_surface_ref) {
+                self.release_surface_ref = false;
+                provider.release();
+            }
+        }
+    }
+
+    fn allocBstr(userdata: ?*anyopaque, value: []const u16) ?c.BSTR {
+        const self: *FakeEventSink = @ptrCast(@alignCast(userdata.?));
+        const index = self.bstr_allocations;
+        self.bstr_allocations += 1;
+        if (self.fail_bstr_at == index) return null;
+        return c.SysAllocStringLen(
+            if (value.len == 0) null else value.ptr,
+            @intCast(value.len),
+        );
+    }
+
+    fn freeBstr(userdata: ?*anyopaque, value: c.BSTR) void {
+        const self: *FakeEventSink = @ptrCast(@alignCast(userdata.?));
+        self.bstr_frees += 1;
+        c.SysFreeString(value);
     }
 };
 
@@ -1014,7 +1815,7 @@ test "UIA point mapping retains trailing blank-row provenance" {
     try testing.expectEqual(@as(?u32, 1), mapped.row);
 }
 
-test "UIA text provider exposes canonical Simple Text and Text2 identity" {
+test "UIA text provider exposes canonical Simple Text Text2 and event-advice identity" {
     const testing = std.testing;
     const initialized = c.CoInitializeEx(
         null,
@@ -1049,9 +1850,25 @@ test "UIA text provider exposes canonical Simple Text and Text2 identity" {
     try testing.expect(identity.? == @as(*anyopaque, @ptrCast(provider.simpleProvider())));
     _ = call(@as(*c.IRawElementProviderSimple, @ptrCast(@alignCast(identity.?))), "Release", .{});
 
+    var advise_raw: ?*anyopaque = null;
+    try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "QueryInterface", .{
+        &iid_raw_element_provider_advise_events,
+        &advise_raw,
+    }));
+    try testing.expect(advise_raw.? == @as(*anyopaque, @ptrCast(provider.adviseEventsProvider())));
+    const advise: *c.IRawElementProviderAdviseEvents = @ptrCast(@alignCast(advise_raw.?));
+    defer _ = call(advise, "Release", .{});
+    identity = null;
+    try testing.expectEqual(c.S_OK, call(advise, "QueryInterface", .{ &iid_unknown, &identity }));
+    try testing.expect(identity.? == @as(*anyopaque, @ptrCast(provider.simpleProvider())));
+    _ = call(@as(*c.IRawElementProviderSimple, @ptrCast(@alignCast(identity.?))), "Release", .{});
+
     var options: c.ProviderOptions = c.ProviderOptions_ClientSideProvider;
     try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "get_ProviderOptions", .{&options}));
-    try testing.expectEqual(c.ProviderOptions_ServerSideProvider, options);
+    try testing.expectEqual(
+        c.ProviderOptions_ServerSideProvider | c.ProviderOptions_UseComThreading,
+        options,
+    );
     for ([_]c.PATTERNID{ text_pattern_id, text_pattern_2_id }) |pattern| {
         var pattern_provider: ?*c.IUnknown = null;
         try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "GetPatternProvider", .{
@@ -1181,6 +1998,9 @@ test "UIA text provider is discovered through a consumed WM_GETOBJECT request" {
     }));
     defer _ = c.VariantClear(&name);
     try testing.expectEqual(@as(c.VARTYPE, c.VT_BSTR), name.unnamed_0.unnamed_0.vt);
+    try testing.expect(owner.events_armed);
+    try testing.expectEqual(@as(usize, 1), owner.arm_count);
+    try testing.expectEqual(@as(usize, 0), owner.build_count);
     try testing.expectEqual(foreground_before, c.GetForegroundWindow());
 }
 
@@ -1313,4 +2133,559 @@ test "UIA text provider caches coherent snapshots and returns truthful ranges" {
     try testing.expectEqual(c.S_OK, call(document_range.?, "GetText", .{ -1, &retained_text }));
     defer c.SysFreeString(retained_text);
     try testing.expectEqual(foreground_before, c.GetForegroundWindow());
+}
+
+test "UIA text provider event subscription primes before first mutation without a query" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{ .listening = false };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    // Exact provider discovery arms cheap reason collection but constructs no
+    // document. The synchronous subscription callback establishes the old
+    // snapshot before UIA reports handler registration as complete.
+    provider.setEventsArmed(true);
+    try testing.expectEqual(@as(usize, 0), owner.build_count);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        text_changed_event_id,
+        null,
+    }));
+    try testing.expectEqual(@as(usize, 1), owner.build_count);
+    try testing.expectEqual(@as(u64, 1), provider.event_baseline.?.value.generation);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        text_changed_event_id,
+        null,
+    }));
+    try testing.expectEqual(@as(usize, 1), owner.build_count);
+
+    owner.generation_value += 1;
+    owner.utf8 = "old output";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(c.EVENTID, &.{text_changed_event_id}, sink.calls[0..sink.call_count]);
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqual(@as(usize, 0), sink.listener_calls);
+
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventRemoved", .{
+        text_changed_event_id,
+        null,
+    }));
+    try testing.expect(owner.events_armed);
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventRemoved", .{
+        text_changed_event_id,
+        null,
+    }));
+    try testing.expect(!owner.events_armed);
+    // An unmatched removal is underflow-safe and cannot spuriously re-arm.
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventRemoved", .{
+        text_changed_event_id,
+        null,
+    }));
+    try testing.expect(!owner.events_armed);
+}
+
+test "UIA text provider failed event subscription leaves delivery disarmed" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .fail_build = true };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    provider.setEventsArmed(true);
+    try testing.expectEqual(c.E_OUTOFMEMORY, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        notification_event_id,
+        null,
+    }));
+    try testing.expect(!owner.events_armed);
+    try testing.expectEqual(@as(u64, 0), provider.event_subscriptions.count());
+    try testing.expect(provider.event_baseline == null);
+
+    owner.fail_build = false;
+    try testing.expectEqual(c.S_OK, call(provider.adviseEventsProvider(), "AdviseEventAdded", .{
+        notification_event_id,
+        null,
+    }));
+    try testing.expect(owner.events_armed);
+    try testing.expectEqual(@as(u64, 1), provider.event_subscriptions.count());
+}
+
+test "UIA text provider events listener gate performs no snapshot or BSTR work" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator };
+    var sink: FakeEventSink = .{ .listening = false };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    provider.setEventsArmed(true);
+    try provider.recordInputEcho(&.{ 'e', 'c', 'h', 'o' });
+    try testing.expectEqual(c.S_FALSE, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), owner.build_count);
+    try testing.expectEqual(@as(usize, 0), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expect(!owner.events_armed);
+    try testing.expectEqual(@as(usize, 0), provider.echo_fifo.pending().len);
+
+    // Input while dormant must not allocate or accumulate stale echo.
+    try provider.recordInputEcho(&.{'x'});
+    try testing.expectEqual(@as(usize, 0), provider.echo_fifo.pending().len);
+    try testing.expectEqual(c.S_FALSE, provider.accessibilityChanged(owner.batch(.{ .text = true })));
+    try testing.expectEqual(@as(usize, 1), sink.listener_calls);
+}
+
+test "UIA text provider global listener fallback requires a prior query baseline" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+
+    provider.setEventsArmed(true);
+    owner.generation_value += 1;
+    owner.utf8 = "changed";
+    try testing.expectEqual(c.S_FALSE, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), owner.build_count);
+    try testing.expectEqual(@as(usize, 0), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expect(!owner.events_armed);
+}
+
+test "UIA text provider event self-retain survives listener-time detach and release" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator };
+    var sink: FakeEventSink = .{
+        .detach_on_listen = true,
+        .release_surface_ref = true,
+    };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    sink.provider = provider;
+
+    provider.setEventsArmed(true);
+    try testing.expectEqual(
+        uia_e_element_not_available,
+        provider.accessibilityChanged(owner.batch(.{
+            .text = true,
+            .selection = true,
+            .visible = true,
+            .output = true,
+        })),
+    );
+    // The listener probe detached the provider and released Surface ownership.
+    // The batch's self-reference kept it alive until the probe returned, and
+    // no snapshot or event work happened against the detached object.
+    try testing.expectEqual(@as(usize, 1), sink.listener_calls);
+    try testing.expectEqual(@as(usize, 0), owner.build_count);
+    try testing.expectEqual(@as(usize, 0), sink.bstr_allocations);
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expect(!owner.events_armed);
+}
+
+test "UIA text provider events publish current snapshot before ordered raises" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator };
+    var sink: FakeEventSink = .{
+        .query_on_raise = true,
+        .reenter_flush = true,
+    };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    sink.provider = provider;
+
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+    try testing.expect(provider.event_baseline != null);
+
+    var live: c.VARIANT = std.mem.zeroes(c.VARIANT);
+    try testing.expectEqual(c.S_OK, call(provider.simpleProvider(), "GetPropertyValue", .{
+        live_setting_property_id,
+        &live,
+    }));
+    try testing.expectEqual(@as(c.LONG, @intCast(c.Polite)), live.unnamed_0.unnamed_0.unnamed_0.lVal);
+
+    owner.generation_value += 1;
+    owner.utf8 = "old new";
+    owner.caret_column = 2;
+    owner.selection_end = 1;
+    owner.screen_x = 20;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .selection = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(c.EVENTID, &.{
+        text_changed_event_id,
+        text_selection_changed_event_id,
+        layout_invalidated_event_id,
+    }, sink.calls[0..sink.call_count]);
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqual(c.NotificationKind_ActionCompleted, sink.notification_kind);
+    try testing.expectEqual(c.NotificationProcessing_All, sink.notification_processing);
+    try testing.expect(sink.activity_matches);
+    try testing.expectEqualSlices(u16, &.{ ' ', 'n', 'e', 'w' }, sink.display[0..sink.display_len]);
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("old new"), sink.queried_text[0..sink.queried_text_len]);
+    try testing.expectEqual(uia_e_invalid_operation, sink.reentrant_hr);
+    try testing.expectEqual(owner.generation_value, provider.cached_snapshot.?.value.generation);
+    try testing.expectEqual(owner.generation_value, provider.event_baseline.?.value.generation);
+
+    // A selection-only mutation raises only the selection event; dirty reasons
+    // and immutable comparison must both agree.
+    sink.call_count = 0;
+    sink.notification_count = 0;
+    owner.generation_value += 1;
+    owner.caret_column = 3;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{ .selection = true })));
+    try testing.expectEqualSlices(c.EVENTID, &.{text_selection_changed_event_id}, sink.calls[0..sink.call_count]);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+
+    sink.call_count = 0;
+    sink.fail_raises = true;
+    owner.generation_value += 1;
+    owner.utf8 = "post commit failure";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{ .text = true })));
+    try testing.expectEqual(owner.generation_value, provider.event_baseline.?.value.generation);
+}
+
+test "UIA text provider event batch rejects a newer snapshot without absorbing it" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+
+    // The UI thread consumed generation 2, then another producer completed a
+    // generation-3 selection mutation before snapshot construction began.
+    owner.generation_value += 1;
+    owner.utf8 = "first";
+    const consumed: AccessibilityEvent.Batch = owner.batch(.{ .text = true });
+    owner.generation_value += 1;
+    owner.caret_column = 2;
+    try testing.expectEqual(
+        uia_e_invalid_operation,
+        provider.accessibilityChanged(consumed),
+    );
+    try testing.expectEqual(@as(u64, 1), provider.event_baseline.?.value.generation);
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+
+    // Restoring generation 2 into the still-pending generation-3 batch merges
+    // its reason bits. The retry compares from the original baseline and emits
+    // both truthful events exactly once.
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .selection = true,
+    })));
+    try testing.expectEqualSlices(c.EVENTID, &.{
+        text_changed_event_id,
+        text_selection_changed_event_id,
+    }, sink.calls[0..sink.call_count]);
+    try testing.expectEqual(@as(u64, 3), provider.event_baseline.?.value.generation);
+}
+
+test "UIA text provider events suppress echo and gate hidden speech" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "prompt" };
+    var sink: FakeEventSink = .{};
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+
+    try provider.recordInputEcho(&.{'X'});
+    owner.generation_value += 1;
+    owner.utf8 = "promptx";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+    try testing.expectEqual(@as(usize, 0), provider.echo_fifo.pending().len);
+
+    owner.generation_value += 1;
+    owner.utf8 = "promptxy";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqual(@as(usize, 2), sink.call_count);
+    try testing.expectEqualSlices(u16, &.{'y'}, sink.display[0..sink.display_len]);
+
+    owner.generation_value += 1;
+    owner.utf8 = "promptxyz";
+    owner.focused = false;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .selection = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqual(@as(usize, 4), sink.call_count);
+    try testing.expectEqual(text_changed_event_id, sink.calls[2]);
+
+    owner.generation_value += 1;
+    owner.utf8 = "promptxyzz";
+    owner.focused = true;
+    owner.visible = false;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+    try testing.expectEqual(@as(usize, 6), sink.call_count);
+    try testing.expectEqual(text_changed_event_id, sink.calls[4]);
+
+    // Output accumulated while hidden must not be reclassified as live speech
+    // by the restore that makes the current snapshot visible again.
+    owner.generation_value += 1;
+    owner.utf8 = "promptxyzzr";
+    owner.visible = true;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .visible = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+
+    // Once a visible baseline is published, genuinely later output is live.
+    owner.generation_value += 1;
+    owner.utf8 = "promptxyzzrs";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 2), sink.notification_count);
+    try testing.expectEqualSlices(u16, &.{'s'}, sink.display[0..sink.display_len]);
+}
+
+test "UIA text provider event BSTR and snapshot failures preserve publication" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "a" };
+    var sink: FakeEventSink = .{ .fail_bstr_at = 0 };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+    const baseline_generation = provider.event_baseline.?.value.generation;
+
+    owner.generation_value += 1;
+    owner.utf8 = "ab";
+    try testing.expectEqual(c.E_OUTOFMEMORY, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(baseline_generation, provider.cached_snapshot.?.value.generation);
+    try testing.expectEqual(baseline_generation, provider.event_baseline.?.value.generation);
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+
+    // The second BSTR failure frees the prepared display string and is equally
+    // transactional.
+    sink.fail_bstr_at = sink.bstr_allocations + 1;
+    try testing.expectEqual(c.E_OUTOFMEMORY, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 1), sink.bstr_frees);
+    try testing.expectEqual(baseline_generation, provider.event_baseline.?.value.generation);
+
+    sink.fail_bstr_at = null;
+    owner.fail_build = true;
+    try testing.expectEqual(c.E_OUTOFMEMORY, provider.accessibilityChanged(owner.batch(.{ .text = true })));
+    try testing.expectEqual(baseline_generation, provider.event_baseline.?.value.generation);
+    owner.fail_build = false;
+    owner.race_builds = 2;
+    try testing.expectEqual(uia_e_invalid_operation, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+    })));
+    try testing.expectEqual(baseline_generation, provider.event_baseline.?.value.generation);
+
+    owner.race_builds = 0;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(owner.generation_value, provider.event_baseline.?.value.generation);
+}
+
+test "UIA text provider event rearm primes current cache without backlog" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{ .listening = false };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    defer provider.release();
+    defer provider.detach();
+    provider.setEventsArmed(true);
+    var snapshot: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&snapshot));
+    snapshot.?.release();
+    try testing.expectEqual(c.S_FALSE, provider.accessibilityChanged(owner.batch(.{ .text = true })));
+
+    owner.generation_value += 1;
+    owner.utf8 = "new while dormant";
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&snapshot));
+    snapshot.?.release();
+    sink.listening = true;
+    provider.setEventsArmed(true);
+    try testing.expectEqual(owner.generation_value, provider.event_baseline.?.value.generation);
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqual(@as(usize, 0), sink.call_count);
+    try testing.expectEqual(@as(usize, 0), sink.notification_count);
+
+    owner.generation_value += 1;
+    owner.utf8 = "new while dormant!";
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .output = true,
+    })));
+    try testing.expectEqualSlices(c.EVENTID, &.{text_changed_event_id}, sink.calls[0..sink.call_count]);
+    try testing.expectEqual(@as(usize, 1), sink.notification_count);
+}
+
+test "UIA text provider event self-retain survives raise-time detach and release" {
+    const testing = std.testing;
+    const hwnd = try testWindow();
+    defer _ = c.DestroyWindow(hwnd);
+    var owner: EventTestOwner = .{ .alloc = testing.allocator, .utf8 = "old" };
+    var sink: FakeEventSink = .{
+        .detach_on_raise = true,
+        .release_surface_ref = true,
+    };
+    const provider = try UiaTextProvider.createWithEventSink(
+        testing.allocator,
+        hwnd,
+        "Terminal",
+        owner.callbacks(),
+        sink.eventSink(),
+    );
+    provider.setEventsArmed(true);
+    var baseline: ?*Snapshot.Shared = null;
+    try testing.expectEqual(c.S_OK, provider.acquireSnapshot(&baseline));
+    baseline.?.release();
+    owner.generation_value += 1;
+    owner.utf8 = "changed";
+    owner.caret_column = 2;
+    try testing.expectEqual(c.S_OK, provider.accessibilityChanged(owner.batch(.{
+        .text = true,
+        .selection = true,
+    })));
+    // The first raise detached the provider. Ordered delivery stops before the
+    // second standard event and the final self-release safely destroys it.
+    try testing.expectEqual(@as(usize, 1), sink.call_count);
+    try testing.expect(!owner.events_armed);
 }

@@ -53,8 +53,8 @@ AccessibilityEvent.Reasons (packed u8)
 
 AccessibilityEvent.State
   generation: atomic u64  existing snapshot validity counter
-  pending:    atomic u8   reason bits plus one queued bit
-  armed:      atomic bool provider was discovered and event work is allowed
+  pending:    atomic u64  reason/armed/queued bits plus a 56-bit event-generation watermark
+  armed:      packed bit  provider was discovered and event work is allowed
 
 UiaTextEvents.Delta
   text_changed:      bool
@@ -68,11 +68,14 @@ UiaTextProvider event state
   event_sink:      production UIA calls or fake test callbacks
 ```
 
-`pending` is one atomic word. Producers `fetchOr(reasons)`. The renderer claims
+`pending` is one atomic word. Producers CAS-merge reasons and the latest fully
+published snapshot generation. The renderer claims
 the queue by atomically adding `queued` only when `armed` and reasons are
 present. The UI thread swaps the whole word to zero; a producer racing after
-the swap sees no queued bit and can schedule another flush. This avoids the
-classic separate-flag lost-wakeup race.
+the swap sees no queued bit and can schedule another flush. The consumed
+generation prevents a newer raced snapshot from advancing the older batch's
+baseline. This avoids both the classic separate-flag lost-wakeup race and
+whole-baseline absorption of a post-consume mutation.
 
 ## Event Mapping
 

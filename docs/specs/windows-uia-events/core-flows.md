@@ -6,12 +6,15 @@
 1. A UIA client discovers the renderer element through `WM_GETOBJECT` and may
    subscribe to terminal events.
 2. Discovery atomically arms event observation for that Surface; it does not
-   build a document or raise an event.
+   build a document or raise an event. When the client registers a supported
+   handler, `IRawElementProviderAdviseEvents::AdviseEventAdded` synchronously
+   establishes the coherent pre-event baseline before registration completes.
 3. Until discovery, terminal mutations update the normal accessibility
    generation but perform no event-queue or snapshot work.
-4. Before a flush builds anything, the UI thread checks whether any UIA client
-   is listening. If not, it disarms event observation and clears pending event
-   hints without touching the last valid baseline.
+4. Positive per-provider advise counts are authoritative. Without one, the UI
+   thread uses the process-global listener check only when an ordinary client
+   query has already established a baseline; otherwise it disarms before
+   snapshot construction rather than treating the first mutation as baseline.
 
 ## Mutation and cross-thread coalescing
 
@@ -23,9 +26,11 @@
    the queued bit and posts one Surface event-flush message.
 4. Further mutations merge into the same pending word. They do not enqueue more
    messages while the queued bit is set.
-5. The app thread atomically consumes reasons and the queued bit together. A
-   mutation racing after that swap observes an empty queue and can schedule the
-   next flush, so no wake is lost.
+5. The app thread atomically consumes reasons, their generation boundary, and
+   the queued bit together. A mutation racing after that swap observes an empty
+   queue and can schedule the next flush, so no wake is lost. The provider
+   rejects any snapshot newer than the consumed boundary, restores the older
+   batch, and later retries the merged reasons without absorbing a mutation.
 
 ```mermaid
 stateDiagram-v2

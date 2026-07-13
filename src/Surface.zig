@@ -1186,10 +1186,10 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .accessibility_changed => {
-            const reasons = self.renderer_state.accessibility.consume();
+            const batch = self.renderer_state.accessibility.consume();
             if (comptime @hasDecl(apprt.Surface, "accessibilityChanged")) {
-                if (!reasons.isEmpty()) {
-                    self.rt_surface.accessibilityChanged(reasons);
+                if (!batch.isEmpty()) {
+                    self.rt_surface.accessibilityChanged(batch);
                 }
             }
         },
@@ -2096,9 +2096,9 @@ pub fn accessibilityEventsDisarm(self: *Surface) void {
 /// Restore reasons after a transactional app-thread event flush failure.
 pub fn accessibilityEventsRestore(
     self: *Surface,
-    reasons: rendererpkg.State.AccessibilityEvent.Reasons,
+    batch: rendererpkg.State.AccessibilityEvent.Batch,
 ) void {
-    self.renderer_state.accessibility.restore(reasons);
+    self.renderer_state.accessibility.restore(batch);
 }
 
 /// Invalidate platform accessibility snapshots after geometry or native

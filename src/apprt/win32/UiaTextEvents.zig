@@ -528,26 +528,65 @@ pub const EchoFifo = struct {
         if (previous.len > 0) self.alloc.free(previous);
     }
 
-    /// Return the number of leading output units to omit. Matching echo is
-    /// consumed; if only whitespace remains, it is omitted as well. A mismatch
-    /// suppresses nothing and clears stale input so unrelated program output
-    /// remains audible.
-    pub fn suppress(self: *EchoFifo, output: []const u16) usize {
+    pub const Suppression = struct {
+        omit: usize,
+        consume: usize,
+        clear: bool,
+    };
+
+    /// Plan echo suppression without mutating the FIFO. Providers use this to
+    /// allocate a notification BSTR transactionally before committing input
+    /// consumption and publishing an event baseline.
+    pub fn planSuppression(
+        self: *const EchoFifo,
+        output: []const u16,
+    ) Suppression {
         const echo = self.pending();
-        if (echo.len == 0 or output.len == 0) return 0;
+        if (echo.len == 0 or output.len == 0) return .{
+            .omit = 0,
+            .consume = 0,
+            .clear = false,
+        };
 
         const count = @min(echo.len, output.len);
         for (0..count) |index| {
             if (!echoUnitEqual(echo[index], output[index])) {
-                self.clear();
-                return graphemeBoundaryAtOrBefore(output, index);
+                return .{
+                    .omit = graphemeBoundaryAtOrBefore(output, index),
+                    .consume = 0,
+                    .clear = true,
+                };
             }
         }
 
-        self.start += count;
-        if (self.start == self.storage.len) self.clear();
         const boundary = graphemeBoundaryAtOrBefore(output, count);
-        return if (hasReadableText(output[boundary..])) boundary else output.len;
+        return .{
+            .omit = if (hasReadableText(output[boundary..]))
+                boundary
+            else
+                output.len,
+            .consume = count,
+            .clear = count == echo.len,
+        };
+    }
+
+    pub fn commitSuppression(self: *EchoFifo, suppression: Suppression) void {
+        if (suppression.clear) {
+            self.clear();
+            return;
+        }
+        std.debug.assert(suppression.consume <= self.pending().len);
+        self.start += suppression.consume;
+        if (self.start == self.storage.len) self.clear();
+    }
+
+    /// Return the number of leading output units to omit. Matching echo is
+    /// consumed; if only whitespace remains, it is omitted as well. A mismatch
+    /// clears stale input so unrelated program output remains audible.
+    pub fn suppress(self: *EchoFifo, output: []const u16) usize {
+        const suppression = self.planSuppression(output);
+        self.commitSuppression(suppression);
+        return suppression.omit;
     }
 };
 
@@ -1083,6 +1122,19 @@ test "UIA text events echo record allocation failure is transactional" {
     try testing.expectError(error.OutOfMemory, fifo.record(&.{ 'n', 'e', 'w' }));
     try testing.expectEqualSlices(u16, &.{ 'o', 'l', 'd' }, fifo.pending());
     fifo.alloc = testing.allocator;
+}
+
+test "UIA text events echo suppression planning is transactional" {
+    const testing = std.testing;
+    var fifo = EchoFifo.init(testing.allocator);
+    defer fifo.deinit();
+    try fifo.record(&.{ 'a', 'b', 'c' });
+
+    const suppression = fifo.planSuppression(&.{ 'A', 'B', 'x' });
+    try testing.expectEqual(@as(usize, 2), suppression.omit);
+    try testing.expectEqualSlices(u16, &.{ 'a', 'b', 'c' }, fifo.pending());
+    fifo.commitSuppression(suppression);
+    try testing.expectEqual(@as(usize, 0), fifo.pending().len);
 }
 
 test "UIA text events output allocation failures do not mutate snapshots" {

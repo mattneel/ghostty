@@ -110,10 +110,13 @@ depends on it until WUIAE-3.
 
 ## WUIAE-3: Provider listener gate and event delivery
 
+**Status**: implemented and verified (2026-07-12)
+
 **Specs**: epic brief Event Mapping/Locked Decisions; tech plan Event Mapping,
 Threading and Ownership Invariants
 
-**Touch list**: `src/apprt/win32/UiaTextProvider.zig`,
+**Touch list**: `src/AccessibilityEvent.zig`, `src/Surface.zig`,
+`src/apprt/win32/UiaTextEvents.zig`, `src/apprt/win32/UiaTextProvider.zig`,
 `src/os/windows/c.zig`, provider fake-COM tests
 
 **Dependencies**: WUIAE-2
@@ -125,24 +128,28 @@ Threading and Ownership Invariants
 1. Add an injectable event sink for client-listener checks, automation raises,
    and notification raises; production delegates to UIAutomationCore.
 2. Arm event observation on exact UIA provider discovery without constructing a
-   snapshot, and expose `LiveSetting_Polite`.
+   snapshot, establish the first event baseline synchronously through
+   `IRawElementProviderAdviseEvents`, and expose `LiveSetting_Polite`.
 3. Retain old/current snapshots, compute one delta, publish current cache and
    event baseline transactionally, then raise standard events in deterministic
    Text, selection/caret, layout, notification order.
 4. Record UI-thread input echo and gate notification speech on live focused,
    visible, attached state.
-5. Disarm and release all baseline/echo ownership during idempotent detach.
+5. Stamp consumed reason batches with their fully-published generation so a
+   post-consume mutation cannot be absorbed into the older event baseline.
+6. Disarm and release all subscription/baseline/echo ownership during
+   idempotent detach.
 
 **Acceptance criteria**:
 
-- [ ] No listener returns before snapshot/BSTR/event callbacks.
-- [ ] Re-entrant event queries observe the current cached snapshot.
-- [ ] Exact event IDs and notification kind/processing/activity are emitted.
-- [ ] Bare TextEditTextChanged is never raised.
-- [ ] Hidden/unfocused output raises no notification speech.
-- [ ] Retained provider/range, repeated detach, raise-time AddRef, OOM, and
+- [x] No listener returns before snapshot/BSTR/event callbacks.
+- [x] Re-entrant event queries observe the current cached snapshot.
+- [x] Exact event IDs and notification kind/processing/activity are emitted.
+- [x] Bare TextEditTextChanged is never raised.
+- [x] Hidden/unfocused output raises no notification speech.
+- [x] Retained provider/range, repeated detach, raise-time AddRef, OOM, and
   snapshot-race paths cannot touch a freed owner or publish a partial baseline.
-- [ ] Fake-sink tests cover all event combinations and ownership edges.
+- [x] Fake-sink tests cover all event combinations and ownership edges.
 
 **Verification**:
 
@@ -150,6 +157,13 @@ Threading and Ownership Invariants
 - `zig build test -Dtest-filter="UIA text provider"`
 - `zig fmt --check src/apprt/win32/UiaTextProvider.zig`
 - `zig build`
+
+The provider now exposes the canonical event-advice COM interface, primes a
+coherent pre-event snapshot without requiring `DocumentRange`, treats advised
+counts as authoritative, and rejects snapshots newer than the consumed reason
+generation. Verification passed with 84/84 broad provider tests, 72/72 focused
+provider-event tests, 91/91 pure event-model tests, 80/80 atomic accessibility
+event tests, formatting/diff validation, and the 87/87-step native build.
 
 **Rollback**: revert provider event state/sink while retaining the pure model;
 Text/Text2 query behavior is unchanged.

@@ -70,8 +70,8 @@ live terminal.
 | Concern | Decision |
 |---|---|
 | Threading | Producers set atomic reason bits only; the Win32 UI thread is the sole snapshot builder and UIA event raiser. |
-| Subscription | Arm event delivery after provider discovery and check `UiaClientsAreListening` before any event snapshot or COM call. |
-| Coalescing | One queued app-thread notification per Surface; reason bits merge atomically until consumed. |
+| Subscription | Arm cheap reason collection after discovery; `IRawElementProviderAdviseEvents` establishes the per-provider subscription baseline, while the process-global fallback is used only after a query baseline exists. |
+| Coalescing | One queued app-thread notification per Surface; reason bits and their latest fully published generation merge atomically until consumed. |
 | Truth | Dirty reasons are hints; immutable old/new snapshots decide whether text, caret/selection, or visible layout actually changed. |
 | Live speech | Use `UiaRaiseNotificationEvent(ActionCompleted, All, ..., "GhosttyTerminalTextOutput")` and expose `LiveSetting_Polite`. |
 | Output extraction | Derive bounded readable UTF-16 from old/new terminal rows, handling append, overwrite, wrap, scroll, and pruning without exposing escape sequences. |
