@@ -117,7 +117,7 @@ Window model/page path after the subclass default procedure.
 
 ---
 
-## WUIAC-3: Build the Immutable Chrome Hierarchy Model
+## WUIAC-3: Build the Immutable Chrome Hierarchy Model ✅
 
 **Specs**: `core-flows.md` Flows 2, 5, and 6; `tech-plan.md` §Data Model,
 §`UiaChromeModel.zig`
@@ -151,19 +151,19 @@ focus lookup, and post-publication diffs.
 
 **Acceptance Criteria**:
 
-- [ ] Nested horizontal/vertical layouts navigate bidirectionally in visual
+- [x] Nested horizontal/vertical layouts navigate bidirectionally in visual
   order with correct parents and null boundaries.
-- [ ] Pane numbering matches `SplitLayout` visual order under adversarial splits.
-- [ ] Point hit prefers the exact divider rectangle, then deepest pane/group.
-- [ ] Pane runtime IDs remain stable; removed/stale divider IDs never alias.
-- [ ] Zoom/restore membership and offscreen retention match the locked contract.
-- [ ] Negative origins, zero rectangles, Unicode names, overflow, and every
+- [x] Pane numbering matches `SplitLayout` visual order under adversarial splits.
+- [x] Point hit prefers the exact divider rectangle, then deepest pane/group.
+- [x] Pane runtime IDs remain stable; removed/stale divider IDs never alias.
+- [x] Zoom/restore membership and offscreen retention match the locked contract.
+- [x] Negative origins, zero rectangles, Unicode names, overflow, and every
   allocation-failure index are covered without leaks or partial publication.
 
 **Verification**:
 
 - `zig build test -Dtest-filter="UIA chrome model" --summary all`
-- `zig build test -Dtest-filter="split layout" --summary all`
+- `zig build test -Dtest-filter="SplitLayout" --summary all`
 - `zig build -Dapp-runtime=none --summary all`
 
 **Rollback**: Revert the ticket commit; the module is not yet production-wired.
