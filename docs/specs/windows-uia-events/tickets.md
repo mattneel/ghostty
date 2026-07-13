@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-13) -->
 # Tickets: Windows UI Automation Terminal Events
 
 ## Execution Order
@@ -319,6 +319,8 @@ support and prior Text/Text2 parity intact.
 
 ## WUIAE-5: Regression and parity completion
 
+**Status**: implemented and verified (2026-07-13)
+
 **Specs**: epic brief Success Criteria; tech plan Testing Strategy
 
 **Touch list**: four epic docs, `PARITY.md`, any fixture initialization exposed
@@ -342,11 +344,11 @@ by the full suite
 
 **Acceptance criteria**:
 
-- [ ] All earlier ticket criteria and epic success criteria are evidenced.
-- [ ] Native/compatibility builds and complete native tests pass.
-- [ ] No test Ghostty/zig/build process remains.
-- [ ] Specs and parity make no manual Narrator/JAWS/NVDA certification claim.
-- [ ] Worktree is clean after local commits.
+- [x] All earlier ticket criteria and epic success criteria are evidenced.
+- [x] Native/compatibility builds and complete native tests pass.
+- [x] No test Ghostty/zig/build process remains.
+- [x] Specs and parity make no manual Narrator/JAWS/NVDA certification claim.
+- [x] Worktree is clean after local commits.
 
 **Verification**:
 
@@ -356,6 +358,13 @@ by the full suite
 - `zig build test --summary all`
 - `zig fmt --check` for every touched Zig file
 - `git diff --check`, `git status`, and full relevant process-table audit
+
+The native application build passed all 87 steps and the runtime-none build
+passed all 70 steps. The complete native Win32/D3D11 test graph passed 3,240
+tests with 56 platform skips out of 3,296 total; the complete runtime-none
+graph passed 3,038 tests with the same 56 skips out of 3,094 total. Focused
+WUIAE-4 results are recorded above. Formatting, diff validation, and the final
+process audit were clean, and no interactive Ghostty process was launched.
 
 **Rollback**: revert the dependency-ordered WUIAE commits; no schema, config, or
 public ABI migration is involved.

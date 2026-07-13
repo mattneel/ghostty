@@ -149,8 +149,10 @@ transparency work a stable native hierarchy to extend.
 
 The Win32 runtime now has per-Surface TSF composition, preedit, candidate
 geometry, selection-based reconversion, and terminal UI Automation Text/Text2
-providers. UI Automation events and manual assistive-technology/IME
-certification remain outstanding.
+providers. Terminal text, caret/selection, visible-range, and live-output UIA
+events are implemented and covered by pure, ownership, hidden-HWND, and full
+native/runtime-none regression tests. Manual assistive-technology/IME
+certification remains outstanding.
 
 
 
@@ -162,7 +164,7 @@ Required:
 
 - [x] UI Automation `Text`/`Text2` providers.
 
-- [ ] Caret, selection, visible-range and live-output events.
+- [x] Caret, selection, visible-range and live-output events.
 
 - [ ] Accessible tab and split controls.
 

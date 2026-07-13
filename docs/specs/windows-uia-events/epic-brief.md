@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-13) -->
 <!-- epic-slug: windows-uia-events -->
 # Epic Brief: Windows UI Automation Terminal Events
 

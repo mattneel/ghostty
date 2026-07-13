@@ -1,4 +1,4 @@
-<!-- status: locked (2026-07-12) -->
+<!-- status: implemented and verified (2026-07-13) -->
 # Core Flows: Windows UI Automation Terminal Events
 
 ## Provider discovery and event arming
