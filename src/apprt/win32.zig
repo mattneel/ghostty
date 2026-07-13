@@ -1,6 +1,7 @@
 //! Native Windows application runtime.
 
 pub const App = @import("win32/App.zig");
+pub const IpcProtocol = @import("win32/IpcProtocol.zig");
 pub const Accessibility = @import("win32/Accessibility.zig");
 pub const Surface = @import("win32/Surface.zig");
 pub const Tab = @import("win32/Tab.zig");
@@ -41,6 +42,7 @@ pub const ChildExitedOverlay = @import("win32/ChildExitedOverlay.zig");
 
 test {
     _ = @import("win32/UiaTestFixtures.zig");
+    _ = IpcProtocol;
     _ = UiaTextSnapshot;
     _ = UiaTextEvents;
     _ = UiaTextRangeModel;
