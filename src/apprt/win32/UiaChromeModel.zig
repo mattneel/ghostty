@@ -194,7 +194,7 @@ pub const Node = struct {
     }
 
     pub fn isContent(self: Node) bool {
-        return self.kind != .split_group;
+        return self.kind != .divider;
     }
 };
 
@@ -1110,9 +1110,9 @@ test "UIA chrome model nested visual order and navigation" {
     try testing.expectEqual(@as(u32, 2), model.nodes[pane_b].target.pane.visual_number);
     try testing.expectEqual(@as(u32, 3), model.nodes[pane_c].target.pane.visual_number);
     try testing.expect(model.nodes[nested_group].isControl());
-    try testing.expect(!model.nodes[nested_group].isContent());
+    try testing.expect(model.nodes[nested_group].isContent());
     try testing.expect(model.nodes[pane_a].isContent());
-    try testing.expect(model.nodes[nested_divider].isContent());
+    try testing.expect(!model.nodes[nested_divider].isContent());
 }
 
 test "UIA chrome model point hit prefers divider then pane and deepest group" {

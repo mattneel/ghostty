@@ -171,7 +171,7 @@ focus lookup, and post-publication diffs.
 
 ---
 
-## WUIAC-4: Implement the Detachable Fragment Provider Core
+## WUIAC-4: Implement the Detachable Fragment Provider Core ✅
 
 **Specs**: `core-flows.md` Flows 2 and 6; `tech-plan.md` §`UiaChromeProvider.zig`,
 §Non-Negotiable Invariants
@@ -205,14 +205,14 @@ deterministic error/output ownership. Do not implement actions or events yet.
 
 **Acceptance Criteria**:
 
-- [ ] QI across each object's interfaces has one canonical IUnknown identity.
-- [ ] Every successful interface/provider output owns exactly one reference.
-- [ ] Unknown patterns/interfaces return null/`E_NOINTERFACE` as appropriate.
-- [ ] Navigation/properties/point/focus match the immutable model.
-- [ ] Each hosted terminal HWND is overridden by exactly its Pane provider.
-- [ ] Held root/child/host references after detach return element unavailable
+- [x] QI across each object's interfaces has one canonical IUnknown identity.
+- [x] Every successful interface/provider output owns exactly one reference.
+- [x] Unknown patterns/interfaces return null/`E_NOINTERFACE` as appropriate.
+- [x] Navigation/properties/point/focus match the immutable model.
+- [x] Each hosted terminal HWND is overridden by exactly its Pane provider.
+- [x] Held root/child/host references after detach return element unavailable
   and all objects reach zero refs after client release.
-- [ ] E_POINTER and allocation-failure sweeps initialize outputs and leak nothing.
+- [x] E_POINTER and allocation-failure sweeps initialize outputs and leak nothing.
 
 **Verification**:
 

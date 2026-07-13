@@ -19,6 +19,7 @@ pub const UiaTextRangeModel = @import("win32/UiaTextRangeModel.zig");
 pub const UiaTextRange = @import("win32/UiaTextRange.zig");
 pub const UiaTextProvider = @import("win32/UiaTextProvider.zig");
 pub const UiaChromeModel = @import("win32/UiaChromeModel.zig");
+pub const UiaChromeProvider = @import("win32/UiaChromeProvider.zig");
 pub const ScrollbarModel = @import("win32/ScrollbarModel.zig");
 pub const Scrollbar = @import("win32/Scrollbar.zig");
 pub const SearchModel = @import("win32/SearchModel.zig");
@@ -46,6 +47,7 @@ test {
     _ = UiaTextRange;
     _ = UiaTextProvider;
     _ = UiaChromeModel;
+    _ = UiaChromeProvider;
 }
 
 pub const resourcesDir = @import("../os/main.zig").resourcesDir;

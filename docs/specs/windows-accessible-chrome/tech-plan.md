@@ -196,8 +196,8 @@ host remains authoritative.
 
 Own pure snapshot construction, visual/topological ordering, navigation,
 point-hit testing, focused-pane lookup, runtime-ID components, snapshot diffs,
-and copied physical geometry. Split groups are controls but not content;
-terminal panes and divider thumbs are both control and content elements. Hidden
+and copied physical geometry. Split groups and terminal panes are control and
+content elements; divider thumbs are control-only elements. Hidden
 zoom panes remain resolvable as offscreen retained elements but are omitted from
 the root's navigable child graph; dividers from an old view generation are
 unavailable.
@@ -273,8 +273,8 @@ replacement/custom native tab provider is permitted.
 | Committed delta | Signal |
 |---|---|
 | Split add/remove, zoom/restore, visible membership change | `UiaRaiseStructureChangedEvent(..., ChildrenInvalidated, ...)` on the page root |
-| Page/pane/divider name | `UIA_NamePropertyId` property change |
-| Page/pane/divider screen rectangle | `UIA_BoundingRectanglePropertyId` property change |
+| Page/split-group/pane name | `UIA_NamePropertyId` property change |
+| Page/split-group/pane/divider screen rectangle | `UIA_BoundingRectanglePropertyId` property change |
 | Visibility/zoom membership | `UIA_IsOffscreenPropertyId` property change where the retained element remains valid |
 | Logical/native pane focus transition | Focus/property signal only for the element that truthfully owns focus; never duplicate the renderer's native focus event |
 | Native tab selection | Native proxy SelectionItem events plus correctly targeted legacy selection notification; no custom duplicate |
